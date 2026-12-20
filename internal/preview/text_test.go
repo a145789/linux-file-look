@@ -539,3 +539,45 @@ func (r *chunkReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	}
 	return n, nil
 }
+
+// A classified remote error may wrap io.EOF internally (for example
+// "connection lost: EOF"). ReadText must propagate it rather than treating it
+// as a clean end of file and returning truncated content.
+func TestReadTextDoesNotSwallowWrappedEOF(t *testing.T) {
+	wrappedEOF := fmt.Errorf("remote disconnected: %w", io.EOF)
+	raw := bytes.Repeat([]byte{'a'}, TextSniffBytes+100)
+	longText := bytes.Repeat([]byte{'b'}, TextLimit)
+
+	cases := []struct {
+		name string
+		r    io.ReaderAt
+		size int64
+	}{
+		{name: "first read error", r: errReaderAt{err: wrappedEOF}, size: 100},
+		{name: "second read error", r: &failAtReaderAt{data: raw, failOffset: TextSniffBytes, err: wrappedEOF}, size: int64(len(raw))},
+		{name: "unknown size probe error", r: &failAtReaderAt{data: longText, failOffset: TextLimit, err: wrappedEOF}, size: -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ReadText(tc.r, tc.size)
+			if err == nil {
+				t.Fatalf("ReadText succeeded with %+v, want wrapped EOF error", got)
+			}
+			if !errors.Is(err, io.EOF) || !errors.Is(err, wrappedEOF) {
+				t.Fatalf("ReadText error = %v, want wrapping %v", err, wrappedEOF)
+			}
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("ReadText wrapped EOF as unexpected EOF: %v", err)
+			}
+			if got != (TextResult{}) {
+				t.Fatalf("ReadText returned partial result alongside error: %+v", got)
+			}
+		})
+	}
+
+	// True bare io.EOF remains a normal end of file.
+	got, err := ReadText(errReaderAt{err: io.EOF}, 100)
+	if err != nil || !got.Empty {
+		t.Fatalf("bare io.EOF ReadText = (%+v, %v), want empty result and nil error", got, err)
+	}
+}

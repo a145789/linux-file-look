@@ -385,10 +385,13 @@ func readAtFull(ctx context.Context, r io.ReaderAt, buf []byte) error {
 			buf = buf[n:]
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) && len(buf) == 0 {
+			// Only a bare io.EOF is the normal end of the file. A classified
+			// remote error can wrap io.EOF (connection lost) and must reach
+			// finish so disconnects are not shown as a generic truncation.
+			if err == io.EOF && len(buf) == 0 {
 				return nil
 			}
-			if errors.Is(err, io.EOF) {
+			if err == io.EOF {
 				return io.ErrUnexpectedEOF
 			}
 			return err

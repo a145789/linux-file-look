@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"sync"
-	"time"
 
 	"github.com/pkg/sftp"
 
@@ -24,83 +23,82 @@ type fileReader struct {
 	stop     func() bool
 	stopOnce sync.Once
 
-	mu       sync.Mutex
-	closing  bool
-	finished bool
-	done     chan struct{}
-	active   int
-	closeErr error
+	mu           sync.Mutex
+	closing      bool
+	closeStarted bool
+	active       int
+	closeErr     error
+	closeSignal  chan struct{}
 }
-
-// readerCloseGrace bounds how long releasing an idle file handle may wait for
-// the server's CLOSE reply before the transport is torn down. On a responsive
-// connection the reply arrives quickly and the Client stays usable; on a
-// stalled connection Close/cancel still returns promptly.
-const readerCloseGrace = 500 * time.Millisecond
 
 func newFileReader(ctx context.Context, file *sftp.File, client *Client) *fileReader {
 	r := &fileReader{
-		ctx:    ctx,
-		file:   file,
-		client: client,
-		done:   make(chan struct{}),
+		ctx:         ctx,
+		file:        file,
+		client:      client,
+		closeSignal: make(chan struct{}),
 	}
 	r.stop = context.AfterFunc(ctx, r.initiateClose)
 	return r
 }
 
-// initiateClose releases the underlying SFTP handle exactly once. Concurrent
-// callers wait for that single teardown to finish.
+// initiateClose marks the reader closing and releases its SFTP handle once no
+// pkg/sftp ReadAt is still running on it. It never closes the shared Client:
+// cancellation and slow server replies are local to this reader. Closing the
+// shared transport is reserved for Client.Close (disconnect/shutdown).
 func (r *fileReader) initiateClose() {
 	r.mu.Lock()
 	if r.closing {
 		r.mu.Unlock()
-		<-r.done
 		return
 	}
 	r.closing = true
-	active := r.active
+	close(r.closeSignal)
 	r.mu.Unlock()
-
-	if active > 0 {
-		// pkg/sftp holds a read lock on the handle while a ReadAt waits for
-		// the server, so File.Close would block behind that read. Tear down
-		// the shared transport to release the pending read and the handle.
-		// Canceling or closing a reader while a read is in flight therefore
-		// closes the Client; idle cancel/Close only closes this file handle.
-		_ = r.client.Close()
-	}
-
-	var timer *time.Timer
-	if active == 0 && r.client != nil {
-		timer = time.AfterFunc(readerCloseGrace, func() {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			if !r.finished {
-				_ = r.client.Close()
-			}
-		})
-	}
-
-	err := r.file.Close()
-	if timer != nil {
-		timer.Stop()
-	}
-	r.mu.Lock()
-	if err != nil && (r.ctx.Err() != nil || r.client == nil || r.client.closed.Load() || isConnLost(err)) {
-		// The handle was only closed to honor cancellation or transport
-		// teardown (or the transport was already gone); the local handle is
-		// released even if the CLOSE request could not reach the server.
-		err = nil
-	}
-	r.finished = true
-	r.closeErr = err
-	r.mu.Unlock()
-	close(r.done)
+	r.startFileClose()
 }
 
-// Close releases the reader's SFTP handle. It is idempotent and safe for
-// concurrent use. After Close, ReadAt returns a canceled-class error.
+// startFileClose starts the single underlying sftp.File.Close once the reader
+// is closing and no underlying ReadAt remains active. pkg/sftp's File.Close
+// waits for its own read lock, so deferring it until active reaches zero keeps
+// Close/ReadAt from overlapping and keeps a stalled read from blocking the
+// caller. The CLOSE round trip runs in the background; a slow server reply no
+// longer tears down the shared session. Client.Close still releases this
+// goroutine by closing the transport.
+func (r *fileReader) startFileClose() {
+	r.mu.Lock()
+	if !r.closing || r.closeStarted || r.active > 0 {
+		r.mu.Unlock()
+		return
+	}
+	r.closeStarted = true
+	file := r.file
+	r.mu.Unlock()
+	go func() {
+		err := file.Close()
+		r.mu.Lock()
+		if err != nil && (r.ctx.Err() != nil || r.client == nil || r.client.closed.Load() || isConnLost(err)) {
+			// The handle was only closed to honor cancellation or transport
+			// teardown (or the transport was already gone); the local handle is
+			// released even if the CLOSE request could not reach the server.
+			err = nil
+		}
+		r.closeErr = err
+		r.mu.Unlock()
+	}()
+}
+
+func (r *fileReader) isClosing() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closing
+}
+
+// Close initiates releasing the reader's SFTP handle. It is idempotent and
+// safe for concurrent use, and returns promptly: a reader with an in-flight
+// ReadAt or a slow server CLOSE finishes releasing its handle in the
+// background while the shared session stays usable. After Close, ReadAt
+// returns a canceled-class error.
 func (r *fileReader) Close() error {
 	if r == nil {
 		return nil
@@ -116,10 +114,20 @@ func (r *fileReader) Close() error {
 	return r.closeErr
 }
 
+type readResult struct {
+	n    int
+	err  error
+	data []byte
+}
+
 // ReadAt reads len(p) bytes at off without changing any shared file offset.
 // It checks the bound context before issuing the request. A normal
 // end-of-file is reported as io.EOF; cancellation, closure and transport loss
-// are reported with remote error classifications.
+// are reported with remote error classifications. If ctx is canceled or Close
+// is called while pkg/sftp's blocking ReadAt is in flight, ReadAt returns
+// promptly with the corresponding classification; the underlying read is
+// tracked until it finishes and the handle is then released, without touching
+// the shared Client.
 func (r *fileReader) ReadAt(p []byte, off int64) (int, error) {
 	const op = "read"
 	if r == nil {
@@ -139,32 +147,71 @@ func (r *fileReader) ReadAt(p []byte, off int64) (int, error) {
 	}
 	r.active++
 	file := r.file
+	signal := r.closeSignal
 	r.mu.Unlock()
 
-	n, err := file.ReadAt(p, off)
-
-	r.mu.Lock()
-	r.active--
-	closing := r.closing
-	r.mu.Unlock()
-
-	if ctxErr := r.ctx.Err(); ctxErr != nil {
-		return n, ctxError(op, ctxErr, err)
-	}
-	if closing {
-		return n, errReaderClosed(op)
-	}
-	if err != nil {
-		if isNormalEOF(err) {
-			return n, err
+	// The blocking pkg/sftp call writes into scratch owned by the worker, not
+	// into the caller's p. If ReadAt returns early on cancellation or Close,
+	// the caller may immediately reuse p while the worker is still blocked;
+	// scratch is then simply discarded when the worker finishes. Only the
+	// caller copies into p, after receiving a completed result.
+	scratch := make([]byte, len(p))
+	done := make(chan readResult)
+	go func() {
+		n, err := file.ReadAt(scratch, off)
+		r.mu.Lock()
+		r.active--
+		r.mu.Unlock()
+		// Release the handle if this was the last in-flight read of a reader
+		// that was canceled/closed while the read was running.
+		r.startFileClose()
+		if r.ctx.Err() != nil || r.isClosing() {
+			return
 		}
-		var classified *remote.Error
-		if errors.As(err, &classified) {
-			return n, err
+		select {
+		case done <- readResult{n: n, err: err, data: scratch}:
+		case <-r.ctx.Done():
+		case <-signal:
 		}
-		return n, classifySessionError(op, err)
+	}()
+
+	select {
+	case res := <-done:
+		n := res.n
+		if n < 0 {
+			n = 0
+		}
+		if n > len(p) {
+			n = len(p)
+		}
+		if n > len(res.data) {
+			n = len(res.data)
+		}
+		copy(p, res.data[:n])
+		if ctxErr := r.ctx.Err(); ctxErr != nil {
+			return n, ctxError(op, ctxErr, res.err)
+		}
+		if r.isClosing() {
+			return n, errReaderClosed(op)
+		}
+		if res.err != nil {
+			// A bare io.EOF after the shared client was closed is the write
+			// path failing on a dead channel, not a normal end of file.
+			if isNormalEOF(res.err) && !(r.client != nil && r.client.closed.Load()) {
+				return n, res.err
+			}
+			var classified *remote.Error
+			if errors.As(res.err, &classified) {
+				return n, res.err
+			}
+			return n, classifySessionError(op, res.err)
+		}
+		return n, nil
+	case <-r.ctx.Done():
+		return 0, ctxError(op, r.ctx.Err(), nil)
+	case <-signal:
+		return 0, errReaderClosed(op)
 	}
-	return n, nil
 }
 
 func errReaderClosed(op string) error {

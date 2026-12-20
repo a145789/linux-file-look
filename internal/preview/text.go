@@ -108,7 +108,7 @@ func ReadText(r io.ReaderAt, size int64) (TextResult, error) {
 	if !knownSize && int64(len(content)) == TextLimit {
 		var one [1]byte
 		n, err := r.ReadAt(one[:], TextLimit)
-		if err != nil && !errors.Is(err, io.EOF) {
+		if err != nil && err != io.EOF {
 			return TextResult{}, err
 		}
 		truncated = n > 0
@@ -139,7 +139,10 @@ func readAtPrefix(r io.ReaderAt, offset int64, length int) ([]byte, error) {
 		}
 		filled += n
 		if err != nil {
-			if errors.Is(err, io.EOF) {
+			// Only the bare io.EOF returned by a normal end of file is a clean
+			// stop. A classified remote error may wrap io.EOF internally; it
+			// must be propagated rather than mistaken for EOF and truncated.
+			if err == io.EOF {
 				return buf[:filled], nil
 			}
 			return nil, err

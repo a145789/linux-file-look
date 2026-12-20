@@ -331,9 +331,9 @@ func buildAuth(cfg Config) ([]ssh.AuthMethod, error) {
 func (c *Client) RealPath(ctx context.Context, p string) (string, error) {
 	ctx = normalizeContext(ctx)
 	const op = "realpath"
-	res, err := withAbort(ctx, c, op, func() (string, error) {
+	res, err := callWithContext(ctx, c, op, func() (string, error) {
 		return c.sftp.RealPath(p)
-	})
+	}, nil)
 	if err != nil {
 		return "", err
 	}
@@ -360,7 +360,14 @@ func (c *Client) List(ctx context.Context, dir string) ([]remote.Entry, error) {
 		return nil, ctxError(op, err, nil)
 	}
 
-	infos, err := c.readDirContext(ctx, abs)
+	infos, err := callWithContext(ctx, c, op, func() ([]os.FileInfo, error) {
+		// Drive pkg/sftp's directory read with a background context inside the
+		// worker. Aborting ReadDirContext mid-OPENDIR can leave a late handle
+		// unowned; letting the worker finish gives it a handle to close itself.
+		// List still returns promptly when ctx is canceled and discards the
+		// late result, without disturbing the shared session.
+		return c.sftp.ReadDirContext(context.Background(), abs)
+	}, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxError(op, ctxErr, err)
@@ -368,7 +375,7 @@ func (c *Client) List(ctx context.Context, dir string) ([]remote.Entry, error) {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, ctxError(op, err, nil)
 		}
-		return nil, classifySessionError(op, err)
+		return nil, err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxError(op, ctxErr, nil)
@@ -397,9 +404,9 @@ func (c *Client) Stat(ctx context.Context, p string) (remote.Entry, error) {
 	if err != nil {
 		return remote.Entry{}, err
 	}
-	fi, err := withAbort(ctx, c, op, func() (fs.FileInfo, error) {
+	fi, err := callWithContext(ctx, c, op, func() (fs.FileInfo, error) {
 		return c.sftp.Stat(abs)
-	})
+	}, nil)
 	if err != nil {
 		return remote.Entry{}, err
 	}
@@ -421,15 +428,15 @@ func (c *Client) Open(ctx context.Context, p string) (remote.Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	file, err := withAbort(ctx, c, op, func() (*sftp.File, error) {
+	file, err := callWithContext(ctx, c, op, func() (*sftp.File, error) {
 		return c.sftp.Open(abs)
-	})
+	}, closeSFTPFile)
 	if err != nil {
 		return nil, err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if file != nil {
-			_ = file.Close()
+			go closeSFTPFile(file)
 		}
 		return nil, ctxError(op, ctxErr, nil)
 	}
@@ -441,6 +448,12 @@ func (c *Client) Open(ctx context.Context, p string) (remote.Reader, error) {
 	return r, nil
 }
 
+func closeSFTPFile(file *sftp.File) {
+	if file != nil {
+		_ = file.Close()
+	}
+}
+
 func (c *Client) precheck(ctx context.Context, op string) error {
 	if err := ctx.Err(); err != nil {
 		return ctxError(op, err, nil)
@@ -449,45 +462,6 @@ func (c *Client) precheck(ctx context.Context, op string) error {
 		return remote.Wrap(remote.KindDisconnected, op, errClientClosed)
 	}
 	return nil
-}
-
-// listCancelGrace bounds how long ReadDirContext may linger after ctx is done
-// before the transport is closed to release it. pkg/sftp's ReadDirContext
-// returns promptly with ctx.Err() when a packet wait is canceled, but it then
-// sends a CLOSE request for an already obtained directory handle using a
-// background context. On a responsive connection that round trip completes
-// quickly and the connection is kept. If the peer stops responding, the timer
-// below closes the transport so List still returns promptly instead of
-// blocking forever in that deferred CLOSE.
-const listCancelGrace = 500 * time.Millisecond
-
-func (c *Client) readDirContext(ctx context.Context, abs string) ([]os.FileInfo, error) {
-	var mu sync.Mutex
-	finished := false
-	var timer *time.Timer
-	stop := context.AfterFunc(ctx, func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if finished {
-			return
-		}
-		timer = time.AfterFunc(listCancelGrace, func() {
-			mu.Lock()
-			defer mu.Unlock()
-			if !finished {
-				_ = c.Close()
-			}
-		})
-	})
-	infos, err := c.sftp.ReadDirContext(ctx, abs)
-	mu.Lock()
-	finished = true
-	if timer != nil {
-		timer.Stop()
-	}
-	mu.Unlock()
-	stop()
-	return infos, err
 }
 
 // resolveInput turns an absolute input into a cleaned absolute POSIX path
@@ -501,33 +475,58 @@ func (c *Client) resolveInput(ctx context.Context, p string) (string, error) {
 	return c.RealPath(ctx, p)
 }
 
-// withAbort runs fn, which uses an sftp.Client method that has no context
-// parameter. If ctx is canceled while fn is blocked, the whole transport is
-// closed to release the pending protocol request. The callback is registered
-// with context.AfterFunc and stopped as soon as fn returns. When fn reports
-// success the value is returned even if ctx raced with completion; callers
-// check ctx.Err() so they can release resources (such as an opened handle)
-// instead of losing them.
-func withAbort[T any](ctx context.Context, c *Client, op string, fn func() (T, error)) (T, error) {
+type sessionCallResult[T any] struct {
+	value T
+	err   error
+}
+
+// callWithContext runs one pkg/sftp call that has no context support. The
+// blocking call runs in a worker goroutine; canceling ctx makes the caller
+// return promptly with KindCanceled without closing the shared Client or its
+// transport. A late success is handed to release (when non-nil) and discarded,
+// so files opened after cancellation are closed and stale results are ignored.
+// The worker exits as soon as the underlying call returns; if the transport is
+// later closed by Client.Close or lost, the pending pkg/sftp call returns and
+// the worker exits too.
+func callWithContext[T any](ctx context.Context, c *Client, op string, fn func() (T, error), release func(T)) (T, error) {
 	var zero T
 	if err := c.precheck(ctx, op); err != nil {
 		return zero, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-	value, err := fn()
-	stopped := stop()
-	ctxErr := ctx.Err()
-	if err != nil {
-		if ctxErr != nil && (!stopped || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-			return zero, ctxError(op, ctxErr, err)
+	results := make(chan sessionCallResult[T])
+	go func() {
+		value, err := fn()
+		if ctx.Err() != nil {
+			if err == nil && release != nil {
+				release(value)
+			}
+			return
 		}
-		var classified *remote.Error
-		if errors.As(err, &classified) {
-			return zero, err
+		select {
+		case results <- sessionCallResult[T]{value: value, err: err}:
+		case <-ctx.Done():
+			if err == nil && release != nil {
+				release(value)
+			}
 		}
-		return zero, classifySessionError(op, err)
+	}()
+
+	select {
+	case res := <-results:
+		if res.err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return zero, ctxError(op, ctxErr, res.err)
+			}
+			var classified *remote.Error
+			if errors.As(res.err, &classified) {
+				return zero, res.err
+			}
+			return zero, classifySessionError(op, res.err)
+		}
+		return res.value, nil
+	case <-ctx.Done():
+		return zero, ctxError(op, ctx.Err(), nil)
 	}
-	return value, nil
 }
 
 func normalizeAbsPath(p string) string {
