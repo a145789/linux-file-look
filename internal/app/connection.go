@@ -198,8 +198,8 @@ func (a *App) SubmitConnection(in ConnectionInput) (warning string, err error) {
 	return warning, nil
 }
 
-// DeleteConnection removes a saved profile and its credentials. It is only
-// allowed while disconnected.
+// DeleteConnection removes a saved profile, its credentials and its Quick
+// Access pins. It is only allowed while disconnected.
 func (a *App) DeleteConnection(id string) error {
 	if a.Phase.Peek() != PhaseDisconnected {
 		return errors.New("请先断开连接，再删除连接")
@@ -220,11 +220,24 @@ func (a *App) DeleteConnection(id string) error {
 	if next.LastConnectionID == id {
 		next.LastConnectionID = ""
 	}
+	if _, pinned := a.cfg.QuickAccess[id]; pinned {
+		// Copy the map instead of deleting in place: a failed save below must
+		// leave the in-memory pins untouched.
+		next.QuickAccess = make(map[string][]string, len(a.cfg.QuickAccess))
+		for profileID, paths := range a.cfg.QuickAccess {
+			if profileID != id {
+				next.QuickAccess[profileID] = paths
+			}
+		}
+	}
 	if err := config.Save(a.cfgPath, next); err != nil {
 		return fmt.Errorf("无法保存连接资料：%w", err)
 	}
 	a.cfg = next
 	a.publishProfiles()
+	if a.quickAccessProfile == id {
+		a.setQuickAccessProfile("")
+	}
 	pwKey, ppKey := config.SecretKeys(id)
 	if err := a.secrets.Delete(pwKey); err != nil {
 		a.logf("secret delete failed: kind=password conn=%s", id)
@@ -268,6 +281,7 @@ func (a *App) beginConnect(profile config.Connection, creds sessionCreds, resume
 	a.activeProfile = &active
 	a.activeCreds = creds
 	a.ActiveProfile.Set(&active)
+	a.setQuickAccessProfile(profile.ID)
 	a.retryProfile = nil
 	a.retryCreds = sessionCreds{}
 	a.retryResume = ""
@@ -375,6 +389,7 @@ func (a *App) resolveInitial(ctx context.Context, gen uint64, fs remote.FS, prof
 		a.activeProfile = &connected
 		a.activeCreds = creds
 		a.ActiveProfile.Set(&connected)
+		a.setQuickAccessProfile(connected.ID)
 		if warning != "" {
 			a.Notify(NoticeWarning, warning, "")
 		} else {

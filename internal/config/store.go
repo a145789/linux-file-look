@@ -22,8 +22,8 @@ var (
 //
 //   - 文件不存在：返回 Default(), "", nil，不创建文件。
 //   - 文件存在且是合法 JSON 对象：以 Default() 为底反序列化（因此缺失的
-//     preview_visible 保持 true，显式 false 也被保留），再规范化；返回配置、
-//     空提示、nil。
+//     preview_visible 保持 true，显式 false 也被保留；缺失的 quick_access
+//     得到空映射），再规范化；返回配置、空提示、nil。
 //   - 文件存在但内容损坏（空文件、非 JSON、类型错误、顶层不是对象等）：
 //     尽力把原文件改名备份为同目录的 <path>.corrupt-<UTC 时间戳>（冲突时加
 //     数字后缀；改名失败则退回复制原字节后删除原文件），返回 Default()、

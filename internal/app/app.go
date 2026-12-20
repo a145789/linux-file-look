@@ -221,6 +221,10 @@ type App struct {
 	Phase            *ui.Signal[Phase]
 	ActiveProfile    *ui.Signal[*config.Connection]
 	HomePath         *ui.Signal[string]
+	// QuickAccessPaths holds the pinned directories of the profile whose
+	// Quick Access is displayed (the active connection's profile; after a
+	// disconnect the last shown profile's pins stay listed, disabled in UI).
+	QuickAccessPaths *ui.Signal[[]string]
 	// Compatibility signals for the legacy single-tab API. They point at the
 	// legacy tab's own signals (see bindLegacyTab) and are rebound when that
 	// tab is closed or moved to another window.
@@ -261,7 +265,11 @@ type App struct {
 	mainWindow    *BrowserWindow
 	legacyTab     *BrowserTab
 	lastSelection []string
-	nextID        int
+	// quickAccessProfile is the ID of the profile whose Quick Access pins
+	// QuickAccessPaths currently shows. It follows the active profile on
+	// connect and is retained across disconnect so pins can be shown disabled.
+	quickAccessProfile string
+	nextID             int
 
 	// Independent preview viewer windows.
 	viewers      map[string]*Viewer
@@ -326,6 +334,7 @@ func New(opts Options) (*App, error) {
 		Phase:            ui.NewSignal(PhaseDisconnected),
 		ActiveProfile:    ui.NewSignal[*config.Connection](nil),
 		HomePath:         ui.NewSignal(""),
+		QuickAccessPaths: ui.NewSignalFunc([]string{}, slices.Equal),
 		CurrentPath:      ui.NewSignal(""),
 		Entries:          ui.NewSignalFunc([]remote.Entry{}, slices.Equal),
 		NavPhase:         ui.NewSignal(NavIdle),
@@ -344,6 +353,14 @@ func New(opts Options) (*App, error) {
 	}
 	a.viewers = make(map[string]*Viewer)
 	a.viewerByPath = make(map[string]*Viewer)
+	// Before the first connection, show the last used saved profile's pins so
+	// they are discoverable (the sidebar keeps them disabled until connected).
+	if id := cfg.LastConnectionID; id != "" {
+		if _, ok := a.ConnectionByID(id); ok {
+			a.quickAccessProfile = id
+			a.publishQuickAccess()
+		}
+	}
 	main := newBrowserWindow(a, true)
 	first := newBrowserTab(a)
 	first.window = main

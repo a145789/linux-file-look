@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"strings"
 )
 
@@ -44,6 +45,11 @@ type Config struct {
 	PreviewVisible   bool            `json:"preview_visible"`
 	TableColumns     json.RawMessage `json:"table_columns"`
 	Connections      []Connection    `json:"connections"`
+	// QuickAccess maps a saved connection profile ID to the remote
+	// directories pinned to the sidebar while that profile is shown. It is
+	// non-sensitive navigation state only. Empty maps are omitted from JSON
+	// so configs written before the field existed stay byte-compatible.
+	QuickAccess map[string][]string `json:"quick_access,omitempty"`
 }
 
 // Connection 是一个已保存的 SSH/SFTP 连接资料（不含任何秘密）。
@@ -69,6 +75,7 @@ func Default() Config {
 		PreviewVisible:   true,
 		TableColumns:     json.RawMessage(`{}`),
 		Connections:      []Connection{},
+		QuickAccess:      map[string][]string{},
 	}
 }
 
@@ -77,6 +84,8 @@ func Default() Config {
 //   - TableColumns 为 nil、空白、JSON null 或空字符串时设为 {}；
 //   - Connections 为 nil 时设为非 nil 空切片；
 //   - 连接的 Port 为 0 时补为 DefaultPort（22），其他越界值保留给校验报错。
+//   - QuickAccess 返回独立深拷贝：丢弃空连接 ID、无效路径与重复项，保留
+//     首次出现的顺序；没有固定项的连接不保留键。
 //
 // ShowHidden 与 PreviewVisible 不会被改动，因为 false 是合法的显式偏好。
 // “字段缺失时 preview_visible 默认为 true”只在 Load 反序列化时处理。
@@ -101,7 +110,53 @@ func Normalize(cfg Config) Config {
 		}
 	}
 	cfg.Connections = conns
+	cfg.QuickAccess = normalizeQuickAccess(cfg.QuickAccess)
 	return cfg
+}
+
+// CanonicalQuickAccessPath 返回 Quick Access 可保存的规范绝对 POSIX 路径。
+// 去除首尾空白后必须以 / 开头且不含 NUL 字节；path.Clean 折叠重复斜杠并
+// 消解 "." 与 ".." 段。相对路径、空路径和其他协议的写法都无效。
+func CanonicalQuickAccessPath(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.IndexByte(trimmed, 0) >= 0 {
+		return "", false
+	}
+	cleaned := path.Clean(trimmed)
+	if !strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// normalizeQuickAccess returns a deep copy of in with canonical, de-duplicated
+// paths in first-seen order. Invalid or empty entries and connections with no
+// valid paths are dropped. The input map and its slices are never modified.
+func normalizeQuickAccess(in map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(in))
+	for profileID, paths := range in {
+		if strings.TrimSpace(profileID) == "" {
+			continue
+		}
+		cleaned := make([]string, 0, len(paths))
+		seen := make(map[string]struct{}, len(paths))
+		for _, raw := range paths {
+			p, ok := CanonicalQuickAccessPath(raw)
+			if !ok {
+				continue
+			}
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			seen[p] = struct{}{}
+			cleaned = append(cleaned, p)
+		}
+		if len(cleaned) == 0 {
+			continue
+		}
+		out[profileID] = cleaned
+	}
+	return out
 }
 
 // ValidateConnection 校验连接资料中的非秘密字段。

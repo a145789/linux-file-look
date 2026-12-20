@@ -10,9 +10,10 @@ import (
 	"linux-file-look/internal/config"
 )
 
-// shellSidebar is the compact navigation pane: places first, then saved
-// connections, with connection management anchored at the bottom. Navigation
-// commands act on the active tab.
+// shellSidebar is the compact navigation pane: places first, then Quick
+// Access and saved connections in one scrolling region, with connection
+// management anchored at the bottom. Navigation commands act on the active
+// tab.
 func shellSidebar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 	mgo.Column().Style(
 		s.Width(200), s.Shrink(0), s.Height(s.Fill),
@@ -32,9 +33,12 @@ func shellSidebar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 		navRowButton(icoDrive, "根目录 /", "前往远程根目录 /", connectedDisabled, func() { tab.GoRoot() })
 
 		mgo.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(colDivider), s.Margin(6, 8))
-		sectionLabel("已保存的连接")
-
+		// Quick Access and the saved connections share one scrolling pane so
+		// any number of pinned directories stays reachable without pushing
+		// the profile list or 管理连接… out of the window.
 		mgo.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+			shellQuickAccessSection(a, tab)
+			sectionLabel("已保存的连接")
 			mgo.Show(func() bool { return len(a.Profiles.Get()) == 0 }, func() {
 				mgo.Text("还没有保存的连接").Style(
 					s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(4, 8),

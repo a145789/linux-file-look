@@ -103,6 +103,8 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 					}
 				})
 		}
+		// Quick Access pin/unpin for directory targets (shell_quickaccess.go).
+		shellQuickAccessMenuItem(a, tab, m, target)
 
 		if connected && nav == app.NavReady {
 			if entries := selectedPreviewableEntries(tab); len(entries) > 1 {
