@@ -91,12 +91,11 @@ type PreviewModel struct {
 	CanDownload  bool
 }
 
-// BannerKind selects the tone of the banner above the content.
+// BannerKind selects the tone of the persistent banner above the content.
+// Passive success, info and warning feedback is published as a Notice instead.
 type BannerKind string
 
 const (
-	BannerInfo         BannerKind = "info"
-	BannerSuccess      BannerKind = "success"
 	BannerWarning      BannerKind = "warning"
 	BannerError        BannerKind = "error"
 	BannerDisconnected BannerKind = "disconnected"
@@ -110,6 +109,26 @@ const (
 	ActionRetryConnect BannerAction = "retry_connect"
 	ActionReconnect    BannerAction = "reconnect"
 )
+
+// NoticeKind selects the tone of a passive notification.
+type NoticeKind string
+
+const (
+	NoticeInfo    NoticeKind = "info"
+	NoticeSuccess NoticeKind = "success"
+	NoticeWarning NoticeKind = "warning"
+)
+
+// Notice is a passive, self-dismissing notification. Unlike a Banner it needs
+// no user action and never blocks the work area; each window shows every
+// sequence at most once. Seq increases on every Notify call so windows can
+// tell a new notice from one they already showed.
+type Notice struct {
+	Seq         uint64
+	Kind        NoticeKind
+	Title       string
+	Description string
+}
 
 // Banner is a dismissible message above the file area.
 type Banner struct {
@@ -214,6 +233,7 @@ type App struct {
 	Selected       *ui.Set[string]
 	Download       *ui.Signal[*DownloadState]
 	Banner         *ui.Signal[*Banner]
+	Notice         *ui.Signal[*Notice]
 	PendingHostKey *ui.Signal[*HostKeyRequest]
 	CanBack        *ui.Signal[bool]
 	CanForward     *ui.Signal[bool]
@@ -233,6 +253,7 @@ type App struct {
 	retryResume    string
 	downloadCancel context.CancelFunc
 	downloadID     uint64
+	noticeSeq      uint64
 
 	// Browser windows and tabs. mainWindow is the first window created by
 	// New; windows holds every open browser window (main first).
@@ -314,6 +335,7 @@ func New(opts Options) (*App, error) {
 		Selected:         ui.NewSet[string](),
 		Download:         ui.NewSignal[*DownloadState](nil),
 		Banner:           ui.NewSignal[*Banner](nil),
+		Notice:           ui.NewSignal[*Notice](nil),
 		PendingHostKey:   ui.NewSignal[*HostKeyRequest](nil),
 		CanBack:          ui.NewSignal(false),
 		CanForward:       ui.NewSignal(false),
@@ -337,7 +359,7 @@ func New(opts Options) (*App, error) {
 	}
 	a.rootCtx, a.rootCancel = context.WithCancel(context.Background())
 	if warning != "" {
-		a.Banner.Set(&Banner{Kind: BannerWarning, Message: warning})
+		a.Notify(NoticeWarning, warning, "")
 	}
 	svc.SetErrorHandler(func(token string, err error) {
 		a.dispatch(func() {
@@ -417,6 +439,28 @@ func (a *App) setBanner(kind BannerKind, message string, action BannerAction) {
 	a.Banner.Set(&Banner{Kind: kind, Message: message, Action: action})
 }
 
+// Notify publishes a passive notice for the app's windows to show in their
+// bottom-right corner. It must be called on the UI thread; background work
+// reaches it through dispatch. Each call gets a new sequence, even when the
+// text repeats, so one event is shown at most once per window.
+func (a *App) Notify(kind NoticeKind, title, description string) {
+	if a.closed || title == "" {
+		return
+	}
+	switch kind {
+	case NoticeSuccess, NoticeWarning, NoticeInfo:
+	default:
+		kind = NoticeInfo
+	}
+	a.noticeSeq++
+	a.Notice.Set(&Notice{
+		Seq:         a.noticeSeq,
+		Kind:        kind,
+		Title:       title,
+		Description: description,
+	})
+}
+
 // ShowError shows a dismissible error banner for UI-level failures such as a
 // native file dialog failing to open.
 func (a *App) ShowError(message string) {
@@ -459,9 +503,7 @@ func (a *App) persistConfig() error {
 func (a *App) savePreference(context string) {
 	if err := a.persistConfig(); err != nil {
 		a.logf("save config (%s): %v", context, err)
-		if a.Banner.Peek() == nil {
-			a.setBanner(BannerWarning, "无法保存设置："+err.Error(), ActionNone)
-		}
+		a.Notify(NoticeWarning, "无法保存设置："+err.Error(), "")
 	}
 }
 

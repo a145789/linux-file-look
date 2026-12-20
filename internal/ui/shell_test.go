@@ -240,18 +240,19 @@ type shellTestCloser struct{}
 func (shellTestCloser) Close() error { return nil }
 
 type shellTestConnector struct {
-	mu     sync.Mutex
-	fs     *shellTestFS
-	err    error
-	block  chan struct{}
-	notice chan struct{}
-	calls  int
+	mu      sync.Mutex
+	fs      *shellTestFS
+	err     error
+	warning string
+	block   chan struct{}
+	notice  chan struct{}
+	calls   int
 }
 
 func (c *shellTestConnector) Connect(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
 	c.mu.Lock()
 	c.calls++
-	fs, err, block, notice := c.fs, c.err, c.block, c.notice
+	fs, err, warning, block, notice := c.fs, c.err, c.warning, c.block, c.notice
 	c.mu.Unlock()
 	if notice != nil {
 		select {
@@ -272,13 +273,19 @@ func (c *shellTestConnector) Connect(ctx context.Context, cfg sftpfs.Config, pro
 	if fs == nil {
 		return nil, nil, "", remote.Wrap(remote.KindRefused, "dial", errors.New("no test filesystem"))
 	}
-	return fs, shellTestCloser{}, "", nil
+	return fs, shellTestCloser{}, warning, nil
 }
 
 func (c *shellTestConnector) setErr(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.err = err
+}
+
+func (c *shellTestConnector) setWarning(warning string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.warning = warning
 }
 
 // ---------------------------------------------------------------------------
@@ -604,7 +611,7 @@ func TestShellRootDisconnectedState(t *testing.T) {
 	// No-op command guards: with nothing selected/available these return
 	// without touching the native dialog or clipboard.
 	startDownloadDialog(h.a)
-	copySelectedPaths(h.a.MainWindow().ActiveTabPeek())
+	copySelectedPaths(h.a, h.a.MainWindow().ActiveTabPeek())
 
 	shellTestCheckDiagnostics(t, tt)
 }
@@ -1851,9 +1858,7 @@ func TestShellBannerKindsAndActions(t *testing.T) {
 		kind app.BannerKind
 		text string
 	}{
-		{app.BannerInfo, "提示"},
 		{app.BannerWarning, "警告"},
-		{app.BannerSuccess, "成功"},
 		{app.BannerError, "错误"},
 		{app.BannerDisconnected, "连接断开"},
 	} {
@@ -1893,7 +1898,7 @@ func TestShellBannerKindsAndActions(t *testing.T) {
 		tt.Frame()
 	}
 
-	h.a.Banner.Set(&app.Banner{Kind: app.BannerInfo, Message: "仅消息"})
+	h.a.Banner.Set(&app.Banner{Kind: app.BannerWarning, Message: "仅消息"})
 	tt.Frame()
 	for _, label := range []string{"重连", "重试"} {
 		if _, ok := tt.AccessByRole(mgo.RoleButton, label); ok {

@@ -34,7 +34,8 @@ type ConnectionInput struct {
 // SubmitConnection validates the draft, saves the non-secret profile, stores or
 // removes credentials as requested, and starts connecting. A non-empty warning
 // with a nil error means the connection started but a credential could not be
-// saved; the user should be told "凭据未保存，本次仍可使用".
+// saved; the user should be told "凭据未保存，本次仍可使用". That warning is
+// also published as a passive Notice for the UI to show.
 func (a *App) SubmitConnection(in ConnectionInput) (warning string, err error) {
 	if a.closed {
 		return "", errors.New("应用正在退出")
@@ -190,6 +191,9 @@ func (a *App) SubmitConnection(in ConnectionInput) (warning string, err error) {
 	profileCopy := profile
 	if err := a.beginConnect(profileCopy, creds, ""); err != nil {
 		return warning, err
+	}
+	if warning != "" {
+		a.Notify(NoticeWarning, warning, "")
 	}
 	return warning, nil
 }
@@ -372,7 +376,7 @@ func (a *App) resolveInitial(ctx context.Context, gen uint64, fs remote.FS, prof
 		a.activeCreds = creds
 		a.ActiveProfile.Set(&connected)
 		if warning != "" {
-			a.setBanner(BannerWarning, warning, ActionNone)
+			a.Notify(NoticeWarning, warning, "")
 		} else {
 			a.Banner.Set(nil)
 		}

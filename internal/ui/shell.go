@@ -29,6 +29,7 @@ func browserRoot(a *app.App, win *app.BrowserWindow, isMain bool) func() {
 	return func() {
 		c := mgo.Current()
 		applyExplorerTheme(c)
+		installNotices(a, isMain)
 		if isMain {
 			a.Attach(c.Post, c.After)
 		}
@@ -160,9 +161,13 @@ func startDownloadDialogForViewer(a *app.App, v *app.Viewer) {
 	startDownloadDialogForEntry(a, v.Entry())
 }
 
+// writeClipboardText writes to the system clipboard. Tests replace this seam
+// so copy feedback can be exercised without a running native app.
+var writeClipboardText = mygo.Clipboard.WriteText
+
 // copySelectedPaths writes the selected remote absolute paths of tab to the
-// system clipboard, one per line, and shows a short toast.
-func copySelectedPaths(tab *app.BrowserTab) {
+// system clipboard, one per line, and publishes a passive notice.
+func copySelectedPaths(a *app.App, tab *app.BrowserTab) {
 	if tab == nil {
 		return
 	}
@@ -170,8 +175,8 @@ func copySelectedPaths(tab *app.BrowserTab) {
 	if len(paths) == 0 {
 		return
 	}
-	mygo.Clipboard.WriteText(strings.Join(paths, "\n"))
-	mgo.Current().Toast("已复制远程路径")
+	writeClipboardText(strings.Join(paths, "\n"))
+	a.Notify(app.NoticeInfo, "已复制远程路径", "")
 }
 
 // sortedStringKeys returns a sorted copy of keys.
@@ -224,8 +229,6 @@ func shellBannerKindLabel(kind app.BannerKind) string {
 		return "错误"
 	case app.BannerWarning:
 		return "警告"
-	case app.BannerSuccess:
-		return "成功"
 	case app.BannerDisconnected:
 		return "连接断开"
 	default:
@@ -239,10 +242,6 @@ func shellBannerLook(kind app.BannerKind) (fg, bg s.Color, icon *mgo.SVG) {
 		return s.Palette.Danger, colBannerErrorBg, icoAlertCircle
 	case app.BannerWarning, app.BannerDisconnected:
 		return s.Palette.Warning, colBannerWarnBg, icoAlertTriangle
-	case app.BannerSuccess:
-		return s.Palette.Success, colBannerSuccessBg, icoCheckCircle
-	case app.BannerInfo:
-		return s.Palette.Accent, colBannerInfoBg, icoInfo
 	default:
 		return s.Palette.Text, colBannerInfoBg, icoInfo
 	}

@@ -67,8 +67,8 @@ func TestNewDefaultsWithoutStartingConnection(t *testing.T) {
 	if a.legacyTab != main.Tabs.Peek()[0] || a.CurrentPath != a.legacyTab.CurrentPath || a.Entries != a.legacyTab.Entries {
 		t.Fatal("legacy compatibility signals are not bound to the initial tab")
 	}
-	if a.Download.Peek() != nil || a.Banner.Peek() != nil || a.PendingHostKey.Peek() != nil {
-		t.Fatalf("initial transient state not empty: download=%#v banner=%#v hostkey=%#v", a.Download.Peek(), a.Banner.Peek(), a.PendingHostKey.Peek())
+	if a.Download.Peek() != nil || a.Banner.Peek() != nil || a.Notice.Peek() != nil || a.PendingHostKey.Peek() != nil {
+		t.Fatalf("initial transient state not empty: download=%#v banner=%#v notice=%#v hostkey=%#v", a.Download.Peek(), a.Banner.Peek(), a.Notice.Peek(), a.PendingHostKey.Peek())
 	}
 	if a.CanBack.Peek() || a.CanForward.Peek() || a.RetryAvailable.Peek() || a.Dropped.Peek() {
 		t.Fatalf("initial booleans not false: back=%v forward=%v retry=%v dropped=%v", a.CanBack.Peek(), a.CanForward.Peek(), a.RetryAvailable.Peek(), a.Dropped.Peek())
@@ -155,9 +155,12 @@ func TestNewCorruptConfigWarnsAndUsesDefaults(t *testing.T) {
 	if a.ShowHidden.Peek() {
 		t.Fatal("default preferences not restored after corrupt config: ShowHidden=true")
 	}
-	b := a.Banner.Peek()
-	if b == nil || b.Kind != BannerWarning || b.Message != config.MsgConfigUnreadable || b.Action != ActionNone {
-		t.Fatalf("Banner = %#v, want warning %q", b, config.MsgConfigUnreadable)
+	n := a.Notice.Peek()
+	if n == nil || n.Kind != NoticeWarning || n.Title != config.MsgConfigUnreadable || n.Description != "" || n.Seq == 0 {
+		t.Fatalf("Notice = %#v, want warning %q", n, config.MsgConfigUnreadable)
+	}
+	if b := a.Banner.Peek(); b != nil {
+		t.Fatalf("corrupt config warning must not use the top banner: %#v", b)
 	}
 	backups, err := filepath.Glob(env.cfgPath + ".corrupt-*")
 	if err != nil || len(backups) != 1 {
@@ -645,6 +648,9 @@ func TestSubmitConnectionSecretSetFailureWarnsAndStillConnects(t *testing.T) {
 	}
 	if warning != "凭据未保存，本次仍可使用" {
 		t.Fatalf("warning = %q, want credential-not-saved warning", warning)
+	}
+	if n := a.Notice.Peek(); n == nil || n.Kind != NoticeWarning || n.Title != warning {
+		t.Fatalf("Notice = %#v, want credential warning %q", n, warning)
 	}
 	if len(a.Profiles.Peek()) != 1 || a.LastConnectionID.Peek() != "fail-save" {
 		t.Fatalf("profile was not saved despite secret failure: profiles=%+v last=%q", a.Profiles.Peek(), a.LastConnectionID.Peek())
@@ -1287,9 +1293,12 @@ func TestConnectedSessionNormalizesPathsAndShowsHostKeyWarning(t *testing.T) {
 	if got := a.Entries.Peek(); len(got) != 1 || got[0].Name != "a.txt" {
 		t.Fatalf("entries = %#v, want loaded from normalized target", got)
 	}
-	b := a.Banner.Peek()
-	if b == nil || b.Kind != BannerWarning || b.Message != warning || b.Action != ActionNone {
-		t.Fatalf("Banner = %#v, want host-key save warning", b)
+	n := a.Notice.Peek()
+	if n == nil || n.Kind != NoticeWarning || n.Title != warning || n.Description != "" {
+		t.Fatalf("Notice = %#v, want host-key save warning", n)
+	}
+	if b := a.Banner.Peek(); b != nil {
+		t.Fatalf("host-key save warning must not use the top banner: %#v", b)
 	}
 	if got := env.connector.call(0).cfg; got.Password != in.Password || got.KnownHostsPath != env.knownHostsPath || got.Timeout != 15*time.Second {
 		t.Fatalf("connector config = %+v", got)

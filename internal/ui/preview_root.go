@@ -16,6 +16,7 @@ func viewerRootFor(a *app.App, v *app.Viewer, onClosed func()) func() {
 	return func() {
 		c := mgo.Current()
 		applyExplorerTheme(c)
+		installNotices(a, false)
 		ctrl := newPreviewController(v)
 		mgo.OnCleanup(func() {
 			if onClosed != nil {

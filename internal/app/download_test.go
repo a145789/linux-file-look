@@ -26,6 +26,15 @@ func downloadWaitFinished(env *testEnv, kind BannerKind, desc string) *Banner {
 	return env.app.Banner.Peek()
 }
 
+func downloadWaitNotice(env *testEnv, kind NoticeKind, desc string) *Notice {
+	env.t.Helper()
+	env.pumpUntil(desc, func() bool {
+		n := env.app.Notice.Peek()
+		return env.app.Download.Peek() == nil && n != nil && n.Kind == kind
+	})
+	return env.app.Notice.Peek()
+}
+
 func TestStartDownloadGuards(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
@@ -192,9 +201,12 @@ func TestStartDownloadSuccessAndProgressThrottle(t *testing.T) {
 		t.Fatal("CanDownload stayed true while a download was active")
 	}
 
-	banner := downloadWaitFinished(env, BannerSuccess, "successful download completion")
-	if banner.Message != "已保存到 "+dest || banner.Action != ActionNone {
-		t.Fatalf("success banner = %#v", banner)
+	notice := downloadWaitNotice(env, NoticeSuccess, "successful download completion")
+	if notice.Title != "下载完成" || notice.Description != "已保存到 "+dest {
+		t.Fatalf("success notice = %#v", notice)
+	}
+	if banner := a.Banner.Peek(); banner != nil {
+		t.Fatalf("download completion raised a top banner: %#v", banner)
 	}
 	if got := fileText(t, dest); len(got) != len(data) || !bytes.Equal([]byte(got), data) {
 		t.Fatalf("downloaded file differs: got %d bytes, want %d", len(got), len(data))
@@ -336,14 +348,18 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 		t.Fatal("part file disappeared while download still active")
 	}
 
+	bannerBeforeCancel := a.Banner.Peek()
 	a.CancelDownload()
 	d := a.Download.Peek()
 	if d == nil || !d.Canceling || d.Dest != dest || d.Written != 64<<10 {
 		t.Fatalf("DownloadState after CancelDownload = %#v, want active with Canceling=true", d)
 	}
-	banner := downloadWaitFinished(env, BannerInfo, "canceled download cleanup")
-	if banner.Message != "下载已取消" || banner.Action != ActionNone {
-		t.Fatalf("cancel banner = %#v", banner)
+	notice := downloadWaitNotice(env, NoticeInfo, "canceled download cleanup")
+	if notice.Title != "下载已取消" || notice.Description != "" {
+		t.Fatalf("cancel notice = %#v", notice)
+	}
+	if banner := a.Banner.Peek(); banner != bannerBeforeCancel {
+		t.Fatalf("download cancellation changed the top banner: %#v -> %#v", bannerBeforeCancel, banner)
 	}
 	if pathExists(part) {
 		t.Fatal(".part file remains after cancellation")
@@ -362,9 +378,13 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 	}
 
 	// Calling cancel again after completion is harmless.
+	noticeAfter := a.Notice.Peek()
 	a.CancelDownload()
-	if b := a.Banner.Peek(); b == nil || b.Message != "下载已取消" {
-		t.Fatalf("second CancelDownload changed final banner: %#v", b)
+	if n := a.Notice.Peek(); n != noticeAfter {
+		t.Fatalf("second CancelDownload changed final notice: %#v -> %#v", noticeAfter, n)
+	}
+	if a.Banner.Peek() != bannerBeforeCancel {
+		t.Fatalf("second CancelDownload changed the top banner: %#v -> %#v", bannerBeforeCancel, a.Banner.Peek())
 	}
 }
 
@@ -584,9 +604,12 @@ func TestDownloadUnknownTotalSucceedsWithIndeterminateProgress(t *testing.T) {
 	}
 
 	closeChannelOnce(release, &releaseOnce)
-	banner := downloadWaitFinished(env, BannerSuccess, "unknown-size download completion")
-	if banner.Message != "已保存到 "+dest {
-		t.Fatalf("unknown-size success banner = %#v", banner)
+	notice := downloadWaitNotice(env, NoticeSuccess, "unknown-size download completion")
+	if notice.Title != "下载完成" || notice.Description != "已保存到 "+dest {
+		t.Fatalf("unknown-size success notice = %#v", notice)
+	}
+	if banner := a.Banner.Peek(); banner != nil {
+		t.Fatalf("unknown-size completion raised a top banner: %#v", banner)
 	}
 	if got := fileText(t, dest); !bytes.Equal([]byte(got), data) {
 		t.Fatalf("unknown-size output mismatch: got %d bytes want %d", len(got), len(data))
@@ -639,9 +662,12 @@ func TestDownloadCanceledAfterFinalReadDoesNotRenameOrReplaceTarget(t *testing.T
 		t.Fatalf("DownloadState after CancelDownload = %#v, want Canceling=true", d)
 	}
 	closeChannelOnce(release, &releaseOnce)
-	banner := downloadWaitFinished(env, BannerInfo, "post-EOF cancellation cleanup")
-	if banner.Message != "下载已取消" || banner.Action != ActionNone {
-		t.Fatalf("post-EOF cancel banner = %#v", banner)
+	notice := downloadWaitNotice(env, NoticeInfo, "post-EOF cancellation cleanup")
+	if notice.Title != "下载已取消" || notice.Description != "" {
+		t.Fatalf("post-EOF cancel notice = %#v", notice)
+	}
+	if banner := a.Banner.Peek(); banner != nil {
+		t.Fatalf("post-EOF cancellation raised a top banner: %#v", banner)
 	}
 	if pathExists(part) {
 		t.Fatal(".part remains after cancellation raced with final read")
@@ -984,6 +1010,7 @@ func TestOldDownloadCallbacksCannotPolluteNewDownload(t *testing.T) {
 	}
 
 	// Deliver the old progress and completion closures late.
+	noticeBeforeStale := a.Notice.Peek()
 	stale[0]()
 	stale[1]()
 	afterStale := a.Download.Peek()
@@ -993,6 +1020,9 @@ func TestOldDownloadCallbacksCannotPolluteNewDownload(t *testing.T) {
 	if a.Banner.Peek() != nil {
 		t.Fatalf("old completion polluted banner during new task: %#v", a.Banner.Peek())
 	}
+	if a.Notice.Peek() != noticeBeforeStale {
+		t.Fatalf("old completion polluted notices during new task: %#v -> %#v", noticeBeforeStale, a.Notice.Peek())
+	}
 	if a.Phase.Peek() != PhaseConnected || a.CurrentPath.Peek() != home || a.NavPhase.Peek() != NavReady {
 		t.Fatalf("stale callbacks changed session/nav: phase=%v path=%q nav=%v", a.Phase.Peek(), a.CurrentPath.Peek(), a.NavPhase.Peek())
 	}
@@ -1001,9 +1031,12 @@ func TestOldDownloadCallbacksCannotPolluteNewDownload(t *testing.T) {
 	}
 
 	closeChannelOnce(newRelease, &releaseOnce)
-	banner := downloadWaitFinished(env, BannerSuccess, "new download completes after stale callbacks")
-	if banner.Message != "已保存到 "+newDest {
-		t.Fatalf("new success banner = %#v", banner)
+	notice := downloadWaitNotice(env, NoticeSuccess, "new download completes after stale callbacks")
+	if notice.Title != "下载完成" || notice.Description != "已保存到 "+newDest {
+		t.Fatalf("new success notice = %#v", notice)
+	}
+	if banner := a.Banner.Peek(); banner != nil {
+		t.Fatalf("new completion raised a top banner: %#v", banner)
 	}
 	if got := fileText(t, newDest); !bytes.Equal([]byte(got), newData) {
 		t.Fatalf("new downloaded output mismatch: got %d bytes want %d", len(got), len(newData))

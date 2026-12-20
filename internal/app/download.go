@@ -199,7 +199,7 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 				a.Download.Set(nil)
 				if finalErr != nil {
 					if errors.Is(finalErr, context.Canceled) || remote.IsCanceled(finalErr) {
-						a.setBanner(BannerInfo, "下载已取消", ActionNone)
+						a.Notify(NoticeInfo, "下载已取消", "")
 						a.logf("download canceled path=%q bytes=%d", entry.Path, written)
 					} else if remote.IsDisconnect(finalErr) || errors.Is(finalErr, context.DeadlineExceeded) {
 						a.logf("download lost path=%q err=%v", entry.Path, finalErr)
@@ -210,7 +210,7 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 					}
 					return
 				}
-				a.setBanner(BannerSuccess, "已保存到 "+dest, ActionNone)
+				a.Notify(NoticeSuccess, "下载完成", "已保存到 "+dest)
 				a.logf("download complete path=%q bytes=%d", entry.Path, written)
 			})
 		}

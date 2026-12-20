@@ -549,8 +549,6 @@ func (a *App) SaveTableLayout(layout ui.TableLayout) {
 	a.TableLayout.Set(layout)
 	if err := a.persistConfig(); err != nil {
 		a.logf("save table layout: %v", err)
-		if a.Banner.Peek() == nil {
-			a.setBanner(BannerWarning, "无法保存表格列设置。", ActionNone)
-		}
+		a.Notify(NoticeWarning, "无法保存表格列设置。", "")
 	}
 }

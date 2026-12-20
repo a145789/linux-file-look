@@ -117,7 +117,7 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 
 		m.Item("复制远程路径").
 			Disabled(!connected || len(tab.Selected.PeekKeys()) == 0).
-			OnClick(func() { copySelectedPaths(tab) })
+			OnClick(func() { copySelectedPaths(a, tab) })
 
 		m.Item("刷新").
 			Disabled(!connected).

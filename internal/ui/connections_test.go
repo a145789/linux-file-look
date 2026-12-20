@@ -163,6 +163,7 @@ func connTestMount(
 	tt := mgo.NewTester(func() {
 		ctx := mgo.Current()
 		a.Attach(ctx.Post, ctx.After)
+		installNotices(a, true)
 		h.conn = newConnectionUI(a)
 		h.conn.Dialogs()
 		mgo.OnCleanup(func() { a.Shutdown() })

@@ -244,7 +244,7 @@ func (c *connectionUI) submit() {
 		StartPath:      c.startPath.Peek(),
 		RememberSecret: c.remember.Peek(),
 	}
-	warning, err := c.a.SubmitConnection(input)
+	_, err = c.a.SubmitConnection(input)
 	if err != nil {
 		// Keep the dialog open with the draft intact so the user can fix it.
 		c.formError.Set(err.Error())
@@ -252,9 +252,6 @@ func (c *connectionUI) submit() {
 	}
 	c.formError.Set("")
 	c.Open.Set(false)
-	if warning != "" {
-		c.ctx.Toast(warning)
-	}
 }
 
 // requestDelete shows the inline confirmation; nothing is removed yet.
