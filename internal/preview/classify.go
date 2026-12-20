@@ -1,0 +1,251 @@
+// Package preview 提供 Linux File Look 的只读预览处理：文件类型分类、
+// 文本前缀嗅探与截断，以及有资源上限的图片解码。它不依赖 UI 或远程层。
+package preview
+
+import "strings"
+
+// Kind 是预览候选类型。KindText 仅表示“可以按文本嗅探”，读入内容后仍可能
+// 被判为二进制。
+type Kind int
+
+const (
+	KindOther Kind = iota
+	KindText
+	KindImage
+	KindVideo
+)
+
+var imageExts = map[string]struct{}{
+	".jpg":  {},
+	".jpeg": {},
+	".png":  {},
+	".gif":  {},
+	".webp": {},
+	".bmp":  {},
+}
+
+var videoExts = map[string]struct{}{
+	".mp4":  {},
+	".m4v":  {},
+	".mov":  {},
+	".mkv":  {},
+	".webm": {},
+	".avi":  {},
+	".ts":   {},
+	".m2ts": {},
+}
+
+// knownBinaryExts 列出不交给文本嗅探的已知二进制类型。它与 imageExts、
+// videoExts 互斥；未列出的未知扩展名仍走嗅探，以免把少见的文本格式误判为
+// 二进制。
+var knownBinaryExts = map[string]struct{}{
+	".7z":          {},
+	".a":           {},
+	".aac":         {},
+	".aar":         {},
+	".accdb":       {},
+	".ac3":         {},
+	".aif":         {},
+	".aiff":        {},
+	".amr":         {},
+	".apk":         {},
+	".ar":          {},
+	".arw":         {},
+	".avif":        {},
+	".avro":        {},
+	".bin":         {},
+	".bks":         {},
+	".bz2":         {},
+	".bzip2":       {},
+	".cab":         {},
+	".chm":         {},
+	".class":       {},
+	".com":         {},
+	".cr2":         {},
+	".cr3":         {},
+	".cur":         {},
+	".db":          {},
+	".db3":         {},
+	".dbf":         {},
+	".deb":         {},
+	".der":         {},
+	".dex":         {},
+	".dmg":         {},
+	".dll":         {},
+	".dmp":         {},
+	".doc":         {},
+	".docm":        {},
+	".docx":        {},
+	".dng":         {},
+	".dylib":       {},
+	".ear":         {},
+	".elf":         {},
+	".eot":         {},
+	".epub":        {},
+	".exe":         {},
+	".exr":         {},
+	".fla":         {},
+	".flac":        {},
+	".gz":          {},
+	".gzip":        {},
+	".h5":          {},
+	".hdf5":        {},
+	".hdr":         {},
+	".heic":        {},
+	".heif":        {},
+	".ico":         {},
+	".icns":        {},
+	".img":         {},
+	".ipa":         {},
+	".iso":         {},
+	".jar":         {},
+	".jks":         {},
+	".jp2":         {},
+	".jpe":         {},
+	".jpf":         {},
+	".jpx":         {},
+	".jxl":         {},
+	".keystore":    {},
+	".ko":          {},
+	".lib":         {},
+	".lz":          {},
+	".lz4":         {},
+	".lzma":        {},
+	".m4a":         {},
+	".m4b":         {},
+	".m4p":         {},
+	".mdb":         {},
+	".mid":         {},
+	".midi":        {},
+	".mka":         {},
+	".mobi":        {},
+	".mp2":         {},
+	".mp3":         {},
+	".msi":         {},
+	".nef":         {},
+	".npy":         {},
+	".npz":         {},
+	".o":           {},
+	".obj":         {},
+	".odp":         {},
+	".ods":         {},
+	".odt":         {},
+	".ogg":         {},
+	".ogv":         {},
+	".onnx":        {},
+	".opus":        {},
+	".orf":         {},
+	".otf":         {},
+	".p12":         {},
+	".pack":        {},
+	".parquet":     {},
+	".pb":          {},
+	".pcx":         {},
+	".pdf":         {},
+	".pfb":         {},
+	".pfx":         {},
+	".pgm":         {},
+	".pickle":      {},
+	".pkl":         {},
+	".pnm":         {},
+	".ppm":         {},
+	".ppt":         {},
+	".pptm":        {},
+	".pptx":        {},
+	".psb":         {},
+	".psd":         {},
+	".pt":          {},
+	".pth":         {},
+	".pyc":         {},
+	".pyo":         {},
+	".raf":         {},
+	".rar":         {},
+	".raw":         {},
+	".rpm":         {},
+	".rw2":         {},
+	".safetensors": {},
+	".so":          {},
+	".sqlite":      {},
+	".sqlite3":     {},
+	".swf":         {},
+	".sys":         {},
+	".tar":         {},
+	".tbz":         {},
+	".tbz2":        {},
+	".tga":         {},
+	".tgz":         {},
+	".tif":         {},
+	".tiff":        {},
+	".ttc":         {},
+	".ttf":         {},
+	".txz":         {},
+	".vdex":        {},
+	".war":         {},
+	".wasm":        {},
+	".wav":         {},
+	".wma":         {},
+	".woff":        {},
+	".woff2":       {},
+	".xcf":         {},
+	".xls":         {},
+	".xlsm":        {},
+	".xlsx":        {},
+	".xz":          {},
+	".z":           {},
+	".zip":         {},
+	".zst":         {},
+}
+
+// extOf 返回用于分类的小写扩展名。路径的最后一段才参与判断；仅有一个前导点
+// 的隐藏文件（如 .bashrc）视为没有扩展名，而 .cover.PNG 仍取 .png。
+func extOf(name string) string {
+	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
+		name = name[i+1:]
+	}
+	dot := strings.LastIndexByte(name, '.')
+	if dot <= 0 {
+		return ""
+	}
+	return strings.ToLower(name[dot:])
+}
+
+func hasExt(name string, exts map[string]struct{}) bool {
+	ext := extOf(name)
+	if ext == "" {
+		return false
+	}
+	_, ok := exts[ext]
+	return ok
+}
+
+// IsImageExt 报告文件名是否以受支持的图片扩展名结尾（不区分大小写）。
+func IsImageExt(name string) bool {
+	return hasExt(name, imageExts)
+}
+
+// IsVideoExt 报告文件名是否以受支持的视频扩展名结尾（不区分大小写）。
+func IsVideoExt(name string) bool {
+	return hasExt(name, videoExts)
+}
+
+// IsKnownBinary 报告文件名是否具有已知的、无需嗅探的二进制扩展名。
+// 受支持的图片和视频扩展名不属于该集合。
+func IsKnownBinary(name string) bool {
+	return hasExt(name, knownBinaryExts)
+}
+
+// Classify 按最后一个扩展名（不区分大小写）给出预览候选类型。已知二进制
+// 优先判为 KindOther；无扩展名和只有前导点的隐藏文件返回 KindText，交给
+// ReadText 做内容嗅探。
+func Classify(name string) Kind {
+	if IsKnownBinary(name) {
+		return KindOther
+	}
+	if IsImageExt(name) {
+		return KindImage
+	}
+	if IsVideoExt(name) {
+		return KindVideo
+	}
+	return KindText
+}

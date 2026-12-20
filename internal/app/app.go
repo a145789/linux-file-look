@@ -1,0 +1,530 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"linux-file-look/internal/config"
+	"linux-file-look/internal/remote"
+	"linux-file-look/internal/remote/sftpfs"
+	"linux-file-look/internal/stream"
+)
+
+// Phase is the connection lifecycle shown in the window.
+type Phase int
+
+const (
+	PhaseDisconnected Phase = iota
+	PhaseConnecting
+	PhaseConnected
+	PhaseDisconnecting
+)
+
+// NavPhase is the state of loading the current directory.
+type NavPhase int
+
+const (
+	NavIdle NavPhase = iota
+	NavLoading
+	NavReady
+	NavError
+)
+
+// PreviewPhase is the state of the preview pane content.
+type PreviewPhase int
+
+const (
+	PreviewIdle PreviewPhase = iota
+	PreviewLoading
+	PreviewReady
+	PreviewUnsupported
+	PreviewError
+)
+
+// PreviewKind is the selected previewer.
+type PreviewKind int
+
+const (
+	PreviewNone PreviewKind = iota
+	PreviewText
+	PreviewImage
+	PreviewVideo
+	PreviewOther
+)
+
+// PreviewModel is an immutable snapshot published through App.Preview.
+type PreviewModel struct {
+	Phase       PreviewPhase
+	Kind        PreviewKind
+	HasEntry    bool
+	Name        string
+	TypeLabel   string
+	Size        int64
+	Message     string
+	Text        string
+	Truncated   bool
+	Empty       bool
+	Image       *ui.Bitmap
+	ImageWidth  int
+	ImageHeight int
+	VideoURL    string
+	Token       string
+	CanRetry    bool
+	CanDownload bool
+}
+
+// BannerKind selects the tone of the banner above the content.
+type BannerKind string
+
+const (
+	BannerInfo         BannerKind = "info"
+	BannerSuccess      BannerKind = "success"
+	BannerWarning      BannerKind = "warning"
+	BannerError        BannerKind = "error"
+	BannerDisconnected BannerKind = "disconnected"
+)
+
+// BannerAction is an optional action shown by the banner.
+type BannerAction string
+
+const (
+	ActionNone         BannerAction = ""
+	ActionRetryConnect BannerAction = "retry_connect"
+	ActionReconnect    BannerAction = "reconnect"
+)
+
+// Banner is a dismissible message above the file area.
+type Banner struct {
+	Kind    BannerKind
+	Message string
+	Action  BannerAction
+}
+
+// DownloadState is the active download shown in the status bar.
+type DownloadState struct {
+	Name         string
+	Dest         string
+	Written      int64
+	Total        int64
+	UnknownTotal bool
+	Canceling    bool
+}
+
+// HostKeyRequest is a pending first-use confirmation for a host key.
+type HostKeyRequest struct {
+	Host        string
+	Port        int
+	HostPort    string
+	Algorithm   string
+	Fingerprint string
+
+	decision chan bool
+}
+
+// SecretStore is the small credential interface used by the app. Production
+// uses MyGo's Secrets; tests use an in-memory store.
+type SecretStore interface {
+	Get(key string) (value string, found bool, err error)
+	Set(key, value string) error
+	Delete(key string) error
+}
+
+// Connector opens one SSH/SFTP session. It exists so the app can be tested
+// without a real SSH server.
+type Connector interface {
+	Connect(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (fs remote.FS, closer io.Closer, warning string, err error)
+}
+
+// ConnectorFunc adapts a function to Connector.
+type ConnectorFunc func(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (fs remote.FS, closer io.Closer, warning string, err error)
+
+func (f ConnectorFunc) Connect(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
+	return f(ctx, cfg, prompt)
+}
+
+// Options configures an App instance.
+type Options struct {
+	ConfigPath     string
+	KnownHostsPath string
+	Secrets        SecretStore
+	Connector      Connector
+	Logger         *log.Logger
+	DialTimeout    time.Duration
+	Stream         *stream.Service // optional; tests may supply one
+}
+
+type sessionCreds struct {
+	password   string
+	passphrase string
+}
+
+// App owns the connection, navigation, preview and download state. All methods
+// that change signals must be called on the UI thread (or in tests, on the
+// thread pumping posted work). Background work reports through post.
+type App struct {
+	logger         *log.Logger
+	cfgPath        string
+	knownHostsPath string
+	dialTimeout    time.Duration
+	cfg            config.Config
+	secrets        SecretStore
+	connector      Connector
+	rootCtx        context.Context
+	rootCancel     context.CancelFunc
+	stream         *stream.Service
+
+	dispatchMu sync.RWMutex
+	post       func(func())
+	after      func(time.Duration, func()) func()
+	closed     bool
+
+	// Public reactive state read by the UI.
+	Profiles         *ui.Signal[[]config.Connection]
+	LastConnectionID *ui.Signal[string]
+	Phase            *ui.Signal[Phase]
+	ActiveProfile    *ui.Signal[*config.Connection]
+	HomePath         *ui.Signal[string]
+	CurrentPath      *ui.Signal[string]
+	Entries          *ui.Signal[[]remote.Entry]
+	NavPhase         *ui.Signal[NavPhase]
+	NavError         *ui.Signal[string]
+	ShowHidden       *ui.Signal[bool]
+	PreviewVisible   *ui.Signal[bool]
+	TableLayout      *ui.Signal[ui.TableLayout]
+	Selected         *ui.Set[string]
+	Preview          *ui.Signal[*PreviewModel]
+	Download         *ui.Signal[*DownloadState]
+	Banner           *ui.Signal[*Banner]
+	PendingHostKey   *ui.Signal[*HostKeyRequest]
+	CanBack          *ui.Signal[bool]
+	CanForward       *ui.Signal[bool]
+	RetryAvailable   *ui.Signal[bool]
+	Dropped          *ui.Signal[bool]
+
+	// Session state, owned by the UI thread.
+	gen             uint64
+	connCtx         context.Context
+	connCancel      context.CancelFunc
+	sessionFS       remote.FS
+	sessionCloser   io.Closer
+	activeProfile   *config.Connection
+	activeCreds     sessionCreds
+	retryProfile    *config.Connection
+	retryCreds      sessionCreds
+	retryResume     string
+	back            []string
+	forward         []string
+	allEntries      []remote.Entry
+	lastSelection   []string
+	navReq          uint64
+	navCancel       context.CancelFunc
+	activateSeq     uint64
+	activateCancel  context.CancelFunc
+	previewReq      uint64
+	previewCancel   context.CancelFunc
+	debounceCancel  func()
+	previewToken    string
+	previewEntry    *remote.Entry
+	previewOrdinary bool
+	downloadCancel  context.CancelFunc
+	downloadID      uint64
+	background      sync.WaitGroup
+	shutdownOnce    sync.Once
+}
+
+// New loads configuration and constructs the app. It does not start a
+// connection.
+func New(opts Options) (*App, error) {
+	if opts.Secrets == nil {
+		return nil, errors.New("app: a secret store is required")
+	}
+	if opts.Connector == nil {
+		return nil, errors.New("app: a connector is required")
+	}
+	if opts.ConfigPath == "" {
+		return nil, errors.New("app: a config path is required")
+	}
+	if opts.DialTimeout <= 0 {
+		opts.DialTimeout = 15 * time.Second
+	}
+	svc := opts.Stream
+	if svc == nil {
+		var err error
+		svc, err = stream.New()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	cfg, warning, loadErr := config.Load(opts.ConfigPath)
+	if warning == "" && loadErr != nil {
+		warning = "配置无法读取，已使用默认配置"
+	}
+	if warning == "" && len(cfg.Connections) == 0 && cfg.LastConnectionID != "" {
+		cfg.LastConnectionID = ""
+	}
+
+	layout := parseTableLayout(cfg.TableColumns)
+	profiles := append([]config.Connection(nil), cfg.Connections...)
+	if profiles == nil {
+		profiles = []config.Connection{}
+	}
+
+	a := &App{
+		logger:           opts.Logger,
+		cfgPath:          opts.ConfigPath,
+		knownHostsPath:   opts.KnownHostsPath,
+		dialTimeout:      opts.DialTimeout,
+		cfg:              cfg,
+		secrets:          opts.Secrets,
+		connector:        opts.Connector,
+		stream:           svc,
+		Profiles:         ui.NewSignalFunc(profiles, slices.Equal),
+		LastConnectionID: ui.NewSignal(cfg.LastConnectionID),
+		Phase:            ui.NewSignal(PhaseDisconnected),
+		ActiveProfile:    ui.NewSignal[*config.Connection](nil),
+		HomePath:         ui.NewSignal(""),
+		CurrentPath:      ui.NewSignal(""),
+		Entries:          ui.NewSignalFunc([]remote.Entry{}, slices.Equal),
+		NavPhase:         ui.NewSignal(NavIdle),
+		NavError:         ui.NewSignal(""),
+		ShowHidden:       ui.NewSignal(cfg.ShowHidden),
+		PreviewVisible:   ui.NewSignal(cfg.PreviewVisible),
+		TableLayout:      ui.NewSignalFunc(layout, ui.TableLayout.Equal),
+		Selected:         ui.NewSet[string](),
+		Preview:          ui.NewSignal(idlePreview()),
+		Download:         ui.NewSignal[*DownloadState](nil),
+		Banner:           ui.NewSignal[*Banner](nil),
+		PendingHostKey:   ui.NewSignal[*HostKeyRequest](nil),
+		CanBack:          ui.NewSignal(false),
+		CanForward:       ui.NewSignal(false),
+		RetryAvailable:   ui.NewSignal(false),
+		Dropped:          ui.NewSignal(false),
+	}
+	a.post = func(fn func()) { fn() }
+	a.after = func(d time.Duration, fn func()) func() {
+		t := time.AfterFunc(d, fn)
+		return func() { t.Stop() }
+	}
+	a.rootCtx, a.rootCancel = context.WithCancel(context.Background())
+	if warning != "" {
+		a.Banner.Set(&Banner{Kind: BannerWarning, Message: warning})
+	}
+	svc.SetErrorHandler(func(token string, err error) {
+		a.dispatch(func() {
+			if a.closed || token == "" || token != a.previewToken {
+				return
+			}
+			if remote.IsDisconnect(err) {
+				a.handleTransportError(a.gen, err)
+			} else if remote.KindOf(err) != remote.KindCanceled {
+				a.PreviewPlaybackFailed(token, err)
+			}
+		})
+	})
+	if loadErr != nil {
+		a.logf("config load warning: %v", loadErr)
+	}
+	a.logf("config loaded: %d connection(s)", len(a.cfg.Connections))
+	return a, nil
+}
+
+func idlePreview() *PreviewModel {
+	return &PreviewModel{Phase: PreviewIdle, Kind: PreviewNone, Message: "选择一个文件以预览"}
+}
+
+func parseTableLayout(raw json.RawMessage) ui.TableLayout {
+	var layout ui.TableLayout
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &layout)
+	}
+	if layout.Widths == nil {
+		layout.Widths = map[string]float32{}
+	}
+	return layout
+}
+
+// Attach installs the UI's main-thread dispatcher and timer. Production passes
+// ui.Context.Post and ui.Context.After. Call before any user interaction.
+func (a *App) Attach(post func(func()), after func(time.Duration, func()) func()) {
+	a.dispatchMu.Lock()
+	defer a.dispatchMu.Unlock()
+	if post != nil {
+		a.post = post
+	}
+	if after != nil {
+		a.after = after
+	}
+}
+
+func (a *App) dispatch(fn func()) {
+	a.dispatchMu.RLock()
+	post := a.post
+	a.dispatchMu.RUnlock()
+	post(fn)
+}
+
+func (a *App) scheduleAfter(d time.Duration, fn func()) func() {
+	a.dispatchMu.RLock()
+	after := a.after
+	a.dispatchMu.RUnlock()
+	return after(d, fn)
+}
+
+func (a *App) logf(format string, args ...any) {
+	if a.logger != nil {
+		a.logger.Printf(format, args...)
+	}
+}
+
+func (a *App) setBanner(kind BannerKind, message string, action BannerAction) {
+	if message == "" {
+		return
+	}
+	a.Banner.Set(&Banner{Kind: kind, Message: message, Action: action})
+}
+
+// ShowError shows a dismissible error banner for UI-level failures such as a
+// native file dialog failing to open.
+func (a *App) ShowError(message string) {
+	if a.closed || message == "" {
+		return
+	}
+	a.setBanner(BannerError, message, ActionNone)
+}
+
+// DismissBanner closes the current banner.
+func (a *App) DismissBanner() {
+	a.Banner.Set(nil)
+}
+
+// RunBannerAction invokes the action attached to the current banner.
+func (a *App) RunBannerAction() {
+	b := a.Banner.Peek()
+	if b == nil {
+		return
+	}
+	switch b.Action {
+	case ActionRetryConnect, ActionReconnect:
+		_ = a.Reconnect()
+	}
+}
+
+func (a *App) publishProfiles() {
+	profiles := append([]config.Connection(nil), a.cfg.Connections...)
+	if profiles == nil {
+		profiles = []config.Connection{}
+	}
+	a.Profiles.Set(profiles)
+	a.LastConnectionID.Set(a.cfg.LastConnectionID)
+}
+
+func (a *App) persistConfig() error {
+	return config.Save(a.cfgPath, a.cfg)
+}
+
+func (a *App) savePreference(context string) {
+	if err := a.persistConfig(); err != nil {
+		a.logf("save config (%s): %v", context, err)
+		if a.Banner.Peek() == nil {
+			a.setBanner(BannerWarning, "无法保存设置："+err.Error(), ActionNone)
+		}
+	}
+}
+
+// ConnectionByID returns the saved connection profile.
+func (a *App) ConnectionByID(id string) (config.Connection, bool) {
+	for _, c := range a.cfg.Connections {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return config.Connection{}, false
+}
+
+// InitialConnection returns the last used saved connection, if it still exists.
+func (a *App) InitialConnection() (config.Connection, bool) {
+	return a.ConnectionByID(a.cfg.LastConnectionID)
+}
+
+// SavedSecrets reports which credentials currently exist for a profile, for
+// the "saved, leave blank to reuse" placeholder.
+type SavedSecrets struct {
+	Password   bool
+	Passphrase bool
+}
+
+func (a *App) HasSavedSecret(c config.Connection) SavedSecrets {
+	var out SavedSecrets
+	if c.ID == "" || !c.RememberSecret {
+		return out
+	}
+	pwKey, ppKey := config.SecretKeys(c.ID)
+	if value, found, err := a.secrets.Get(pwKey); err == nil && found && value != "" {
+		out.Password = true
+	}
+	if value, found, err := a.secrets.Get(ppKey); err == nil && found && value != "" {
+		out.Passphrase = true
+	}
+	return out
+}
+
+// Shutdown cancels all background work, closes the SSH/SFTP session, stops the
+// stream listener and removes any partial download. It is safe to call more
+// than once and does not write UI signals.
+func (a *App) Shutdown() {
+	a.shutdownOnce.Do(func() {
+		a.closed = true
+		a.gen++
+		a.rootCancel()
+		if a.connCancel != nil {
+			a.connCancel()
+		}
+		if a.navCancel != nil {
+			a.navCancel()
+		}
+		if a.activateCancel != nil {
+			a.activateCancel()
+		}
+		if a.previewCancel != nil {
+			a.previewCancel()
+		}
+		if a.debounceCancel != nil {
+			a.debounceCancel()
+		}
+		if a.previewToken != "" {
+			a.stream.Revoke(a.previewToken)
+			a.previewToken = ""
+		}
+		if a.downloadCancel != nil {
+			a.downloadCancel()
+		}
+		if a.sessionCloser != nil {
+			_ = a.sessionCloser.Close()
+			a.sessionCloser = nil
+			a.sessionFS = nil
+		}
+		done := make(chan struct{})
+		go func() {
+			a.background.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			a.logf("shutdown: background cleanup timed out")
+		}
+		if err := a.stream.Close(); err != nil {
+			a.logf("stream close: %v", err)
+		}
+		a.logf("shutdown complete")
+	})
+}

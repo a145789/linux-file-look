@@ -1,0 +1,1821 @@
+package ui
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	iofs "io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	mgo "github.com/egoist/mygo/ui"
+
+	"linux-file-look/internal/app"
+	"linux-file-look/internal/config"
+	"linux-file-look/internal/remote"
+	"linux-file-look/internal/remote/sftpfs"
+)
+
+// ---------------------------------------------------------------------------
+// Test doubles
+// ---------------------------------------------------------------------------
+
+type shellTestSecrets struct {
+	mu   sync.Mutex
+	data map[string]string
+}
+
+func newShellTestSecrets() *shellTestSecrets {
+	return &shellTestSecrets{data: map[string]string{}}
+}
+
+func (s *shellTestSecrets) Get(key string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.data[key]
+	return v, ok, nil
+}
+
+func (s *shellTestSecrets) Set(key, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data[key] = value
+	return nil
+}
+
+func (s *shellTestSecrets) Delete(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.data, key)
+	return nil
+}
+
+// shellTestReader is a read-only remote.Reader over an in-memory slice.
+type shellTestReader struct {
+	*bytes.Reader
+}
+
+func (r *shellTestReader) Close() error { return nil }
+
+type shellTestFS struct {
+	mu         sync.Mutex
+	home       string
+	dirs       map[string][]remote.Entry
+	files      map[string][]byte
+	listErrors map[string]error
+	listCalls  int
+	// Optional gate to hold one directory's List open, to observe the loading
+	// state deterministically.
+	blockListDir string
+	blockListCh  chan struct{}
+	listStarted  chan struct{}
+}
+
+func shellTestNewFS() *shellTestFS {
+	now := time.Date(2026, 12, 20, 10, 30, 0, 0, time.UTC)
+	file := func(p string, size int64, mtime time.Time) remote.Entry {
+		return remote.Entry{
+			Path: p, Name: path.Base(p), Size: size, ModTime: mtime,
+			Mode: 0o644, Type: "file",
+		}
+	}
+	dir := func(p string, mtime time.Time) remote.Entry {
+		return remote.Entry{
+			Path: p, Name: path.Base(p), IsDir: true, ModTime: mtime,
+			Mode: iofs.ModeDir | 0o755, Type: "dir",
+		}
+	}
+	logText := "hello log\nsecond line\n"
+	fs := &shellTestFS{
+		home:       "/home/u",
+		dirs:       map[string][]remote.Entry{},
+		files:      map[string][]byte{},
+		listErrors: map[string]error{},
+	}
+	fs.dirs["/"] = []remote.Entry{
+		dir("/home", now),
+		dir("/var", now),
+	}
+	fs.dirs["/home"] = []remote.Entry{dir("/home/u", now)}
+	fs.dirs["/home/u"] = []remote.Entry{
+		dir("/home/u/docs", now),
+		file("/home/u/app.log", int64(len(logText)), now.Add(-time.Hour)),
+		{Path: "/home/u/link", Name: "link", IsSymlink: true, Size: 12, ModTime: now, Mode: iofs.ModeSymlink | 0o777, Type: "symlink"},
+		file("/home/u/.bashrc", int64(len("# bashrc\n")), now.Add(-2*time.Hour)),
+	}
+	fs.dirs["/home/u/docs"] = []remote.Entry{
+		file("/home/u/docs/readme.txt", int64(len("read me\n")), now.Add(-3*time.Hour)),
+	}
+	fs.dirs["/var"] = []remote.Entry{
+		dir("/var/log", now),
+	}
+	fs.dirs["/var/log"] = []remote.Entry{}
+	fs.files["/home/u/app.log"] = []byte(logText)
+	fs.files["/home/u/.bashrc"] = []byte("# bashrc\n")
+	fs.files["/home/u/docs/readme.txt"] = []byte("read me\n")
+	return fs
+}
+
+func (f *shellTestFS) setDir(dir string, entries ...remote.Entry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dirs[dir] = entries
+}
+
+func (f *shellTestFS) setListError(dir string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil {
+		delete(f.listErrors, dir)
+	} else {
+		f.listErrors[dir] = err
+	}
+}
+
+func (f *shellTestFS) listCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listCalls
+}
+
+func (f *shellTestFS) RealPath(ctx context.Context, p string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if p == "" || p == "." {
+		return f.home, nil
+	}
+	if !strings.HasPrefix(p, "/") {
+		return path.Join(f.home, p), nil
+	}
+	return path.Clean(p), nil
+}
+
+func (f *shellTestFS) List(ctx context.Context, dir string) ([]remote.Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.listCalls++
+	if err, ok := f.listErrors[dir]; ok {
+		f.mu.Unlock()
+		return nil, err
+	}
+	entries, ok := f.dirs[dir]
+	blockDir, block, started := f.blockListDir, f.blockListCh, f.listStarted
+	f.mu.Unlock()
+	if !ok {
+		return nil, remote.Wrap(remote.KindNotExist, "list", errors.New("no such directory"))
+	}
+	out := slices.Clone(entries)
+	if block != nil && dir == blockDir {
+		if started != nil {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return out, nil
+}
+
+func (f *shellTestFS) Stat(ctx context.Context, p string) (remote.Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return remote.Entry{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cleaned := path.Clean(p)
+	for dir, entries := range f.dirs {
+		for _, e := range entries {
+			if e.Path != cleaned {
+				continue
+			}
+			if e.IsSymlink && cleaned == "/home/u/link" {
+				// The sample link points at the docs folder.
+				for _, target := range f.dirs["/home/u"] {
+					if target.Path == "/home/u/docs" {
+						out := target
+						return out, nil
+					}
+				}
+			}
+			out := e
+			out.IsSymlink = false
+			return out, nil
+		}
+		_ = dir
+	}
+	return remote.Entry{}, remote.Wrap(remote.KindNotExist, "stat", errors.New("no such file"))
+}
+
+func (f *shellTestFS) Open(ctx context.Context, p string) (remote.Reader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	data, ok := f.files[p]
+	f.mu.Unlock()
+	if !ok {
+		return nil, remote.Wrap(remote.KindNotExist, "open", errors.New("no such file"))
+	}
+	return &shellTestReader{bytes.NewReader(slices.Clone(data))}, nil
+}
+
+type shellTestCloser struct{}
+
+func (shellTestCloser) Close() error { return nil }
+
+type shellTestConnector struct {
+	mu     sync.Mutex
+	fs     *shellTestFS
+	err    error
+	block  chan struct{}
+	notice chan struct{}
+	calls  int
+}
+
+func (c *shellTestConnector) Connect(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
+	c.mu.Lock()
+	c.calls++
+	fs, err, block, notice := c.fs, c.err, c.block, c.notice
+	c.mu.Unlock()
+	if notice != nil {
+		select {
+		case notice <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, nil, "", ctx.Err()
+		}
+	}
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if fs == nil {
+		return nil, nil, "", remote.Wrap(remote.KindRefused, "dial", errors.New("no test filesystem"))
+	}
+	return fs, shellTestCloser{}, "", nil
+}
+
+func (c *shellTestConnector) setErr(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.err = err
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+type shellTestHarness struct {
+	t          *testing.T
+	dir        string
+	cfgPath    string
+	initialRaw string
+	a          *app.App
+	tt         *mgo.Tester
+	fs         *shellTestFS
+	connector  *shellTestConnector
+	secrets    *shellTestSecrets
+	width      float32
+	height     float32
+	closed     bool
+}
+
+func shellTestMount(t *testing.T, fs *shellTestFS, cfg config.Config, width, height float32) *shellTestHarness {
+	t.Helper()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatalf("save initial config: %v", err)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read initial config: %v", err)
+	}
+	connector := &shellTestConnector{fs: fs}
+	secrets := newShellTestSecrets()
+	a, err := app.New(app.Options{
+		ConfigPath:     cfgPath,
+		KnownHostsPath: filepath.Join(dir, "known_hosts"),
+		Secrets:        secrets,
+		Connector:      connector,
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	h := &shellTestHarness{
+		t: t, dir: dir, cfgPath: cfgPath, initialRaw: string(raw), a: a, fs: fs,
+		connector: connector, secrets: secrets, width: width, height: height,
+	}
+	tt := mgo.NewTester(Root(a), width, height)
+	h.tt = tt
+	t.Cleanup(func() {
+		if !h.closed {
+			tt.Close()
+		}
+		a.Shutdown()
+	})
+	h.tt.Frame()
+	return h
+}
+
+func (h *shellTestHarness) waitFor(what string, cond func() bool) {
+	h.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h.tt.Frame()
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("timed out waiting for %s; phase=%v nav=%v path=%q texts=%q",
+				what, h.a.Phase.Peek(), h.a.NavPhase.Peek(), h.a.CurrentPath.Peek(), h.tt.Texts())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func (h *shellTestHarness) connect(host, user string, port int) {
+	h.t.Helper()
+	_, err := h.a.SubmitConnection(app.ConnectionInput{
+		Host: host, Port: port, Username: user,
+		AuthMethod: config.AuthPassword, Password: "pw",
+	})
+	if err != nil {
+		h.t.Fatalf("SubmitConnection: %v", err)
+	}
+	h.waitFor("connected and ready", func() bool {
+		return h.a.Phase.Peek() == app.PhaseConnected && h.a.NavPhase.Peek() == app.NavReady
+	})
+}
+
+func (h *shellTestHarness) savedConfig() config.Config {
+	h.t.Helper()
+	cfg, warning, err := config.Load(h.cfgPath)
+	if err != nil || warning != "" {
+		h.t.Fatalf("load config: warning=%q err=%v", warning, err)
+	}
+	return cfg
+}
+
+func shellTestCheckInside(t *testing.T, b mgo.Rect, w, h float32, what string) {
+	t.Helper()
+	if b.W <= 0 || b.H <= 0 {
+		t.Errorf("%s has no visible box: %+v", what, b)
+		return
+	}
+	if b.X < -0.5 || b.Y < -0.5 || b.X+b.W > w+0.5 || b.Y+b.H > h+0.5 {
+		t.Errorf("%s is outside the %.0fx%.0f window: %+v", what, w, h, b)
+	}
+}
+
+func shellTestButton(t *testing.T, tt *mgo.Tester, name string) mgo.AccessInfo {
+	t.Helper()
+	info, ok := tt.AccessByRole(mgo.RoleButton, name)
+	if !ok {
+		t.Fatalf("button %q not found; access: %s", name, shellTestAccessSummary(tt))
+	}
+	return info
+}
+
+func shellTestAccessSummary(tt *mgo.Tester) string {
+	var parts []string
+	for _, info := range tt.AccessAll() {
+		parts = append(parts, string(info.Role)+":"+info.Name)
+	}
+	return strings.Join(parts, " | ")
+}
+
+func shellTestCheckDiagnostics(t *testing.T, tt *mgo.Tester) {
+	t.Helper()
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Errorf("signal writes in owned scopes: %v", w)
+	}
+	if s := tt.StaticEffects(); len(s) > 0 {
+		t.Errorf("watches that read no signal: %v", s)
+	}
+}
+
+func shellTestMenuItems(tt *mgo.Tester) map[string]bool {
+	menu := tt.SystemMenu()
+	out := map[string]bool{}
+	if menu == nil {
+		return out
+	}
+	for _, it := range menu.Items {
+		out[it.Label] = it.Enabled
+	}
+	return out
+}
+
+func shellTestMenuChecked(tt *mgo.Tester, label string) bool {
+	menu := tt.SystemMenu()
+	if menu == nil {
+		return false
+	}
+	for _, it := range menu.Items {
+		if it.Label == label {
+			return it.Checked
+		}
+	}
+	return false
+}
+
+// shellTestWantDisabled checks the enabled/disabled state of a named button.
+func shellTestWantDisabled(t *testing.T, tt *mgo.Tester, name string, wantDisabled bool) {
+	t.Helper()
+	info := shellTestButton(t, tt, name)
+	if info.Disabled != wantDisabled {
+		t.Errorf("button %q disabled=%v, want %v", name, info.Disabled, wantDisabled)
+	}
+}
+
+// shellTestDoubleClick sends a single click followed by a double click at p,
+// as a user's double click arrives from the system (the click count starts
+// over on another element).
+func shellTestDoubleClick(tt *mgo.Tester, p mgo.Point) {
+	tt.ClickCount(p, 1)
+	tt.ClickCount(p, 2)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+func TestShellRootDisconnectedState(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 900, 560)
+	tt := h.tt
+
+	if !tt.HasText("连接到 Linux 主机后，可在这里只读浏览远程文件。") {
+		t.Errorf("missing disconnected empty-state hint; texts: %q", tt.Texts())
+	}
+	if !tt.HasExactText("新建连接") {
+		t.Errorf("missing primary 新建连接 action; texts: %q", tt.Texts())
+	}
+	if !tt.HasExactText("未连接") {
+		t.Errorf("missing 未连接 placeholder/status; texts: %q", tt.Texts())
+	}
+	if !tt.HasExactText("还没有保存的连接") {
+		t.Errorf("missing empty profiles hint; texts: %q", tt.Texts())
+	}
+	if !tt.Checked("预览") {
+		t.Errorf("预览 toggle should start checked (preview visible by default)")
+	}
+	if tt.Checked("隐藏文件") {
+		t.Errorf("隐藏文件 toggle should start unchecked")
+	}
+	if !tt.HasExactText("隐藏文件") || !tt.HasExactText("下载") || !tt.HasExactText("预览") || !tt.HasExactText("连接") {
+		t.Errorf("toolbar labels missing; texts: %q", tt.Texts())
+	}
+
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+	}{
+		{"后退", true}, {"前进", true}, {"上一级", true}, {"刷新", true},
+		{"隐藏文件", false}, {"预览", false}, {"下载", true}, {"连接", false},
+		{"家目录", true}, {"根目录 /", true}, {"管理连接…", false}, {"新建连接", false},
+	} {
+		if tc.name == "隐藏文件" || tc.name == "预览" {
+			// These two are found by their visible text; they have no Label.
+			continue
+		}
+		info := shellTestButton(t, tt, tc.name)
+		if info.Disabled != tc.disabled {
+			t.Errorf("button %q disabled=%v, want %v", tc.name, info.Disabled, tc.disabled)
+		}
+		shellTestCheckInside(t, info.Bounds, 900, 560, "button "+tc.name)
+	}
+
+	// The two toggles take their accessible name from their visible text.
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+	}{
+		{"隐藏文件", false}, {"预览", false},
+	} {
+		info := shellTestButton(t, tt, tc.name)
+		if info.Disabled != tc.disabled {
+			t.Errorf("button %q disabled=%v, want %v", tc.name, info.Disabled, tc.disabled)
+		}
+		shellTestCheckInside(t, info.Bounds, 900, 560, "button "+tc.name)
+	}
+
+	// Key controls sit inside the minimum window and do not overlap each other.
+	names := []string{"后退", "前进", "上一级", "刷新", "隐藏文件", "预览", "下载", "连接"}
+	boxes := make([]mgo.Rect, len(names))
+	for i, name := range names {
+		boxes[i] = shellTestButton(t, tt, name).Bounds
+		shellTestCheckInside(t, boxes[i], 900, 560, "toolbar "+name)
+	}
+	for i := 0; i < len(boxes); i++ {
+		for j := i + 1; j < len(boxes); j++ {
+			if boxes[i].X < boxes[j].X+boxes[j].W && boxes[j].X < boxes[i].X+boxes[i].W &&
+				boxes[i].Y < boxes[j].Y+boxes[j].H && boxes[j].Y < boxes[i].Y+boxes[i].H {
+				t.Errorf("toolbar buttons %q and %q overlap: %+v %+v", names[i], names[j], boxes[i], boxes[j])
+			}
+		}
+	}
+	if r, ok := tt.Find("地址栏"); !ok {
+		t.Errorf("address bar not found")
+	} else {
+		shellTestCheckInside(t, r, 900, 560, "address bar")
+		for i, b := range boxes {
+			if r.X < b.X+b.W && b.X < r.X+r.W && r.Y < b.Y+b.H && b.Y < r.Y+r.H {
+				t.Errorf("address bar %+v overlaps toolbar button %q %+v", r, names[i], b)
+			}
+		}
+	}
+
+	// Mounting the window must not rewrite config.json without a user change.
+	if raw, err := os.ReadFile(h.cfgPath); err != nil || string(raw) != h.initialRaw {
+		t.Errorf("mounting the view changed config.json: err=%v\nbefore: %s\nafter:  %s", err, h.initialRaw, raw)
+	}
+
+	// Ctrl+L is a no-op while disconnected (there is no remote path to edit).
+	tt.Key(mgo.Ctrl, mgo.KeyL)
+	tt.Frame()
+	if tt.HasExactText("远程路径") {
+		t.Errorf("Ctrl+L must not open the address editor while disconnected")
+	}
+
+	// No-op command guards: with nothing selected/available these return
+	// without touching the native dialog or clipboard.
+	startDownloadDialog(h.a)
+	copySelectedPaths(h.a)
+
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellConnectionDialogOpensFromAllEntries(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1000, 640)
+	tt := h.tt
+
+	if err := tt.Click("连接"); err != nil {
+		t.Fatalf("click toolbar 连接: %v", err)
+	}
+	if !tt.HasExactText("连接管理") {
+		t.Fatalf("toolbar 连接 did not open the connection manager; texts: %q", tt.Texts())
+	}
+	// The dialog is modal: its own title and fields show, the shell behind is inert.
+	if _, ok := tt.AccessByRole(mgo.RoleDialog, "连接管理"); !ok {
+		t.Errorf("connection manager dialog not exposed as RoleDialog; access: %s", shellTestAccessSummary(tt))
+	}
+	tt.Key(0, mgo.KeyEscape)
+	tt.Frame()
+	if tt.HasExactText("连接管理") {
+		t.Fatalf("Escape did not close the connection manager")
+	}
+
+	if err := tt.Click("管理连接…"); err != nil {
+		t.Fatalf("click sidebar 管理连接…: %v", err)
+	}
+	if !tt.HasExactText("连接管理") {
+		t.Fatalf("sidebar 管理连接… did not open the connection manager; texts: %q", tt.Texts())
+	}
+	tt.Key(0, mgo.KeyEscape)
+	tt.Frame()
+	if tt.HasExactText("连接管理") {
+		t.Fatalf("Escape did not close the connection manager (sidebar entry)")
+	}
+
+	if err := tt.Click("新建连接"); err != nil {
+		t.Fatalf("click empty-state 新建连接: %v", err)
+	}
+	if !tt.HasExactText("连接管理") {
+		t.Fatalf("empty-state 新建连接 did not open the connection manager; texts: %q", tt.Texts())
+	}
+	tt.Key(0, mgo.KeyEscape)
+	tt.Frame()
+
+	if h.a.Phase.Peek() != app.PhaseDisconnected || h.connector.calls != 0 {
+		t.Errorf("opening the manager must not connect; phase=%v calls=%d", h.a.Phase.Peek(), h.connector.calls)
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellSidebarProfiles(t *testing.T) {
+	fs := shellTestNewFS()
+	cfg := config.Default()
+	cfg.Connections = []config.Connection{
+		{ID: "p1", Name: "alpha", Host: "a.example", Port: 22, Username: "alice", AuthMethod: config.AuthPassword, RememberSecret: true},
+		{ID: "p2", Name: "beta", Host: "b.example", Port: 2222, Username: "bob", AuthMethod: config.AuthPassword, RememberSecret: false},
+	}
+	h := shellTestMount(t, fs, cfg, 900, 560)
+	tt := h.tt
+
+	if !tt.HasExactText("○ alpha") || !tt.HasExactText("○ beta") {
+		t.Fatalf("saved profiles not listed as inactive; texts: %q", tt.Texts())
+	}
+	if tt.HasExactText("● alpha") || tt.HasExactText("● beta") {
+		t.Errorf("no profile should be active before connecting")
+	}
+	if !tt.Checked("预览") || tt.Checked("隐藏文件") {
+		t.Errorf("preferences from config not reflected")
+	}
+
+	// Active connection gets the filled marker. This is a pure binding test of
+	// the sidebar row; the app sets ActiveProfile itself while connecting.
+	active := cfg.Connections[1]
+	h.a.ActiveProfile.Set(&active)
+	tt.Frame()
+	if !tt.HasExactText("● beta") || !tt.HasExactText("○ alpha") {
+		t.Errorf("active marker not updated; texts: %q", tt.Texts())
+	}
+	h.a.ActiveProfile.Set(nil)
+	tt.Frame()
+	if !tt.HasExactText("○ beta") {
+		t.Errorf("active marker not cleared; texts: %q", tt.Texts())
+	}
+	if h.connector.calls != 0 {
+		t.Errorf("listing profiles must not connect")
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellConfigPreferencesApplied(t *testing.T) {
+	fs := shellTestNewFS()
+	cfg := config.Default()
+	cfg.ShowHidden = true
+	cfg.PreviewVisible = false
+	h := shellTestMount(t, fs, cfg, 900, 560)
+	tt := h.tt
+
+	if !tt.Checked("隐藏文件") {
+		t.Errorf("隐藏文件 toggle should follow config ShowHidden=true")
+	}
+	if tt.Checked("预览") {
+		t.Errorf("预览 toggle should follow config PreviewVisible=false")
+	}
+	// With the preview collapsed the split gives the room to the list pane.
+	if r, ok := tt.Find("地址栏"); !ok || r.W <= 0 {
+		t.Errorf("address bar missing")
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellConnectedTableNavigationAndPreview(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1280, 800)
+	tt := h.tt
+
+	h.connect("h.example", "u", 2222)
+
+	if !tt.HasText("已连接 u@h.example:2222 · 只读") {
+		t.Errorf("status bar missing connected text; texts: %q", tt.Texts())
+	}
+	if !tt.HasText("3 项") {
+		t.Errorf("status bar should count 3 visible entries; texts: %q", tt.Texts())
+	}
+	if !tt.HasText("文件列表") {
+		t.Errorf("file table missing; texts: %q", tt.Texts())
+	}
+	for _, want := range []string{"▸ docs", "  app.log", "↪ link"} {
+		if !tt.HasExactText(want) {
+			t.Errorf("row text %q missing; texts: %q", want, tt.Texts())
+		}
+	}
+	if tt.HasText(".bashrc") {
+		t.Errorf("hidden entry must not show by default")
+	}
+	for _, want := range []string{"名称", "修改时间", "类型", "大小"} {
+		if !tt.HasExactText(want) {
+			t.Errorf("column title %q missing; texts: %q", want, tt.Texts())
+		}
+	}
+	// Breadcrumb shows the absolute path segments (as buttons) and the toolbar
+	// reflects state.
+	for _, crumb := range []string{"/", "home", "u"} {
+		if _, ok := tt.AccessByRole(mgo.RoleButton, crumb); !ok {
+			t.Errorf("breadcrumb button %q missing; access: %s", crumb, shellTestAccessSummary(tt))
+		}
+	}
+	if tt.HasExactText("未连接") {
+		t.Errorf("placeholder 未连接 must not show while connected")
+	}
+	// Toolbar state while connected.
+	shellTestWantDisabled(t, tt, "后退", true)
+	shellTestWantDisabled(t, tt, "前进", true)
+	shellTestWantDisabled(t, tt, "上一级", false)
+	shellTestWantDisabled(t, tt, "刷新", false)
+	shellTestWantDisabled(t, tt, "下载", true)
+	shellTestWantDisabled(t, tt, "家目录", false)
+	shellTestWantDisabled(t, tt, "根目录 /", false)
+	shellTestWantDisabled(t, tt, "管理连接…", true)
+	if info := shellTestButton(t, tt, "断开"); info.Disabled {
+		t.Errorf("断开 button should be enabled while connected")
+	}
+
+	// Selecting a file updates counts, download and (after the 150 ms debounce)
+	// the preview pane.
+	if err := tt.Click("  app.log"); err != nil {
+		t.Fatalf("click app.log row: %v", err)
+	}
+	tt.Frame()
+	if got := h.a.SelectedPaths(); !slices.Equal(got, []string{"/home/u/app.log"}) {
+		t.Fatalf("selection = %v, want [/home/u/app.log]", got)
+	}
+	if !tt.HasText("已选 1 项") {
+		t.Errorf("status bar missing selected count; texts: %q", tt.Texts())
+	}
+	shellTestWantDisabled(t, tt, "下载", false)
+	tt.Advance(200 * time.Millisecond)
+	h.waitFor("preview ready", func() bool {
+		p := h.a.Preview.Peek()
+		return p != nil && p.Phase == app.PreviewReady
+	})
+	if !tt.HasText("hello log") {
+		t.Errorf("preview text not shown; texts: %q", tt.Texts())
+	}
+
+	// Enter on the selected row keeps it previewed; clicking the folder row and
+	// pressing Enter enters the directory.
+	if err := tt.Click("▸ docs"); err != nil {
+		t.Fatalf("click docs row: %v", err)
+	}
+	tt.Frame()
+	if got := h.a.SelectedPaths(); !slices.Equal(got, []string{"/home/u/docs"}) {
+		t.Fatalf("selection after clicking folder = %v", got)
+	}
+	// A selected folder cannot be downloaded.
+	shellTestWantDisabled(t, tt, "下载", true)
+	tt.Key(0, mgo.KeyEnter)
+	h.waitFor("enter docs", func() bool {
+		return h.a.CurrentPath.Peek() == "/home/u/docs" && h.a.NavPhase.Peek() == app.NavReady
+	})
+	if !tt.HasText("readme.txt") || tt.HasText("app.log") {
+		t.Errorf("table not replaced by docs folder; texts: %q", tt.Texts())
+	}
+	if !tt.HasText("1 项") {
+		t.Errorf("count not updated for docs; texts: %q", tt.Texts())
+	}
+	shellTestWantDisabled(t, tt, "后退", false)
+	shellTestWantDisabled(t, tt, "上一级", false)
+
+	// Breadcrumb click navigates to the prefix.
+	if err := tt.Click("home"); err != nil {
+		t.Fatalf("click breadcrumb home: %v", err)
+	}
+	h.waitFor("breadcrumb to /home", func() bool {
+		return h.a.CurrentPath.Peek() == "/home" && h.a.NavPhase.Peek() == app.NavReady
+	})
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "home"); !ok {
+		t.Errorf("breadcrumb after navigating to /home should show home; access: %s", shellTestAccessSummary(tt))
+	}
+	if !tt.HasExactText("▸ u") {
+		t.Errorf("table under /home should list u; texts: %q", tt.Texts())
+	}
+	if tt.HasExactText("远程路径") {
+		t.Errorf("clicking a breadcrumb button must not open the address editor")
+	}
+
+	// Sidebar shortcuts.
+	if err := tt.Click("根目录 /"); err != nil {
+		t.Fatalf("click 根目录 /: %v", err)
+	}
+	h.waitFor("root", func() bool {
+		return h.a.CurrentPath.Peek() == "/" && h.a.NavPhase.Peek() == app.NavReady
+	})
+	shellTestWantDisabled(t, tt, "上一级", true)
+	if err := tt.Click("家目录"); err != nil {
+		t.Fatalf("click 家目录: %v", err)
+	}
+	h.waitFor("home", func() bool {
+		return h.a.CurrentPath.Peek() == "/home/u" && h.a.NavPhase.Peek() == app.NavReady
+	})
+
+	// History buttons.
+	if err := tt.Click("后退"); err != nil {
+		t.Fatalf("click 后退: %v", err)
+	}
+	h.waitFor("back", func() bool {
+		return h.a.CurrentPath.Peek() == "/" && h.a.NavPhase.Peek() == app.NavReady
+	})
+	shellTestWantDisabled(t, tt, "前进", false)
+	if err := tt.Click("前进"); err != nil {
+		t.Fatalf("click 前进: %v", err)
+	}
+	h.waitFor("forward", func() bool {
+		return h.a.CurrentPath.Peek() == "/home/u" && h.a.NavPhase.Peek() == app.NavReady
+	})
+	shellTestWantDisabled(t, tt, "前进", true)
+
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellAddressEditing(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1000, 640)
+	tt := h.tt
+	h.connect("h.example", "u", 22)
+
+	// Ctrl+L enters edit mode with the current path fully selected.
+	tt.Key(mgo.Ctrl, mgo.KeyL)
+	tt.Frame()
+	if !tt.HasExactText("远程路径") {
+		t.Fatalf("Ctrl+L did not show the address field; texts: %q", tt.Texts())
+	}
+	if active, _ := tt.TextInputActive(); !active {
+		t.Errorf("address field should take text input after Ctrl+L")
+	}
+	if !tt.Focused("远程路径") {
+		t.Errorf("address field should be focused after Ctrl+L")
+	}
+	field, ok := tt.AccessByRole(mgo.RoleTextField, "远程路径")
+	if !ok {
+		t.Fatalf("address field not accessible; access: %s", shellTestAccessSummary(tt))
+	}
+	if field.Value != "/home/u" {
+		t.Errorf("address field value = %q, want /home/u", field.Value)
+	}
+	if tt.HasExactText("home") {
+		// The breadcrumb is replaced by the input while editing (no button and
+		// no row named home is shown for /home/u).
+		t.Errorf("breadcrumb text should not show while editing; texts: %q", tt.Texts())
+	}
+
+	// Typing replaces the selected text. A relative path is rejected and the
+	// draft and error stay visible.
+	tt.Type("relative/path")
+	tt.Key(0, mgo.KeyEnter)
+	tt.Frame()
+	if !tt.HasText("只支持以 / 开头的绝对路径") {
+		t.Errorf("relative path error not shown; texts: %q", tt.Texts())
+	}
+	if h.a.CurrentPath.Peek() != "/home/u" {
+		t.Errorf("invalid address changed the current path to %q", h.a.CurrentPath.Peek())
+	}
+	field, ok = tt.AccessByRole(mgo.RoleTextField, "远程路径")
+	if !ok {
+		t.Fatalf("address field closed after an invalid path")
+	}
+	if field.Value != "relative/path" {
+		t.Errorf("draft not kept after invalid submit: %q", field.Value)
+	}
+	if !tt.Focused("远程路径") {
+		t.Errorf("address field lost focus after invalid submit")
+	}
+
+	// Empty input is rejected too.
+	tt.Key(mgo.Cmd, mgo.KeyA)
+	tt.Type("")
+	tt.Key(0, mgo.KeyEnter)
+	tt.Frame()
+	if !tt.HasText("路径不能为空") {
+		t.Errorf("empty path error not shown; texts: %q", tt.Texts())
+	}
+
+	// A valid absolute path navigates and leaves editing mode.
+	tt.Key(mgo.Cmd, mgo.KeyA)
+	tt.Type("/var")
+	tt.Key(0, mgo.KeyEnter)
+	h.waitFor("/var ready", func() bool {
+		return h.a.CurrentPath.Peek() == "/var" && h.a.NavPhase.Peek() == app.NavReady
+	})
+	if tt.HasExactText("远程路径") {
+		t.Errorf("address field should close after a successful submit")
+	}
+	if _, ok := tt.Find("远程路径"); ok {
+		t.Errorf("address field still mounted after submit")
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "var"); !ok {
+		t.Errorf("breadcrumb should show var after navigating; access: %s", shellTestAccessSummary(tt))
+	}
+	if !tt.HasExactText("▸ log") {
+		t.Errorf("table should list the log folder under /var; texts: %q", tt.Texts())
+	}
+	if tt.HasText("只支持以 / 开头的绝对路径") || tt.HasText("路径不能为空") {
+		t.Errorf("address error line should clear after successful submit")
+	}
+
+	// Enter on a nonexistent absolute path closes the editor and reports the
+	// failure in the list pane, not as a path syntax error.
+	tt.Key(mgo.Ctrl, mgo.KeyL)
+	tt.Frame()
+	tt.Type("/does/not/exist")
+	tt.Key(0, mgo.KeyEnter)
+	h.waitFor("nav error", func() bool {
+		return h.a.NavPhase.Peek() == app.NavError
+	})
+	if h.a.CurrentPath.Peek() != "/does/not/exist" {
+		t.Errorf("failed target path not kept: %q", h.a.CurrentPath.Peek())
+	}
+	if !tt.HasText("无法加载此文件夹") || !tt.HasText("目录不存在或已被移除。") {
+		t.Errorf("list error state missing; texts: %q", tt.Texts())
+	}
+	if tt.HasExactText("远程路径") {
+		t.Errorf("address editor should close when a syntactically valid path starts loading")
+	}
+	if tt.HasText("log") && tt.HasExactText("log") {
+		t.Errorf("old folder rows must not stay visible during a nav error")
+	}
+	if !tt.HasExactText("重试") {
+		t.Errorf("nav error retry button missing")
+	}
+
+	// Escape cancels editing without changing the path.
+	tt.Key(mgo.Ctrl, mgo.KeyL)
+	tt.Frame()
+	tt.Type("/somewhere/else")
+	tt.Key(0, mgo.KeyEscape)
+	tt.Frame()
+	if tt.HasExactText("远程路径") {
+		t.Errorf("Escape did not leave address editing")
+	}
+	if h.a.CurrentPath.Peek() != "/does/not/exist" {
+		t.Errorf("Escape changed the current path to %q", h.a.CurrentPath.Peek())
+	}
+
+	// Clicking the address row's blank area enters editing as well.
+	r, ok := tt.Find("地址栏")
+	if !ok {
+		t.Fatalf("address bar not found")
+	}
+	tt.ClickAt(mgo.Point{X: r.X + r.W - 8, Y: r.Y + r.H/2})
+	tt.Frame()
+	if !tt.HasExactText("远程路径") {
+		t.Errorf("clicking the address bar did not enter editing; texts: %q", tt.Texts())
+	}
+	// Ctrl+L while already editing reloads the committed path and selects it.
+	tt.Type("garbage")
+	tt.Key(mgo.Ctrl, mgo.KeyL)
+	tt.Frame()
+	field, ok = tt.AccessByRole(mgo.RoleTextField, "远程路径")
+	if !ok || field.Value != "/does/not/exist" {
+		t.Errorf("Ctrl+L while editing should reset the draft to the committed path; ok=%v value=%q", ok, field.Value)
+	}
+	// Cancel and recover to /var.
+	tt.Key(0, mgo.KeyEscape)
+	tt.Frame()
+	tt.Key(mgo.Ctrl, mgo.KeyL)
+	tt.Frame()
+	tt.Type("/var")
+	tt.Key(0, mgo.KeyEnter)
+	h.waitFor("/var recovered", func() bool {
+		return h.a.CurrentPath.Peek() == "/var" && h.a.NavPhase.Peek() == app.NavReady
+	})
+
+	// An invalid draft is cleared when the connection phase changes (here a
+	// user disconnect): editing closes and the error line goes away.
+	tt.Key(mgo.Ctrl, mgo.KeyL)
+	tt.Frame()
+	tt.Type("still/relative")
+	tt.Key(0, mgo.KeyEnter)
+	tt.Frame()
+	if !tt.HasText("只支持以 / 开头的绝对路径") {
+		t.Fatalf("invalid address error not shown before disconnect")
+	}
+	if err := tt.Click("断开"); err != nil {
+		t.Fatalf("click 断开 while editing: %v", err)
+	}
+	tt.Frame()
+	if h.a.Phase.Peek() != app.PhaseDisconnected {
+		t.Fatalf("disconnect did not happen; phase=%v", h.a.Phase.Peek())
+	}
+	if tt.HasExactText("远程路径") || tt.HasText("只支持以 / 开头的绝对路径") {
+		t.Errorf("phase change should close address editing and clear its error; texts: %q", tt.Texts())
+	}
+	if !tt.HasExactText("未连接") {
+		t.Errorf("placeholder 未连接 missing after disconnect; texts: %q", tt.Texts())
+	}
+	// Escape in normal (non-full-screen) mode is harmless.
+	tt.Key(0, mgo.KeyEscape)
+	tt.Frame()
+	if h.a.Phase.Peek() != app.PhaseDisconnected {
+		t.Errorf("Escape outside full screen should not change the connection state")
+	}
+
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellBannerAndDisconnectedStates(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1000, 640)
+	tt := h.tt
+
+	// An ordinary error banner without an action.
+	h.a.ShowError("出错了")
+	tt.Frame()
+	if !tt.HasText("出错了") || !tt.HasText("错误") || !tt.HasText("通知横幅") {
+		t.Errorf("error banner not shown; texts: %q", tt.Texts())
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "重试"); ok {
+		t.Errorf("banner without an action must not show 重试")
+	}
+	if err := tt.Click("关闭"); err != nil {
+		t.Fatalf("click banner 关闭: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("出错了") {
+		t.Errorf("banner not dismissed")
+	}
+	// The toolbar remains reachable after the banner was shown and dismissed.
+	shellTestWantDisabled(t, tt, "连接", false)
+
+	// Connect, then lose the transport: disconnected banner with 重连, empty
+	// state with 重连 + 管理连接…, status 已断开.
+	h.connect("h.example", "u", 22)
+	fs.setListError("/home/u", remote.Wrap(remote.KindDisconnected, "list", errors.New("connection reset")))
+	if err := tt.Click("刷新"); err != nil {
+		t.Fatalf("click 刷新: %v", err)
+	}
+	h.waitFor("dropped", func() bool {
+		return h.a.Phase.Peek() == app.PhaseDisconnected && h.a.Dropped.Peek()
+	})
+	if !tt.HasText("连接已断开") || !tt.HasText("连接断开") {
+		t.Errorf("disconnected banner missing; texts: %q", tt.Texts())
+	}
+	if !tt.HasExactText("已断开") {
+		t.Errorf("status bar should say 已断开; texts: %q", tt.Texts())
+	}
+	if !tt.HasExactText("重连") || !tt.HasExactText("管理连接…") {
+		t.Errorf("dropped empty state should offer 重连 and 管理连接…; texts: %q", tt.Texts())
+	}
+	if tt.HasText("app.log") {
+		t.Errorf("old folder rows must not remain after disconnect; texts: %q", tt.Texts())
+	}
+	if info := shellTestButton(t, tt, "连接"); info.Disabled {
+		t.Errorf("toolbar 连接 should be enabled after disconnect")
+	}
+	shellTestWantDisabled(t, tt, "管理连接…", false) // only the sidebar button remains reachable without ambiguity
+	shellTestCheckInside(t, shellTestButton(t, tt, "重连").Bounds, 1000, 640, "banner/empty 重连")
+
+	// The banner 重连 runs the app's reconnect and restores the folder.
+	fs.setListError("/home/u", nil)
+	if err := tt.Click("重连"); err != nil {
+		t.Fatalf("click banner 重连: %v", err)
+	}
+	h.waitFor("reconnected", func() bool {
+		return h.a.Phase.Peek() == app.PhaseConnected && h.a.NavPhase.Peek() == app.NavReady && h.a.CurrentPath.Peek() == "/home/u"
+	})
+	if !tt.HasText("app.log") {
+		t.Errorf("entries not reloaded after reconnect; texts: %q", tt.Texts())
+	}
+	if tt.HasText("连接已断开") {
+		t.Errorf("disconnected banner should clear after reconnect")
+	}
+	if !tt.HasText("已连接 u@h.example:22 · 只读") {
+		t.Errorf("status not connected after reconnect; texts: %q", tt.Texts())
+	}
+
+	// Disconnect by the user: 未连接 (not 已断开), 新建连接, no retry banner.
+	if err := tt.Click("断开"); err != nil {
+		t.Fatalf("click 断开: %v", err)
+	}
+	h.waitFor("disconnected by user", func() bool {
+		return h.a.Phase.Peek() == app.PhaseDisconnected
+	})
+	if !tt.HasExactText("未连接") || tt.HasExactText("已断开") {
+		t.Errorf("manual disconnect should show 未连接 only; texts: %q", tt.Texts())
+	}
+	if !tt.HasExactText("新建连接") || tt.HasExactText("重连") {
+		t.Errorf("manual disconnect empty state should offer 新建连接 only; texts: %q", tt.Texts())
+	}
+	if tt.HasText("连接已断开") {
+		t.Errorf("no disconnected banner after a user-initiated disconnect")
+	}
+
+	// A failed connection attempt keeps retry available: 重连 + 管理连接… plus
+	// an error banner with 重试 and 关闭.
+	h.connector.setErr(remote.Wrap(remote.KindAuth, "auth", errors.New("auth failed")))
+	if _, err := h.a.SubmitConnection(app.ConnectionInput{
+		Host: "bad.example", Port: 22, Username: "u", AuthMethod: config.AuthPassword, Password: "wrong",
+	}); err != nil {
+		t.Fatalf("SubmitConnection (failing): %v", err)
+	}
+	h.waitFor("failed connect", func() bool {
+		return h.a.Phase.Peek() == app.PhaseDisconnected && h.a.RetryAvailable.Peek()
+	})
+	if !tt.HasText("认证失败") {
+		t.Errorf("auth failure banner missing; texts: %q", tt.Texts())
+	}
+	if !tt.HasExactText("重试") || !tt.HasExactText("关闭") {
+		t.Errorf("failed connect banner should offer 重试 and 关闭; texts: %q", tt.Texts())
+	}
+	if !tt.HasExactText("重连") || !tt.HasExactText("管理连接…") {
+		t.Errorf("failed connect empty state should offer 重连 and 管理连接…; texts: %q", tt.Texts())
+	}
+	if !tt.HasExactText("未连接") {
+		t.Errorf("failed connect status should be 未连接; texts: %q", tt.Texts())
+	}
+	if err := tt.Click("关闭"); err != nil {
+		t.Fatalf("close failure banner: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("认证失败") {
+		t.Errorf("failure banner did not close")
+	}
+	if !tt.HasExactText("重连") || !tt.HasExactText("管理连接…") {
+		t.Errorf("retry affordances must survive closing the banner; texts: %q", tt.Texts())
+	}
+
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellLoadingAndEmptyStates(t *testing.T) {
+	fs := shellTestNewFS()
+	// /var/log exists but is empty.
+	h := shellTestMount(t, fs, config.Default(), 1000, 640)
+	tt := h.tt
+
+	// Connecting state with a connector that stays pending.
+	release := make(chan struct{})
+	h.connector.mu.Lock()
+	h.connector.block = release
+	h.connector.mu.Unlock()
+	if _, err := h.a.SubmitConnection(app.ConnectionInput{
+		Host: "slow.example", Port: 22, Username: "u", AuthMethod: config.AuthPassword, Password: "pw",
+	}); err != nil {
+		t.Fatalf("SubmitConnection: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("正在连接…") {
+		t.Errorf("connecting text missing; texts: %q", tt.Texts())
+	}
+	if info, ok := tt.AccessByRole(mgo.RoleButton, "取消"); !ok || info.Disabled {
+		t.Errorf("toolbar connect button should read 取消 and be enabled while connecting; ok=%v info=%+v", ok, info)
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "连接"); ok {
+		t.Errorf("toolbar button must not read 连接 while connecting")
+	}
+	if shellTestButton(t, tt, "取消").Disabled {
+		t.Errorf("取消 (disconnect while connecting) should be enabled")
+	}
+	shellTestWantDisabled(t, tt, "管理连接…", true)
+	shellTestWantDisabled(t, tt, "家目录", true)
+	shellTestWantDisabled(t, tt, "根目录 /", true)
+	shellTestWantDisabled(t, tt, "刷新", true)
+
+	// Cancel the pending connection from the toolbar.
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消: %v", err)
+	}
+	h.waitFor("canceled connect", func() bool {
+		return h.a.Phase.Peek() == app.PhaseDisconnected
+	})
+	close(release)
+	if !tt.HasText("新建连接") {
+		t.Errorf("canceled connect should return to disconnected state; texts: %q", tt.Texts())
+	}
+
+	// Slow list shows loading without old rows.
+	h.connector.mu.Lock()
+	h.connector.block = nil
+	h.connector.mu.Unlock()
+
+	h.connect("h.example", "u", 22)
+	if err := tt.Click("根目录 /"); err != nil {
+		t.Fatalf("click 根目录 /: %v", err)
+	}
+	h.waitFor("root ready", func() bool {
+		return h.a.CurrentPath.Peek() == "/" && h.a.NavPhase.Peek() == app.NavReady
+	})
+	r, ok := tt.Find("▸ var")
+	if !ok {
+		t.Fatalf("var row not found; texts: %q", tt.Texts())
+	}
+	// Hold List(/var) open so the loading state is observable.
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+	fs.mu.Lock()
+	fs.blockListDir = "/var"
+	fs.blockListCh = gate
+	fs.listStarted = started
+	fs.mu.Unlock()
+
+	shellTestDoubleClick(tt, r.Center())
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("List(/var) did not start; phase=%v nav=%v texts=%q", h.a.Phase.Peek(), h.a.NavPhase.Peek(), tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasExactText("正在加载…") {
+		t.Errorf("loading indicator missing; texts: %q", tt.Texts())
+	}
+	if h.a.CurrentPath.Peek() != "/var" {
+		t.Errorf("target path not committed to the breadcrumb while loading: %q", h.a.CurrentPath.Peek())
+	}
+	if tt.HasText("▸ var") || tt.HasText("文件列表") {
+		t.Errorf("loading state must not keep the old folder's rows; texts: %q", tt.Texts())
+	}
+	if !tt.HasText("0 项") {
+		t.Errorf("status should count 0 entries while loading; texts: %q", tt.Texts())
+	}
+	close(gate)
+	fs.mu.Lock()
+	fs.blockListDir, fs.blockListCh, fs.listStarted = "", nil, nil
+	fs.mu.Unlock()
+	h.waitFor("/var ready", func() bool {
+		return h.a.CurrentPath.Peek() == "/var" && h.a.NavPhase.Peek() == app.NavReady
+	})
+	r, ok = tt.Find("▸ log")
+	if !ok {
+		t.Fatalf("log row not found; texts: %q", tt.Texts())
+	}
+	shellTestDoubleClick(tt, r.Center())
+	h.waitFor("/var/log ready", func() bool {
+		return h.a.CurrentPath.Peek() == "/var/log" && h.a.NavPhase.Peek() == app.NavReady
+	})
+	if !tt.HasExactText("此文件夹为空") {
+		t.Errorf("empty folder state missing; texts: %q", tt.Texts())
+	}
+	if !tt.HasText("0 项") {
+		t.Errorf("status should show 0 项 for the empty folder; texts: %q", tt.Texts())
+	}
+	if tt.HasText("文件列表") {
+		t.Errorf("empty folder should not show the file table")
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellSortingHiddenAndPreviewToggle(t *testing.T) {
+	fs := shellTestNewFS()
+	now := time.Date(2026, 12, 20, 10, 30, 0, 0, time.UTC)
+	fs.setDir("/home/u",
+		remote.Entry{Path: "/home/u/b_dir", Name: "b_dir", IsDir: true, Mode: iofs.ModeDir | 0o755, ModTime: now},
+		remote.Entry{Path: "/home/u/A_dir", Name: "A_dir", IsDir: true, Mode: iofs.ModeDir | 0o755, ModTime: now},
+		remote.Entry{Path: "/home/u/z.txt", Name: "z.txt", Size: 8, Mode: 0o644, ModTime: now},
+		remote.Entry{Path: "/home/u/B.txt", Name: "B.txt", Size: 2048, Mode: 0o644, ModTime: now},
+		remote.Entry{Path: "/home/u/.hidden", Name: ".hidden", Size: 1, Mode: 0o644, ModTime: now},
+	)
+	fs.files["/home/u/z.txt"] = []byte("zzzzzzzz")
+	fs.files["/home/u/B.txt"] = bytes.Repeat([]byte("B"), 2048)
+	fs.files["/home/u/.hidden"] = []byte("h")
+
+	h := shellTestMount(t, fs, config.Default(), 1280, 800)
+	tt := h.tt
+	h.connect("h.example", "u", 22)
+
+	rowY := func(text string) float32 {
+		t.Helper()
+		r, ok := tt.Find(text)
+		if !ok {
+			t.Fatalf("row %q not found; texts: %q", text, tt.Texts())
+		}
+		return r.Y
+	}
+	ascending := []string{"▸ A_dir", "▸ b_dir", "  B.txt", "  z.txt"}
+	for i := 1; i < len(ascending); i++ {
+		if rowY(ascending[i-1]) >= rowY(ascending[i]) {
+			t.Errorf("default order wrong: %q (y=%v) should be above %q (y=%v)", ascending[i-1], rowY(ascending[i-1]), ascending[i], rowY(ascending[i]))
+		}
+	}
+	if !tt.HasText("4 项") {
+		t.Errorf("expected 4 visible entries; texts: %q", tt.Texts())
+	}
+
+	// Clicking the 名称 header flips to descending; folders still come first.
+	if err := tt.Click("名称"); err != nil {
+		t.Fatalf("click 名称 header: %v", err)
+	}
+	tt.Frame()
+	descending := []string{"▸ b_dir", "▸ A_dir", "  z.txt", "  B.txt"}
+	for i := 1; i < len(descending); i++ {
+		if rowY(descending[i-1]) >= rowY(descending[i]) {
+			t.Errorf("descending order wrong: %q should be above %q; texts: %q", descending[i-1], descending[i], tt.Texts())
+		}
+	}
+
+	// Size values are formatted (base 1024) and folders show a dash.
+	if !tt.HasExactText("2.00 KB") {
+		t.Errorf("size cell for B.txt missing; texts: %q", tt.Texts())
+	}
+
+	// Clicking 大小 sorts by the stable "size" column ID: ascending then
+	// descending; folders stay first, ties break by name.
+	if err := tt.Click("大小"); err != nil {
+		t.Fatalf("click 大小 header: %v", err)
+	}
+	tt.Frame()
+	sizeAsc := []string{"▸ A_dir", "▸ b_dir", "  z.txt", "  B.txt"}
+	for i := 1; i < len(sizeAsc); i++ {
+		if rowY(sizeAsc[i-1]) >= rowY(sizeAsc[i]) {
+			t.Errorf("size ascending order wrong: %q should be above %q; texts: %q", sizeAsc[i-1], sizeAsc[i], tt.Texts())
+		}
+	}
+	if err := tt.Click("大小"); err != nil {
+		t.Fatalf("click 大小 header again: %v", err)
+	}
+	tt.Frame()
+	sizeDesc := []string{"▸ b_dir", "▸ A_dir", "  B.txt", "  z.txt"}
+	for i := 1; i < len(sizeDesc); i++ {
+		if rowY(sizeDesc[i-1]) >= rowY(sizeDesc[i]) {
+			t.Errorf("size descending order wrong: %q should be above %q; texts: %q", sizeDesc[i-1], sizeDesc[i], tt.Texts())
+		}
+	}
+
+	// Refreshing keeps the chosen sort order and the folder's rows come back.
+	before := fs.listCount()
+	if err := tt.Click("刷新"); err != nil {
+		t.Fatalf("click 刷新: %v", err)
+	}
+	h.waitFor("refresh complete", func() bool {
+		return fs.listCount() > before && h.a.NavPhase.Peek() == app.NavReady
+	})
+	for i := 1; i < len(sizeDesc); i++ {
+		if rowY(sizeDesc[i-1]) >= rowY(sizeDesc[i]) {
+			t.Errorf("refresh lost the sort order: %q should be above %q; texts: %q", sizeDesc[i-1], sizeDesc[i], tt.Texts())
+		}
+	}
+
+	// Hidden files toggle: shows dotfiles and persists the preference.
+	if err := tt.Click("隐藏文件"); err != nil {
+		t.Fatalf("click 隐藏文件: %v", err)
+	}
+	tt.Frame()
+	if !h.a.ShowHidden.Peek() || !tt.Checked("隐藏文件") {
+		t.Errorf("隐藏文件 toggle did not turn on")
+	}
+	if !tt.HasExactText("  .hidden") || !tt.HasText("5 项") {
+		t.Errorf("hidden file not listed/counted; texts: %q", tt.Texts())
+	}
+	if cfg := h.savedConfig(); !cfg.ShowHidden {
+		t.Errorf("ShowHidden was not persisted")
+	}
+	if err := tt.Click("隐藏文件"); err != nil {
+		t.Fatalf("click 隐藏文件 again: %v", err)
+	}
+	tt.Frame()
+	if h.a.ShowHidden.Peek() || tt.HasExactText("  .hidden") {
+		t.Errorf("隐藏文件 toggle did not hide the dotfile again")
+	}
+
+	// Preview toggle collapses the split and persists; the preview pane's
+	// content disappears and the list takes the room back.
+	tableBefore, ok := tt.Find("文件列表")
+	if !ok {
+		t.Fatalf("file table not found before hiding the preview")
+	}
+	if err := tt.Click("预览"); err != nil {
+		t.Fatalf("click 预览: %v", err)
+	}
+	tt.Frame()
+	if h.a.PreviewVisible.Peek() || tt.Checked("预览") {
+		t.Errorf("预览 toggle did not turn off")
+	}
+	if cfg := h.savedConfig(); cfg.PreviewVisible {
+		t.Errorf("PreviewVisible=false was not persisted")
+	}
+	if tt.HasText("选择一个文件以预览") {
+		t.Errorf("collapsed preview pane should not show its content")
+	}
+	tableHidden, ok := tt.Find("文件列表")
+	if !ok {
+		t.Fatalf("file table vanished when the preview collapsed")
+	}
+	if tableHidden.W < tableBefore.W+250 {
+		t.Errorf("list pane did not take the collapsed preview's room: width %v -> %v", tableBefore.W, tableHidden.W)
+	}
+	if err := tt.Click("预览"); err != nil {
+		t.Fatalf("click 预览 again: %v", err)
+	}
+	tt.Frame()
+	if !h.a.PreviewVisible.Peek() || !tt.Checked("预览") {
+		t.Errorf("预览 toggle did not turn back on")
+	}
+	if cfg := h.savedConfig(); !cfg.PreviewVisible {
+		t.Errorf("PreviewVisible=true was not persisted")
+	}
+	tableShown, ok := tt.Find("文件列表")
+	if !ok {
+		t.Fatalf("file table not found after showing the preview again")
+	}
+	if tableShown.W > tableHidden.W-250 {
+		t.Errorf("list pane did not give the preview its room back: width %v -> %v", tableHidden.W, tableShown.W)
+	}
+	if !tt.HasText("选择一个文件以预览") {
+		t.Errorf("preview content not restored after toggling it back on")
+	}
+
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellContextMenu(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1280, 800)
+	tt := h.tt
+	h.connect("h.example", "u", 22)
+
+	forbidden := []string{"改名", "重命名", "删除", "上传", "新建", "新建文件夹"}
+
+	// Cell menu on a file row: right-clicking an unselected row chooses it.
+	if err := tt.RightClick("  app.log"); err != nil {
+		t.Fatalf("right-click app.log row: %v", err)
+	}
+	tt.Frame()
+	menu := tt.Menu()
+	want := []string{"预览", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "隐藏预览窗", "断开"}
+	if !slices.Equal(menu, want) {
+		t.Fatalf("file cell menu = %q, want %q", menu, want)
+	}
+	for _, bad := range forbidden {
+		for _, label := range menu {
+			if strings.Contains(label, bad) {
+				t.Errorf("context menu exposes forbidden item %q", label)
+			}
+		}
+	}
+	if got := h.a.SelectedPaths(); !slices.Equal(got, []string{"/home/u/app.log"}) {
+		t.Errorf("right-click on unselected row should select it; selection = %v", got)
+	}
+	items := shellTestMenuItems(tt)
+	if !items["预览"] || !items["下载到本地…"] || !items["复制远程路径"] || !items["刷新"] || !items["断开"] {
+		t.Errorf("enabled states wrong with a selected ordinary file: %v", items)
+	}
+	if shellTestMenuChecked(tt, "隐藏文件") {
+		t.Errorf("隐藏文件 should not be checked yet")
+	}
+	if !shellTestMenuChecked(tt, "隐藏预览窗") {
+		t.Errorf("预览 item should be checked while the preview is visible")
+	}
+
+	// Choosing a checkable item toggles the state and closes the menu.
+	if err := tt.ChooseMenuItem("隐藏文件"); err != nil {
+		t.Fatalf("choose 隐藏文件: %v", err)
+	}
+	tt.Frame()
+	if !h.a.ShowHidden.Peek() {
+		t.Errorf("menu 隐藏文件 did not toggle ShowHidden")
+	}
+	if !tt.HasExactText("  .bashrc") {
+		t.Errorf("hidden file did not appear after menu toggle; texts: %q", tt.Texts())
+	}
+
+	// Folder row: first item becomes 打开.
+	if err := tt.RightClick("▸ docs"); err != nil {
+		t.Fatalf("right-click docs row: %v", err)
+	}
+	tt.Frame()
+	if got := tt.Menu(); len(got) == 0 || got[0] != "打开" {
+		t.Errorf("folder menu first item = %v, want 打开; menu=%q", got, tt.Menu())
+	}
+	if checked := shellTestMenuChecked(tt, "隐藏文件"); !checked {
+		t.Errorf("隐藏文件 should now be checked in the menu")
+	}
+	// Hide the preview from the menu: label flips to 显示预览窗 next time.
+	if err := tt.ChooseMenuItem("隐藏预览窗"); err != nil {
+		t.Fatalf("choose 隐藏预览窗: %v", err)
+	}
+	tt.Frame()
+	if h.a.PreviewVisible.Peek() {
+		t.Errorf("menu 隐藏预览窗 did not hide the preview")
+	}
+
+	// Blank area of the list pane: the same menu; the selected entry is the
+	// folder (right-clicked above), so the first item is 打开.
+	table, ok := tt.Find("文件列表")
+	if !ok {
+		t.Fatalf("file table not found")
+	}
+	blank := mgo.Point{X: table.X + table.W/2, Y: table.Y + table.H - 12}
+	tt.RightClickAt(blank)
+	tt.Frame()
+	menu = tt.Menu()
+	want = []string{"打开", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "显示预览窗", "断开"}
+	if !slices.Equal(menu, want) {
+		t.Fatalf("blank-area menu = %q, want %q", menu, want)
+	}
+	items = shellTestMenuItems(tt)
+	if !items["打开"] || items["下载到本地…"] {
+		t.Errorf("folder selected: 打开 should be enabled and 下载 disabled; items=%v", items)
+	}
+	if shellTestMenuChecked(tt, "显示预览窗") {
+		t.Errorf("显示预览窗 should be unchecked while the preview is hidden")
+	}
+	if err := tt.ChooseMenuItem("显示预览窗"); err != nil {
+		t.Fatalf("choose 显示预览窗: %v", err)
+	}
+	tt.Frame()
+	if !h.a.PreviewVisible.Peek() {
+		t.Errorf("menu 显示预览窗 did not show the preview")
+	}
+
+	// With no selection, the blank-area menu disables the open/preview item.
+	h.a.Selected.Clear()
+	tt.Frame()
+	tt.RightClickAt(blank)
+	tt.Frame()
+	items = shellTestMenuItems(tt)
+	if _, ok := items["打开/预览"]; !ok {
+		t.Errorf("blank-area menu without a single selection should show disabled 打开/预览; menu=%q", tt.Menu())
+	} else if items["打开/预览"] {
+		t.Errorf("打开/预览 should be disabled without a target")
+	}
+	if items["下载到本地…"] || items["复制远程路径"] {
+		t.Errorf("download and copy must be disabled without a selection; items=%v", items)
+	}
+	tt.CloseMenu()
+	tt.Frame()
+
+	// Disconnected: everything that needs a session is disabled, 连接… opens
+	// the connection manager and preference toggles stay usable.
+	h.a.Disconnect()
+	tt.Frame()
+	if !tt.HasExactText("新建连接") {
+		t.Fatalf("expected disconnected state; texts: %q", tt.Texts())
+	}
+	if err := tt.RightClick("连接到 Linux 主机后，可在这里只读浏览远程文件。"); err != nil {
+		t.Fatalf("right-click disconnected empty state: %v", err)
+	}
+	tt.Frame()
+	menu = tt.Menu()
+	want = []string{"打开/预览", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "隐藏预览窗", "连接…"}
+	if !slices.Equal(menu, want) {
+		t.Fatalf("disconnected menu = %q, want %q", menu, want)
+	}
+	items = shellTestMenuItems(tt)
+	for _, disabled := range []string{"打开/预览", "下载到本地…", "复制远程路径", "刷新"} {
+		if enabled, ok := items[disabled]; !ok || enabled {
+			t.Errorf("%q should be disabled while disconnected; menu=%v", disabled, items)
+		}
+	}
+	for _, enabled := range []string{"隐藏文件", "隐藏预览窗", "连接…"} {
+		if !items[enabled] {
+			t.Errorf("%q should be enabled while disconnected; menu=%v", enabled, items)
+		}
+	}
+	if err := tt.ChooseMenuItem("连接…"); err != nil {
+		t.Fatalf("choose 连接…: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasExactText("连接管理") {
+		t.Errorf("menu 连接… did not open the connection manager")
+	}
+
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellStatusBarDownload(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 900, 560)
+	tt := h.tt
+	h.connect("h.example", "u", 22)
+
+	if tt.HasExactText("取消") || tt.HasText("下载进度") || tt.HasText("big.iso") {
+		t.Errorf("download controls must be hidden while idle; texts: %q", tt.Texts())
+	}
+
+	// Known total progress.
+	h.a.Download.Set(&app.DownloadState{Name: "big.iso", Dest: `C:\tmp\big.iso`, Written: 3 * 1024 * 1024, Total: 12 * 1024 * 1024})
+	tt.Frame()
+	if !tt.HasExactText("big.iso") {
+		t.Errorf("download file name not shown; texts: %q", tt.Texts())
+	}
+	if !tt.HasText("3.00 MB / 12.0 MB") {
+		t.Errorf("download amount not shown; texts: %q", tt.Texts())
+	}
+	prog, ok := tt.AccessByRole(mgo.RoleProgress, "下载进度")
+	if !ok {
+		t.Fatalf("download progress bar not accessible; access: %s", shellTestAccessSummary(tt))
+	}
+	if prog.Bounds.W <= 0 || prog.Bounds.H <= 0 {
+		t.Errorf("progress bar has no visible box: %+v", prog.Bounds)
+	}
+	shellTestCheckInside(t, prog.Bounds, 900, 560, "download progress bar")
+	if cancel := shellTestButton(t, tt, "取消"); cancel.Disabled {
+		t.Errorf("取消 should be enabled during a download")
+	}
+	shellTestCheckInside(t, shellTestButton(t, tt, "取消").Bounds, 900, 560, "download cancel")
+
+	// Cancel goes through app.CancelDownload: the state flips to canceling.
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消: %v", err)
+	}
+	tt.Frame()
+	d := h.a.Download.Peek()
+	if d == nil || !d.Canceling {
+		t.Fatalf("CancelDownload did not mark the download canceling: %+v", d)
+	}
+	if !tt.HasExactText("取消中…") {
+		t.Errorf("cancel button should read 取消中…; texts: %q", tt.Texts())
+	}
+	if info := shellTestButton(t, tt, "取消中…"); !info.Disabled {
+		t.Errorf("取消中… must be disabled")
+	}
+
+	// Unknown total: indeterminate progress and 未知大小 text.
+	h.a.Download.Set(&app.DownloadState{Name: "stream.bin", Written: 5000, UnknownTotal: true})
+	tt.Frame()
+	if !tt.HasText("4.88 KB / 未知大小") {
+		t.Errorf("unknown-total amount not shown; texts: %q", tt.Texts())
+	}
+	if info := shellTestButton(t, tt, "取消"); info.Disabled {
+		t.Errorf("取消 should be enabled again for the new state")
+	}
+
+	// Idle again: right side is empty and status counts still work.
+	h.a.Download.Set(nil)
+	tt.Frame()
+	if tt.HasText("stream.bin") || tt.HasExactText("取消") {
+		t.Errorf("download controls must disappear when idle; texts: %q", tt.Texts())
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleProgress, "下载进度"); ok {
+		t.Errorf("progress bar should unmount when idle")
+	}
+
+	// Counts: select two rows and check the middle status text.
+	h.a.Selected.Replace("/home/u/app.log", "/home/u/link")
+	tt.Frame()
+	if !tt.HasText("3 项 · 已选 2 项") {
+		t.Errorf("selection count missing; texts: %q", tt.Texts())
+	}
+
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellMinimumWindowLayout(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 900, 560)
+	tt := h.tt
+	h.connect("very-long-host-name.example.internal", "someuser", 22222)
+
+	// Toolbar, sidebar and status bar controls stay reachable at the minimum.
+	for _, name := range []string{"后退", "前进", "上一级", "刷新", "隐藏文件", "预览", "下载", "断开", "家目录", "根目录 /", "管理连接…"} {
+		info := shellTestButton(t, tt, name)
+		shellTestCheckInside(t, info.Bounds, 900, 560, "button "+name)
+	}
+	// Sidebar takes 200 DIP on the left; the split and preview fill the rest.
+	if b := shellTestButton(t, tt, "家目录").Bounds; b.X+b.W > 205 {
+		t.Errorf("sidebar buttons should stay within the 200 DIP sidebar: %+v", b)
+	}
+	split, ok := tt.Find("Divider")
+	if !ok {
+		t.Errorf("split divider not found; texts: %q", tt.Texts())
+	} else {
+		shellTestCheckInside(t, split, 900, 560, "split divider")
+		if split.X < 200 {
+			t.Errorf("split divider at x=%v overlaps the sidebar", split.X)
+		}
+	}
+
+	// The status text is truncated with SingleLine rather than pushing the bar
+	// outside the window.
+	left, ok := tt.Find("已连接 someuser@very-long-host-name.example.internal:22222 · 只读")
+	if !ok {
+		// The Text is labelled by its content; it should still be found.
+		t.Errorf("connected status text not found")
+	} else {
+		shellTestCheckInside(t, left, 900, 560, "status text")
+	}
+
+	// Long download names also stay inside the window.
+	h.a.Download.Set(&app.DownloadState{
+		Name:    "a-very-long-download-file-name-that-should-not-push-the-status-bar.tar.gz",
+		Written: 1024, Total: 4096,
+	})
+	tt.Frame()
+	shellTestCheckInside(t, shellTestButton(t, tt, "取消").Bounds, 900, 560, "cancel at 900")
+	if info, ok := tt.AccessByRole(mgo.RoleProgress, "下载进度"); ok {
+		shellTestCheckInside(t, info.Bounds, 900, 560, "progress at 900")
+	} else {
+		t.Errorf("progress bar missing with download at 900x560")
+	}
+	// The cancel button must not overlap the counts text.
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellTableLayoutPersistence(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1280, 800)
+	tt := h.tt
+	// Mounting alone must not write the layout back to config.json.
+	if raw, err := os.ReadFile(h.cfgPath); err != nil || string(raw) != h.initialRaw {
+		t.Errorf("mounting changed config.json: err=%v\nbefore: %s\nafter:  %s", err, h.initialRaw, raw)
+	}
+	h.connect("h.example", "u", 22)
+
+	layout := mgo.TableLayout{
+		Order:  []string{"size", "type", "modified", "name"},
+		Widths: map[string]float32{"name": 220, "modified": 160, "type": 100, "size": 90},
+	}
+	h.a.TableLayout.Set(layout)
+	tt.Frame()
+
+	cfg := h.savedConfig()
+	var got mgo.TableLayout
+	if err := json.Unmarshal(cfg.TableColumns, &got); err != nil {
+		t.Fatalf("saved table_columns is not a TableLayout: %v (%s)", err, cfg.TableColumns)
+	}
+	if !got.Equal(layout) {
+		t.Errorf("saved table layout = %+v, want %+v", got, layout)
+	}
+
+	// The table follows the new column order.
+	x := func(title string) float32 {
+		t.Helper()
+		r, ok := tt.Find(title)
+		if !ok {
+			t.Fatalf("column title %q not found; texts: %q", title, tt.Texts())
+		}
+		return r.X
+	}
+	if !(x("大小") < x("类型") && x("类型") < x("修改时间") && x("修改时间") < x("名称")) {
+		t.Errorf("table columns did not follow the saved order: size=%v type=%v modified=%v name=%v",
+			x("大小"), x("类型"), x("修改时间"), x("名称"))
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellBannerKindsAndActions(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1000, 640)
+	tt := h.tt
+
+	for _, c := range []struct {
+		kind app.BannerKind
+		text string
+	}{
+		{app.BannerInfo, "提示"},
+		{app.BannerWarning, "警告"},
+		{app.BannerSuccess, "成功"},
+		{app.BannerError, "错误"},
+		{app.BannerDisconnected, "连接断开"},
+	} {
+		h.a.Banner.Set(&app.Banner{Kind: c.kind, Message: "消息-" + c.text})
+		tt.Frame()
+		if !tt.HasText("消息-"+c.text) || !tt.HasExactText(c.text) {
+			t.Errorf("banner %q not shown with its kind label; texts: %q", c.kind, tt.Texts())
+		}
+		close := shellTestButton(t, tt, "关闭")
+		shellTestCheckInside(t, close.Bounds, 1000, 640, "banner 关闭")
+		if err := tt.Click("关闭"); err != nil {
+			t.Fatalf("click banner 关闭: %v", err)
+		}
+		tt.Frame()
+		if tt.HasText("消息-" + c.text) {
+			t.Errorf("banner %q not dismissed by 关闭", c.kind)
+		}
+	}
+
+	for _, c := range []struct {
+		action app.BannerAction
+		label  string
+	}{
+		{app.ActionReconnect, "重连"},
+		{app.ActionRetryConnect, "重试"},
+	} {
+		h.a.Banner.Set(&app.Banner{Kind: app.BannerWarning, Message: "需要操作", Action: c.action})
+		tt.Frame()
+		info, ok := tt.AccessByRole(mgo.RoleButton, c.label)
+		if !ok || info.Disabled {
+			t.Errorf("banner action %q missing or disabled (ok=%v info=%+v)", c.label, ok, info)
+		}
+		shellTestCheckInside(t, info.Bounds, 1000, 640, "banner action "+c.label)
+		if err := tt.Click("关闭"); err != nil {
+			t.Fatalf("click banner 关闭: %v", err)
+		}
+		tt.Frame()
+	}
+
+	h.a.Banner.Set(&app.Banner{Kind: app.BannerInfo, Message: "仅消息"})
+	tt.Frame()
+	for _, label := range []string{"重连", "重试"} {
+		if _, ok := tt.AccessByRole(mgo.RoleButton, label); ok {
+			t.Errorf("banner with ActionNone must not show %q", label)
+		}
+	}
+	h.a.DismissBanner()
+	tt.Frame()
+	if tt.HasText("仅消息") {
+		t.Errorf("DismissBanner did not clear the banner")
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellCleanupShutsDownApp(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 900, 560)
+	h.tt.Close()
+	h.closed = true
+	_, err := h.a.SubmitConnection(app.ConnectionInput{
+		Host: "h.example", Port: 22, Username: "u", AuthMethod: config.AuthPassword, Password: "pw",
+	})
+	if err == nil || !strings.Contains(err.Error(), "退出") {
+		t.Errorf("after the window closed, the root cleanup should have shut the app down; SubmitConnection err=%v", err)
+	}
+}

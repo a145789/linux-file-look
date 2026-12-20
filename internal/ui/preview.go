@@ -1,0 +1,753 @@
+package ui
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
+	mgo "github.com/egoist/mygo/ui"
+	mygovideo "github.com/egoist/mygo/ui/video"
+
+	"linux-file-look/internal/app"
+)
+
+const (
+	// previewDefaultVolume is the level a freshly opened video starts at.
+	previewDefaultVolume = 0.8
+	// previewSeekSlack is how far the slider may drift from the player's
+	// position before the position moves it back.
+	previewSeekSlack = 0.05
+	// previewSeekProtect is how long after a user seek position updates leave
+	// the slider alone, so a late position from before the seek cannot pull
+	// the knob back.
+	previewSeekProtect = 300 * time.Millisecond
+	// previewReleaseGrace keeps a released slider protected a little longer,
+	// so the widget's last value is seeked and the player has caught up.
+	previewReleaseGrace = 250 * time.Millisecond
+	// previewKeyGrace is the same protection after a keyboard step.
+	previewKeyGrace = 300 * time.Millisecond
+)
+
+// previewStartDownload opens the save dialog for the previewed file. It is the
+// shell's startDownloadDialog; the indirection exists so tests can observe the
+// button without opening a native dialog.
+var previewStartDownload = func(a *app.App) { startDownloadDialog(a) }
+
+// previewController owns the one active video player of the preview pane.
+//
+// It lives as long as the root view. A Watch on App.Preview stops and closes
+// the current player on every model change and opens a new one only for a
+// ready video model. The player's Err watch reports playback failures back to
+// the app; it is created in the Preview Watch's apply, so it belongs to that
+// watch and is disposed before the next apply runs. The token and generation
+// checks make a late callback from an old player harmless even then.
+type previewController struct {
+	a *app.App
+
+	// Fullscreen mirrors whether the window was put in full screen for the
+	// preview. The shell shows the preview pane alone while it is true.
+	Fullscreen *mgo.Signal[bool]
+	// Player is the open player, or nil. The video controls bind to it.
+	Player *mgo.Signal[*mgo.VideoPlayer]
+
+	player  *mgo.VideoPlayer
+	token   string
+	openSeq uint64
+	closed  bool
+
+	// Seams used by tests; production keeps the defaults set in
+	// newPreviewController.
+	openURL       func(string) (*mgo.VideoPlayer, error)
+	reportFailure func(token string, err error)
+	setFullScreen func(on bool)
+}
+
+// newPreviewController creates the controller and starts following App.Preview.
+// It must be called on the main thread while the root view is being made, as
+// the Watches and the cleanup belong to the component that is current there.
+func newPreviewController(a *app.App) *previewController {
+	c := &previewController{
+		a:             a,
+		Fullscreen:    mgo.NewSignal(false),
+		Player:        mgo.NewSignal[*mgo.VideoPlayer](nil),
+		openURL:       mygovideo.OpenURL,
+		reportFailure: a.PreviewPlaybackFailed,
+		setFullScreen: func(on bool) {
+			// CurrentWindow is nil outside a live window (a Tester, or after
+			// the window is gone), where there is nothing to switch.
+			if w := mygo.CurrentWindow(); w != nil {
+				w.SetFullScreen(on)
+			}
+		},
+	}
+	mgo.Watch(func() *app.PreviewModel {
+		return a.Preview.Get()
+	}, func(cur, prev *app.PreviewModel) {
+		c.applyPreview(cur)
+	})
+	mgo.OnCleanup(c.Close)
+	return c
+}
+
+// applyPreview reconciles the player with a newly published preview model. It
+// runs in the Preview Watch's apply on the main thread.
+func (c *previewController) applyPreview(cur *app.PreviewModel) {
+	if c.closed {
+		return
+	}
+	// Every new model invalidates the previous player first: switched file,
+	// loading, error, idle, or a new video. Pause then Close stops sound at
+	// once and releases the system player.
+	c.stopPlayer()
+	if c.Fullscreen.Peek() {
+		c.ExitFullscreen()
+	}
+	if cur == nil || cur.Phase != app.PreviewReady || cur.Kind != app.PreviewVideo || cur.Token == "" || cur.VideoURL == "" {
+		return
+	}
+	open := c.openURL
+	if open == nil {
+		open = mygovideo.OpenURL
+	}
+	p, err := open(cur.VideoURL)
+	if err != nil {
+		if p != nil {
+			p.Pause()
+			p.Close()
+		}
+		c.fail(cur.Token, err)
+		return
+	}
+	if p == nil {
+		c.fail(cur.Token, errors.New("video: no player was opened"))
+		return
+	}
+	p.SetVolume(previewDefaultVolume)
+	c.openSeq++
+	seq := c.openSeq
+	c.player = p
+	c.token = cur.Token
+	token := cur.Token
+	// Created in this apply: it belongs to the Preview Watch and is disposed
+	// before apply runs again. handlePlayerError also checks seq, token and
+	// player identity before reporting anything.
+	mgo.Watch(p.Err, func(err, _ error) {
+		c.handlePlayerError(seq, token, p, err)
+	})
+	c.Player.Set(p)
+}
+
+// stopPlayer invalidates the current player at once and then pauses and closes
+// it. It may be called when there is no player.
+func (c *previewController) stopPlayer() {
+	c.openSeq++
+	p := c.player
+	c.player = nil
+	c.token = ""
+	if p != nil {
+		p.Pause()
+		p.Close()
+	}
+	c.Player.Set(nil)
+}
+
+// handlePlayerError reports a player's playback error to the app only if that
+// player, its token and its open generation are still the current ones.
+func (c *previewController) handlePlayerError(seq uint64, token string, p *mgo.VideoPlayer, err error) {
+	if err == nil || c.closed || p == nil {
+		return
+	}
+	if seq != c.openSeq || c.player != p || c.token == "" || c.token != token {
+		return
+	}
+	c.fail(token, err)
+}
+
+func (c *previewController) fail(token string, err error) {
+	if c.reportFailure != nil {
+		c.reportFailure(token, err)
+	}
+}
+
+// ownsPlayer reports whether p is the player opened for token, i.e. the video
+// controls may show it instead of the preparing placeholder.
+func (c *previewController) ownsPlayer(p *mgo.VideoPlayer, token string) bool {
+	return p != nil && c.player == p && token != "" && c.token == token
+}
+
+// Close stops and closes the current player, clears the current token and
+// leaves full screen. It is safe to call more than once, and is called from
+// the root cleanup registered in newPreviewController.
+func (c *previewController) Close() {
+	if c == nil {
+		return
+	}
+	c.closed = true
+	c.stopPlayer()
+	c.ExitFullscreen()
+}
+
+// ToggleFullscreen enters full screen for a ready video preview or leaves it
+// when already full screen. Outside a live video preview it does nothing.
+func (c *previewController) ToggleFullscreen() {
+	if c == nil || c.closed {
+		return
+	}
+	if c.Fullscreen.Peek() {
+		c.ExitFullscreen()
+		return
+	}
+	cur := c.a.Preview.Peek()
+	if cur == nil || cur.Phase != app.PreviewReady || cur.Kind != app.PreviewVideo || !c.ownsPlayer(c.player, cur.Token) {
+		return
+	}
+	if c.setFullScreen != nil {
+		c.setFullScreen(true)
+	}
+	c.Fullscreen.Set(true)
+}
+
+// ExitFullscreen restores the window when the preview put it in full screen.
+// It is a no-op otherwise, and safe to call repeatedly (Esc calls it too).
+func (c *previewController) ExitFullscreen() {
+	if c == nil || !c.Fullscreen.Peek() {
+		return
+	}
+	if c.setFullScreen != nil {
+		c.setFullScreen(false)
+	}
+	c.Fullscreen.Set(false)
+}
+
+// formatDuration renders a playback time as mm:ss, or h:mm:ss from an hour on.
+// A zero or negative duration is unknown and shows as "--:--".
+func formatDuration(d time.Duration) string {
+	if d <= 0 {
+		return "--:--"
+	}
+	total := int64(d / time.Second)
+	h := total / 3600
+	m := (total % 3600) / 60
+	sec := total % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, sec)
+	}
+	return fmt.Sprintf("%02d:%02d", m, sec)
+}
+
+// seekGuard keeps the progress slider and the player's position in step
+// without feedback loops. All methods run on the main thread.
+//
+// While the slider is held, or briefly after it was released or stepped by
+// the keyboard, or within previewSeekProtect of a seek, position updates do
+// not move it. A position update that does move it marks the following slider
+// change as a mirror, so the slider Watch does not seek the player again.
+type seekGuard struct {
+	holding   bool
+	protected bool
+	syncing   bool
+	mirrored  float64
+	gen       uint64
+	lastSeek  time.Time
+}
+
+// press notes a primary press (or finger) on the slider.
+func (g *seekGuard) press() {
+	g.holding = true
+	g.protected = true
+	g.gen++
+}
+
+// release notes the press ending and returns the generation of the grace
+// period that follows; expire with that generation ends it unless extended.
+func (g *seekGuard) release() uint64 {
+	g.holding = false
+	g.protected = true
+	g.gen++
+	return g.gen
+}
+
+// hold starts a protection period for a keyboard step on the slider.
+func (g *seekGuard) hold() uint64 {
+	g.protected = true
+	g.gen++
+	return g.gen
+}
+
+// expire ends the protection period started with gen, unless the slider is
+// still held or a newer period replaced it.
+func (g *seekGuard) expire(gen uint64) {
+	if gen == g.gen && !g.holding {
+		g.protected = false
+	}
+}
+
+// position decides whether a player position should move the slider. It
+// returns the value to set and true when it should.
+func (g *seekGuard) position(now time.Time, pos, slider float64) (float64, bool) {
+	if g.holding || g.protected {
+		return 0, false
+	}
+	if !g.lastSeek.IsZero() && now.Sub(g.lastSeek) < previewSeekProtect {
+		return 0, false
+	}
+	if pos < 0 || math.IsNaN(pos) {
+		pos = 0
+	}
+	if math.Abs(pos-slider) <= previewSeekSlack {
+		return 0, false
+	}
+	g.syncing = true
+	g.mirrored = pos
+	return pos, true
+}
+
+// slider reports whether a change of the slider's value came from the user (or
+// assistive technology) and should be sent to the player. A change that only
+// mirrors the position the guard itself wrote is consumed here and ignored.
+func (g *seekGuard) slider(v float64) bool {
+	if g.syncing {
+		g.syncing = false
+		if v == g.mirrored {
+			return false
+		}
+	}
+	return true
+}
+
+// markSeek records when the user last seeked.
+func (g *seekGuard) markSeek(now time.Time) {
+	g.lastSeek = now
+}
+
+// previewPane builds the preview pane: a compact header with the selected
+// file's name, type and size, and the content area driven by App.Preview.
+func previewPane(a *app.App, c *previewController) {
+	mgo.Column().Style(
+		s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background),
+	).Children(func() {
+		previewHeader(a)
+		mgo.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+			mgo.DynamicOn(func() *app.PreviewModel {
+				return a.Preview.Get()
+			}, func(p *app.PreviewModel) {
+				previewContent(a, c, p)
+			})
+		})
+	})
+}
+
+// previewHeader shows the file name and its type and size. Without a selected
+// entry it shows the pane's neutral title. The bindings follow App.Preview.
+func previewHeader(a *app.App) {
+	mgo.Column().Style(
+		s.Width(s.Fill), s.NoShrink(true), s.Gap(2), s.Padding(10, 12),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+	).Children(func() {
+		mgo.Text(func() string {
+			if p := a.Preview.Get(); p != nil && p.HasEntry && p.Name != "" {
+				return p.Name
+			}
+			return "预览"
+		}).Style(s.FontWeight(s.Semibold), s.SingleLine(true)).
+			Tooltip(func() string {
+				if p := a.Preview.Get(); p != nil && p.HasEntry && p.Name != "" {
+					return p.Name
+				}
+				return "预览"
+			})
+		mgo.Show(func() bool {
+			p := a.Preview.Get()
+			return p != nil && p.HasEntry
+		}, func() {
+			mgo.Text(func() string {
+				p := a.Preview.Get()
+				if p == nil {
+					return ""
+				}
+				sub := app.FormatSize(p.Size, false)
+				if p.TypeLabel != "" {
+					sub = p.TypeLabel + " · " + sub
+				}
+				return sub
+			}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+		})
+	})
+}
+
+// previewCenterStyle is the style shared by the neutral states: fill the area
+// left below the header and center their content.
+func previewCenterStyle() s.Attr {
+	return s.Of(
+		s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
+		s.Align(s.Center), s.Justify(s.Center), s.Gap(10), s.Padding(16),
+	)
+}
+
+// previewContent builds the branch for one preview model. It runs inside a
+// DynamicOn, so it may use plain Go control flow, and must read p or Peek
+// signals only: the model pointer is the key that remakes it.
+func previewContent(a *app.App, c *previewController, p *app.PreviewModel) {
+	if p == nil {
+		previewMessageView("选择一个文件以预览")
+		return
+	}
+	switch p.Phase {
+	case app.PreviewIdle:
+		msg := p.Message
+		if msg == "" {
+			msg = "选择一个文件以预览"
+		}
+		previewMessageView(msg)
+	case app.PreviewLoading:
+		mgo.Column().Style(previewCenterStyle()).Children(func() {
+			mgo.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				mgo.Spinner().Label("正在加载")
+				mgo.Text("正在加载…").Style(s.TextColor(s.Palette.TextMuted))
+			})
+		})
+	case app.PreviewUnsupported:
+		previewUnsupportedView(a, p)
+	case app.PreviewError:
+		previewErrorView(a, p)
+	case app.PreviewReady:
+		switch p.Kind {
+		case app.PreviewText:
+			previewTextView(p)
+		case app.PreviewImage:
+			previewImageView(p)
+		case app.PreviewVideo:
+			previewVideoView(c, p)
+		default:
+			msg := p.Message
+			if msg == "" {
+				msg = "暂不支持预览此类型"
+			}
+			previewMessageView(msg)
+		}
+	default:
+		msg := p.Message
+		if msg == "" {
+			msg = "选择一个文件以预览"
+		}
+		previewMessageView(msg)
+	}
+}
+
+// previewMessageView shows a neutral, centered message.
+func previewMessageView(msg string) {
+	mgo.Column().Style(previewCenterStyle()).Children(func() {
+		mgo.Text(msg).Style(s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
+	})
+}
+
+// previewDownloadButton is the "download to local" action of unsupported and
+// error states. It stays disabled while the app cannot download the selection
+// (multi-selection, folder, busy download, disconnected).
+func previewDownloadButton(a *app.App) mgo.Element {
+	return mgo.Button("下载到本地…").Tooltip("下载当前文件到本地").
+		Disabled(func() bool { return !a.CanDownload() }).
+		OnClick(func() { previewStartDownload(a) })
+}
+
+func previewUnsupportedView(a *app.App, p *app.PreviewModel) {
+	msg := p.Message
+	if msg == "" {
+		msg = "不支持预览此类型"
+	}
+	mgo.Column().Style(previewCenterStyle(), s.Gap(12)).Children(func() {
+		mgo.Text(msg).Style(s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
+		if p.CanDownload {
+			previewDownloadButton(a)
+		}
+	})
+}
+
+func previewErrorView(a *app.App, p *app.PreviewModel) {
+	msg := p.Message
+	if msg == "" {
+		msg = "预览失败"
+	}
+	// Video failures are not retried from the pane: the player reported them
+	// and the app marks them as not retryable. Guard the kind as well so a
+	// video error never offers "retry".
+	canRetry := p.CanRetry && p.Kind != app.PreviewVideo
+	mgo.Column().Style(previewCenterStyle(), s.Gap(12)).Children(func() {
+		mgo.Text(msg).Style(s.TextColor(s.Palette.Danger), s.TextAlign(s.Center))
+		if canRetry || p.CanDownload {
+			mgo.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				if canRetry {
+					mgo.Button("重试").Tooltip("重试预览").OnClick(func() {
+						a.RetryPreview()
+					})
+				}
+				if p.CanDownload {
+					previewDownloadButton(a)
+				}
+			})
+		}
+	})
+}
+
+func previewTextView(p *app.PreviewModel) {
+	if p.Empty {
+		previewMessageView("空文件")
+		return
+	}
+	mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(0)).Children(func() {
+		if p.Truncated {
+			mgo.Box().Style(
+				s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 12),
+				s.Background(s.Palette.Surface), s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+			).Children(func() {
+				mgo.Text("仅显示前 256 KiB，内容已截断").Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
+			})
+		}
+		previewTextArea(p.Text)
+	})
+}
+
+// previewTextArea is the read-only text view: monospaced, unwrapped, selectable
+// text in a container that scrolls both ways for long lines and long files.
+func previewTextArea(text string) mgo.Element {
+	return mgo.Box().Style(
+		s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
+		s.Overflow(s.ScrollBoth), s.Padding(8), s.Background(s.Palette.Surface),
+	).Label("文本内容").Children(func() {
+		mgo.Text(text).Style(
+			s.Font("monospace"), s.NoWrap(true), s.FontSize(13),
+			s.LineHeight(1.35), s.NoShrink(true),
+		).Selectable()
+	})
+}
+
+func previewImageView(p *app.PreviewModel) {
+	if p.Image == nil {
+		previewMessageView("图片无法显示")
+		return
+	}
+	label := "图片预览"
+	if p.Name != "" {
+		label = p.Name + " 图片预览"
+	}
+	mgo.Box().Style(
+		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Align(s.Center), s.Justify(s.Center),
+	).Children(func() {
+		mgo.Image(p.Image).Fit(mgo.Contain).
+			Style(s.Width(s.Fill), s.Height(s.Fill)).Label(label)
+	})
+}
+
+// previewVideoView shows the player for the current model. The player signal
+// is nil between publishing a video model and the controller opening it, and
+// briefly out of step while a model change is being applied; those moments
+// show the preparing placeholder.
+func previewVideoView(c *previewController, m *app.PreviewModel) {
+	mgo.DynamicOn(func() *mgo.VideoPlayer {
+		return c.Player.Get()
+	}, func(p *mgo.VideoPlayer) {
+		if !c.ownsPlayer(p, m.Token) {
+			mgo.Row().Style(
+				s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
+				s.Align(s.Center), s.Justify(s.Center), s.Gap(8), s.Padding(16),
+			).Children(func() {
+				mgo.Spinner().Label("正在准备视频")
+				mgo.Text("正在准备视频…").Style(s.TextColor(s.Palette.TextMuted))
+			})
+			return
+		}
+		previewVideoPlayer(c, p)
+	})
+}
+
+// previewVideoPlayer lays out the video above its loading/buffering status and
+// two compact control rows that fit a ~420 DIP preview pane.
+func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer) {
+	mgo.Column().Style(
+		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(6), s.Padding(8),
+	).Children(func() {
+		mgo.Box().Style(
+			s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
+			s.Background(s.Palette.Background), s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			mgo.Video(p).Fit(mgo.Contain).
+				Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).
+				Label("视频预览")
+		})
+		mgo.Show(func() bool { return !p.Ready() }, func() {
+			mgo.Row().Style(
+				s.Width(s.Fill), s.NoShrink(true), s.Gap(8), s.Align(s.Center), s.Justify(s.Center),
+			).Children(func() {
+				mgo.Spinner().Label("正在加载视频")
+				mgo.Text("正在加载视频…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			})
+		})
+		mgo.Show(func() bool { return p.Ready() && p.Buffering() }, func() {
+			mgo.Row().Style(
+				s.Width(s.Fill), s.NoShrink(true), s.Gap(8), s.Align(s.Center), s.Justify(s.Center),
+			).Children(func() {
+				mgo.Spinner().Label("视频缓冲中")
+				mgo.Text("缓冲中…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			})
+		})
+		previewVideoControls(c, p)
+	})
+}
+
+// previewVideoControls builds the transport controls for p: play/pause,
+// position slider with time, volume slider, mute and full screen. Its signals
+// and Watches belong to the DynamicOn branch showing p and go with it when the
+// player is replaced or closed.
+func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
+	ctx := mgo.Current()
+	seek := mgo.NewSignal(0.0)
+	volume := mgo.NewSignal(previewInitialVolume(p))
+	muted := mgo.NewSignal(p.Muted())
+	var guard seekGuard
+	started := false
+
+	// The player's position moves the slider when the user is not scrubbing
+	// and no seek is in its protection window.
+	mgo.Watch(func() time.Duration {
+		return p.Position()
+	}, func(pos, _ time.Duration) {
+		if v, ok := guard.position(ctx.Now(), pos.Seconds(), seek.Peek()); ok {
+			seek.Set(v)
+		}
+	})
+	// A slider change that is not the guard mirroring the position is a seek.
+	mgo.Watch(seek.Get, func(v, _ float64) {
+		if !started {
+			// Watch applies once as it is made; the initial zero is no seek.
+			started = true
+			return
+		}
+		if !guard.slider(v) {
+			return
+		}
+		dur := p.Duration()
+		if dur <= 0 {
+			return
+		}
+		guard.markSeek(ctx.Now())
+		d := time.Duration(v * float64(time.Second))
+		if d < 0 {
+			d = 0
+		}
+		if d > dur {
+			d = dur
+		}
+		p.Seek(d)
+	})
+	mgo.Watch(volume.Get, func(v, _ float64) {
+		p.SetVolume(v)
+	})
+
+	// OnPress runs before the slider's own pointer handler, and its release
+	// before the release handler. Holding keeps the position from moving the
+	// slider; after release a short grace keeps it still until the seek lands.
+	onPress := func(down bool) {
+		if down {
+			guard.press()
+			return
+		}
+		gen := guard.release()
+		ctx.After(previewReleaseGrace, func() { guard.expire(gen) })
+	}
+	// OnKey runs before the slider's own handler; returning false lets the
+	// slider apply its step, Home or End. The grace keeps stale positions from
+	// pulling the knob back right after the step.
+	onKey := func(ev mgo.KeyEvent) bool {
+		if ev.Mods != 0 {
+			return false
+		}
+		switch ev.Key {
+		case mgo.KeyLeft, mgo.KeyRight, mgo.KeyUp, mgo.KeyDown, mgo.KeyHome, mgo.KeyEnd, mgo.KeyPageUp, mgo.KeyPageDown:
+			if p.Duration() <= 0 {
+				return false
+			}
+			gen := guard.hold()
+			ctx.After(previewKeyGrace, func() { guard.expire(gen) })
+		}
+		return false
+	}
+
+	mgo.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2)).Children(func() {
+		// Row 1: play/pause, progress, current/total time.
+		mgo.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+			mgo.Button(func() string {
+				if p.IsPlaying() {
+					return "暂停"
+				}
+				return "播放"
+			}).Tooltip("播放或暂停").OnClick(func() {
+				if p.Playing() {
+					p.Pause()
+				} else {
+					p.Play()
+				}
+			})
+			mgo.DynamicOn(func() float64 {
+				if d := p.Duration().Seconds(); d > 0 {
+					return d
+				}
+				return 0.001
+			}, func(hi float64) {
+				mgo.Slider(seek, 0, hi).Label("播放进度").
+					Tooltip("拖动或使用方向键调整播放位置").
+					Disabled(func() bool { return p.Duration() <= 0 }).
+					Style(s.Grow(1), s.MinWidth(80)).
+					OnPress(onPress).
+					OnKey(onKey)
+			})
+			mgo.Text(func() string {
+				pos := p.Position()
+				posText := "00:00"
+				if pos > 0 {
+					posText = formatDuration(pos)
+				}
+				return posText + " / " + formatDuration(p.Duration())
+			}).Style(
+				s.Font("monospace"), s.FontSize(12), s.TextColor(s.Palette.TextMuted),
+				s.NoWrap(true), s.NoShrink(true),
+			)
+		})
+		// Row 2: volume, mute, full screen.
+		mgo.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+			mgo.Text("音量").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+			mgo.Slider(volume, 0, 1).Label("音量").Tooltip("调节音量").
+				Style(s.Width(80), s.NoShrink(true))
+			mgo.Button(func() string {
+				if muted.Get() {
+					return "取消静音"
+				}
+				return "静音"
+			}).Tooltip("静音或取消静音").OnClick(func() {
+				// Muted() reads a plain field; the signal mirrors it so the
+				// button's label follows the click.
+				next := !muted.Peek()
+				p.SetMuted(next)
+				muted.Set(next)
+			})
+			mgo.Button(func() string {
+				if c.Fullscreen.Get() {
+					return "退出全屏"
+				}
+				return "全屏"
+			}).Tooltip("切换全屏（Esc 退出）").OnClick(func() {
+				c.ToggleFullscreen()
+			})
+		})
+	})
+}
+
+func previewInitialVolume(p *mgo.VideoPlayer) float64 {
+	v := p.Volume()
+	if math.IsNaN(v) {
+		return previewDefaultVolume
+	}
+	return min(max(v, 0), 1)
+}
