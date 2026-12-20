@@ -132,6 +132,23 @@ func (m *windowManager) openBrowserWindow(win *app.BrowserWindow, pos *mygo.Poin
 	m.mu.Unlock()
 }
 
+// openDirectoryInNewWindow asks the app for an independent browser window
+// with one tab at dir and shows it in a native window. The app registers the
+// model first, so under a ui.Tester (no native window) the new window is
+// still observable through App.BrowserWindows. It returns the new window, or
+// nil when the app refused (for example while disconnected).
+func (m *windowManager) openDirectoryInNewWindow(dir string) *app.BrowserWindow {
+	if m == nil || m.a == nil {
+		return nil
+	}
+	nw := m.a.OpenDirectoryInNewWindow(dir)
+	if nw == nil {
+		return nil
+	}
+	m.openBrowserWindow(nw, nil)
+	return nw
+}
+
 // detachTab removes tab from win, creates its detached browser window and
 // shows it at the drop position reported by ui.TabsBase.OnDragMissed. The
 // pointer coordinate is in the source window's content; the new window is

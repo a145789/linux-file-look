@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"fmt"
+	"path"
 	"slices"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 
@@ -152,6 +154,37 @@ func (w *BrowserWindow) AddTab() *BrowserTab {
 		t.startLoad(a.gen, start, false)
 	}
 	return t
+}
+
+// OpenDirectoryInNewWindow creates an independent browser window holding a
+// single new tab at dir and starts loading it. The window shares the App's
+// connection (the same SSH/SFTP session and generation) with the existing
+// windows, but has its own tabs, history, selection and browsing state; the
+// source window and its tabs are left untouched. It returns nil when the app
+// is not connected or dir is not an absolute remote path. The UI layer shows
+// the returned window in a native window of its own.
+func (a *App) OpenDirectoryInNewWindow(dir string) *BrowserWindow {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
+		return nil
+	}
+	if dir == "" || !strings.HasPrefix(dir, "/") {
+		return nil
+	}
+	cleaned := path.Clean(dir)
+	if !strings.HasPrefix(cleaned, "/") {
+		return nil
+	}
+	w := newBrowserWindow(a, false)
+	t := newBrowserTab(a)
+	t.window = w
+	w.Tabs.Set([]*BrowserTab{t})
+	w.Active.Set(0)
+	t.lastPath = cleaned
+	t.CurrentPath.Set(cleaned)
+	a.windows = append(a.windows, w)
+	a.logf("directory window opened window=%s tab=%s path=%q", w.ID, t.ID, cleaned)
+	t.startLoad(a.gen, cleaned, false)
+	return w
 }
 
 // MoveTab reorders the tab list: the tab at from moves before the tab at to

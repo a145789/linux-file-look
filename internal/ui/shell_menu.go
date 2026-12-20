@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 
 	mgo "github.com/egoist/mygo/ui"
 
@@ -73,6 +74,35 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 					tab.ActivateEntry(entry)
 				}
 			})
+
+		// "在新窗口打开" is a directory action. A cell menu offers it only
+		// for a directory cell; the blank-area menu always carries it, acting
+		// on the one selected directory, or else on the tab's current
+		// directory. It stays visible but disabled while disconnected.
+		newWindowDir, canOpenNewWindow := "", false
+		if connected && nav == app.NavReady {
+			switch {
+			case target != nil:
+				if target.IsDir {
+					newWindowDir, canOpenNewWindow = target.Path, true
+				}
+			case hasTarget && entry.IsDir:
+				newWindowDir, canOpenNewWindow = entry.Path, true
+			default:
+				if cur := tab.CurrentPath.Peek(); strings.HasPrefix(cur, "/") {
+					newWindowDir, canOpenNewWindow = cur, true
+				}
+			}
+		}
+		if target == nil || target.IsDir {
+			m.Item("在新窗口打开").
+				Disabled(!canOpenNewWindow).
+				OnClick(func() {
+					if canOpenNewWindow {
+						managerFor(a).openDirectoryInNewWindow(newWindowDir)
+					}
+				})
+		}
 
 		if connected && nav == app.NavReady {
 			if entries := selectedPreviewableEntries(tab); len(entries) > 1 {
