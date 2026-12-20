@@ -89,7 +89,8 @@ func browserWindowTitle(win *app.BrowserWindow) string {
 // within the strip and drag a tab out of the window to open it in a new
 // browser window.
 func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
-	mgo.Row().Style(styleTabStrip).Children(func() {
+	var strip mgo.Element
+	mgo.Row().Ref(&strip).Style(styleTabStrip).Children(func() {
 		// TabsBase adds its List to the current parent, so it must be made
 		// inside this row (not before it).
 		tabs := mgo.TabsBase(win.Active)
@@ -99,8 +100,12 @@ func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 		tabs.OnClose(func(i int) {
 			mgr.closeTab(win, i)
 		})
+		// The list is only as wide as its tabs, so "+" sits right beside the
+		// last one instead of at the far end of the strip. When the tabs no
+		// longer fit, the list gives up width (TabsBase's row is NoShrink by
+		// default) and scrolls sideways, while "+" keeps its 28 DIPs.
 		tabs.List.Label("标签页").Style(
-			s.Grow(1), s.MinWidth(0), s.Height(s.Fill),
+			s.NoShrink(false), s.Shrink(1), s.MinWidth(0), s.Height(s.Fill),
 			s.Direction(s.Horizontal), s.Gap(2), s.Align(s.Center),
 			s.Overflow(s.ScrollX),
 		).Children(func() {
@@ -120,6 +125,14 @@ func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 						return s.Of(s.TextColor(s.Palette.TextMuted))
 					})).
 					OnDragMissed(func(at mgo.Point) {
+						// The list ends at the last tab, so a drop just past it
+						// lands on "+" or on the strip's empty tail. Inside
+						// the strip that still means "behind the last tab";
+						// only a drop elsewhere tears the tab into a window.
+						if strip.Bounds().Contains(at) {
+							mgr.moveTabToEnd(win, tab)
+							return
+						}
 						mgr.detachTab(win, tab, at)
 					}).
 					Children(func() {
@@ -137,7 +150,14 @@ func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 								mgo.Icon(icoClose).Style(s.FontSize(11), s.NoShrink(true))
 							})
 					})
-				_ = tabEl
+				// With more tabs than fit, adding one appends the chosen tab
+				// past the right edge: bring it into the list's viewport so
+				// the new tab (and its close button) is visible at once.
+				mgo.Watch(func() bool { return win.ActiveTab() == tab }, func(active, _ bool) {
+					if active {
+						tabEl.ScrollIntoView(mgo.ScrollIntoViewOptions{NearestContainer: true})
+					}
+				})
 			})
 		})
 

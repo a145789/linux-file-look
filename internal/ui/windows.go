@@ -163,6 +163,31 @@ func (m *windowManager) detachTab(win *app.BrowserWindow, tab *app.BrowserTab, a
 	m.openBrowserWindow(newWin, pos)
 }
 
+// moveTabToEnd handles a tab dropped on the strip beside the tab list, as
+// past the last tab's right edge or on the "+" button: the strip still
+// stands for the end of the row, so the tab moves behind the last one and
+// becomes active, as ui.TabsBase does for a drop past the last tab's middle.
+func (m *windowManager) moveTabToEnd(win *app.BrowserWindow, tab *app.BrowserTab) {
+	if m == nil || win == nil || tab == nil {
+		return
+	}
+	tabs := win.Tabs.Peek()
+	from := -1
+	for i, cand := range tabs {
+		if cand == tab {
+			from = i
+			break
+		}
+	}
+	if from < 0 {
+		return
+	}
+	if from != len(tabs)-1 {
+		win.MoveTab(from, len(tabs))
+	}
+	win.Active.Set(len(tabs) - 1)
+}
+
 // closeTab removes a tab from win. The main window replaces its last tab with
 // a fresh one inside Win.CloseTab; a detached window whose last tab closes is
 // closed here (its cleanup removes the model from the app).
