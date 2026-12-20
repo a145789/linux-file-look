@@ -323,11 +323,11 @@ func (g *seekGuard) markSeek(now time.Time) {
 	g.lastSeek = now
 }
 
-// previewPane builds the preview pane: a compact header with the selected
-// file's name, type and size, and the content area driven by App.Preview.
+// previewPane is the Explorer-style reading pane: a compact file identity
+// header above a calm, read-only content surface.
 func previewPane(a *app.App, c *previewController) {
 	mgo.Column().Style(
-		s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background),
+		s.Width(s.Fill), s.Height(s.Fill), s.Background(colPreviewBg),
 	).Children(func() {
 		previewHeader(a)
 		mgo.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
@@ -340,41 +340,79 @@ func previewPane(a *app.App, c *previewController) {
 	})
 }
 
-// previewHeader shows the file name and its type and size. Without a selected
-// entry it shows the pane's neutral title. The bindings follow App.Preview.
+type previewHeaderKey struct {
+	hasEntry bool
+	name     string
+}
+
+// previewHeader shows the file identity: a type icon, name, type/size line and
+// a quiet read-only badge. Bindings follow App.Preview.
 func previewHeader(a *app.App) {
-	mgo.Column().Style(
-		s.Width(s.Fill), s.NoShrink(true), s.Gap(2), s.Padding(10, 12),
-		s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+	headerName := func() string {
+		if p := a.Preview.Get(); p != nil && p.HasEntry && p.Name != "" {
+			return p.Name
+		}
+		return "预览"
+	}
+	mgo.Row().Style(
+		s.Width(s.Fill), s.NoShrink(true), s.Gap(10), s.Align(s.Center), s.Padding(10, 14),
+		s.Background(colPreviewBg),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
 	).Children(func() {
-		mgo.Text(func() string {
-			if p := a.Preview.Get(); p != nil && p.HasEntry && p.Name != "" {
-				return p.Name
-			}
-			return "预览"
-		}).Style(s.FontWeight(s.Semibold), s.SingleLine(true)).
-			Tooltip(func() string {
-				if p := a.Preview.Get(); p != nil && p.HasEntry && p.Name != "" {
-					return p.Name
-				}
-				return "预览"
-			})
-		mgo.Show(func() bool {
+		mgo.DynamicOn(func() previewHeaderKey {
 			p := a.Preview.Get()
-			return p != nil && p.HasEntry
-		}, func() {
-			mgo.Text(func() string {
-				p := a.Preview.Get()
-				if p == nil {
-					return ""
+			if p == nil || !p.HasEntry || p.Name == "" {
+				return previewHeaderKey{}
+			}
+			return previewHeaderKey{hasEntry: true, name: p.Name}
+		}, func(k previewHeaderKey) {
+			mgo.Box().Style(
+				s.Width(36), s.Height(36), s.Radius(9), s.NoShrink(true),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Background(func() s.Color {
+					if k.hasEntry {
+						return colTileBg
+					}
+					return colAccentSoft
+				}),
+			).Children(func() {
+				if !k.hasEntry {
+					mgo.Icon(icoPanelRight).Style(s.FontSize(18), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+					return
 				}
-				sub := app.FormatSize(p.Size, false)
-				if p.TypeLabel != "" {
-					sub = p.TypeLabel + " · " + sub
-				}
-				return sub
-			}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+				fileVisualByName(k.name, 24)
+			})
 		})
+		mgo.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+			mgo.Text(headerName).Style(
+				s.Width(s.Fill), s.FontWeight(s.Semibold), s.SingleLine(true), s.NoWrap(true),
+			).Tooltip(headerName)
+			mgo.Show(func() bool {
+				p := a.Preview.Get()
+				return p != nil && p.HasEntry
+			}, func() {
+				mgo.Text(func() string {
+					p := a.Preview.Get()
+					if p == nil {
+						return ""
+					}
+					sub := app.FormatSize(p.Size, false)
+					if p.TypeLabel != "" {
+						sub = p.TypeLabel + " · " + sub
+					}
+					return sub
+				}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill), s.SingleLine(true))
+			})
+		})
+		mgo.Row().Style(
+			s.Height(22), s.Padding(0, 7), s.Gap(4), s.Align(s.Center), s.NoShrink(true),
+			s.Background(colAccentTint), s.Radius(6),
+		).Children(func() {
+			mgo.Icon(icoLock).Style(s.FontSize(11), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+			mgo.Text("只读").Style(
+				s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent), s.NoWrap(true),
+			)
+		}).Tooltip("预览为只读，不会修改远程文件")
 	})
 }
 
@@ -383,8 +421,44 @@ func previewHeader(a *app.App) {
 func previewCenterStyle() s.Attr {
 	return s.Of(
 		s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
-		s.Align(s.Center), s.Justify(s.Center), s.Gap(10), s.Padding(16),
+		s.Align(s.Center), s.Justify(s.Center), s.Padding(24), s.Background(colPreviewBg),
 	)
+}
+
+// previewStateView lays out an empty, unsupported or error state with the
+// same icon-tile hierarchy as the file pane.
+func previewStateView(icon *mgo.SVG, iconFg, iconBg s.Color, title, description string, descColor s.Color, actions func()) {
+	mgo.Column().Style(previewCenterStyle()).Children(func() {
+		mgo.Column().Style(
+			s.Width(s.Fill), s.MaxWidth(310), s.Align(s.Center), s.Gap(8),
+		).Children(func() {
+			mgo.Box().Style(
+				s.Width(64), s.Height(64), s.Radius(16), s.Background(iconBg),
+				s.Align(s.Center), s.Justify(s.Center), s.MarginBottom(4), s.NoShrink(true),
+			).Children(func() {
+				mgo.Icon(icon).Style(s.FontSize(30), s.TextColor(iconFg), s.NoShrink(true))
+			})
+			if title != "" {
+				mgo.Text(title).Style(
+					s.FontSize(15), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.4), s.Width(s.Fill),
+				)
+			}
+			if description != "" {
+				if !descColor.IsSet() {
+					descColor = s.Palette.TextMuted
+				}
+				mgo.Text(description).Style(
+					s.FontSize(12.5), s.TextColor(descColor), s.TextAlign(s.Center),
+					s.LineHeight(1.5), s.Width(s.Fill),
+				)
+			}
+			if actions != nil {
+				mgo.Box().Style(s.MarginTop(6)).Children(func() {
+					mgo.Row().Style(s.Gap(8), s.Justify(s.Center), s.Wrap(true), s.Align(s.Center)).Children(actions)
+				})
+			}
+		})
+	})
 }
 
 // previewContent builds the branch for one preview model. It runs inside a
@@ -403,11 +477,14 @@ func previewContent(a *app.App, c *previewController, p *app.PreviewModel) {
 		}
 		previewMessageView(msg)
 	case app.PreviewLoading:
-		mgo.Column().Style(previewCenterStyle()).Children(func() {
-			mgo.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+		mgo.Column().Style(previewCenterStyle(), s.Gap(12)).Children(func() {
+			mgo.Box().Style(
+				s.Width(56), s.Height(56), s.Radius(16), s.Background(colAccentSoft),
+				s.Align(s.Center), s.Justify(s.Center),
+			).Children(func() {
 				mgo.Spinner().Label("正在加载")
-				mgo.Text("正在加载…").Style(s.TextColor(s.Palette.TextMuted))
 			})
+			mgo.Text("正在加载…").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 		})
 	case app.PreviewUnsupported:
 		previewUnsupportedView(a, p)
@@ -439,18 +516,25 @@ func previewContent(a *app.App, c *previewController, p *app.PreviewModel) {
 
 // previewMessageView shows a neutral, centered message.
 func previewMessageView(msg string) {
-	mgo.Column().Style(previewCenterStyle()).Children(func() {
-		mgo.Text(msg).Style(s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
-	})
+	if msg == "" || msg == "选择一个文件以预览" {
+		previewStateView(icoPanelRight, s.Palette.Accent, colAccentSoft,
+			"选择一个文件以预览", "支持文本、图片和视频预览。预览全程只读，不会修改远程文件。", s.Color{}, nil)
+		return
+	}
+	previewStateView(icoInfo, s.Palette.Accent, colAccentSoft, msg, "", s.Color{}, nil)
 }
 
 // previewDownloadButton is the "download to local" action of unsupported and
 // error states. It stays disabled while the app cannot download the selection
 // (multi-selection, folder, busy download, disconnected).
 func previewDownloadButton(a *app.App) mgo.Element {
-	return mgo.Button("下载到本地…").Tooltip("下载当前文件到本地").
+	return mgo.Button("").Label("下载到本地…").Tooltip("下载当前文件到本地").
 		Disabled(func() bool { return !a.CanDownload() }).
-		OnClick(func() { previewStartDownload(a) })
+		OnClick(func() { previewStartDownload(a) }).
+		Style(styleCompactSecondary).Children(func() {
+		mgo.Icon(icoDownload).Style(s.FontSize(15), s.NoShrink(true))
+		mgo.Text("下载到本地…").Style(s.NoWrap(true), s.FontWeight(s.Medium))
+	})
 }
 
 func previewUnsupportedView(a *app.App, p *app.PreviewModel) {
@@ -458,8 +542,8 @@ func previewUnsupportedView(a *app.App, p *app.PreviewModel) {
 	if msg == "" {
 		msg = "不支持预览此类型"
 	}
-	mgo.Column().Style(previewCenterStyle(), s.Gap(12)).Children(func() {
-		mgo.Text(msg).Style(s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
+	description := "此文件类型无法在应用内预览，可下载到本地后使用其他应用打开。"
+	previewStateView(icoFileQuestion, s.Palette.Accent, colAccentSoft, msg, description, s.Color{}, func() {
 		if p.CanDownload {
 			previewDownloadButton(a)
 		}
@@ -475,34 +559,30 @@ func previewErrorView(a *app.App, p *app.PreviewModel) {
 	// and the app marks them as not retryable. Guard the kind as well so a
 	// video error never offers "retry".
 	canRetry := p.CanRetry && p.Kind != app.PreviewVideo
-	mgo.Column().Style(previewCenterStyle(), s.Gap(12)).Children(func() {
-		mgo.Text(msg).Style(s.TextColor(s.Palette.Danger), s.TextAlign(s.Center))
-		if canRetry || p.CanDownload {
-			mgo.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-				if canRetry {
-					mgo.Button("重试").Tooltip("重试预览").OnClick(func() {
-						a.RetryPreview()
-					})
-				}
-				if p.CanDownload {
-					previewDownloadButton(a)
-				}
-			})
-		}
-	})
+	previewStateView(icoAlertCircle, s.Palette.Danger, colDangerSoft,
+		"无法预览此文件", msg, s.Palette.Danger, func() {
+			if canRetry {
+				compactPrimaryButton("重试", func() { a.RetryPreview() }).Tooltip("重试预览")
+			}
+			if p.CanDownload {
+				previewDownloadButton(a)
+			}
+		})
 }
 
 func previewTextView(p *app.PreviewModel) {
 	if p.Empty {
-		previewMessageView("空文件")
+		previewStateView(icoFileOutline, s.Palette.Accent, colAccentSoft,
+			"空文件", "这个文件没有可显示的内容。", s.Color{}, nil)
 		return
 	}
 	mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(0)).Children(func() {
 		if p.Truncated {
-			mgo.Box().Style(
-				s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 12),
-				s.Background(s.Palette.Surface), s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+			mgo.Row().Style(
+				s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 14), s.Gap(8), s.Align(s.Center),
+				s.Background(colBannerWarnBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
 			).Children(func() {
+				mgo.Icon(icoAlertTriangle).Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
 				mgo.Text("仅显示前 256 KiB，内容已截断").Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
 			})
 		}
@@ -515,11 +595,11 @@ func previewTextView(p *app.PreviewModel) {
 func previewTextArea(text string) mgo.Element {
 	return mgo.Box().Style(
 		s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
-		s.Overflow(s.ScrollBoth), s.Padding(8), s.Background(s.Palette.Surface),
+		s.Overflow(s.ScrollBoth), s.Padding(14, 16), s.Background(colCodeBg),
 	).Label("文本内容").Children(func() {
 		mgo.Text(text).Style(
 			s.Font("monospace"), s.NoWrap(true), s.FontSize(13),
-			s.LineHeight(1.35), s.NoShrink(true),
+			s.LineHeight(1.55), s.NoShrink(true),
 		).Selectable()
 	})
 }
@@ -534,10 +614,15 @@ func previewImageView(p *app.PreviewModel) {
 		label = p.Name + " 图片预览"
 	}
 	mgo.Box().Style(
-		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Align(s.Center), s.Justify(s.Center),
+		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(12), s.Background(colPreviewBg),
 	).Children(func() {
-		mgo.Image(p.Image).Fit(mgo.Contain).
-			Style(s.Width(s.Fill), s.Height(s.Fill)).Label(label)
+		mgo.Box().Style(
+			s.Width(s.Fill), s.Height(s.Fill), s.Radius(8), s.Overflow(s.Clip),
+			s.Background(colPreviewCanvasBg), s.BorderWidth(1), s.BorderColor(colDivider),
+		).Children(func() {
+			mgo.Image(p.Image).Fit(mgo.Contain).
+				Style(s.Width(s.Fill), s.Height(s.Fill)).Label(label)
+		})
 	})
 }
 
@@ -550,12 +635,14 @@ func previewVideoView(c *previewController, m *app.PreviewModel) {
 		return c.Player.Get()
 	}, func(p *mgo.VideoPlayer) {
 		if !c.ownsPlayer(p, m.Token) {
-			mgo.Row().Style(
-				s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
-				s.Align(s.Center), s.Justify(s.Center), s.Gap(8), s.Padding(16),
-			).Children(func() {
-				mgo.Spinner().Label("正在准备视频")
-				mgo.Text("正在准备视频…").Style(s.TextColor(s.Palette.TextMuted))
+			mgo.Column().Style(previewCenterStyle(), s.Gap(12)).Children(func() {
+				mgo.Box().Style(
+					s.Width(56), s.Height(56), s.Radius(16), s.Background(colAccentSoft),
+					s.Align(s.Center), s.Justify(s.Center),
+				).Children(func() {
+					mgo.Spinner().Label("正在准备视频")
+				})
+				mgo.Text("正在准备视频…").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 			})
 			return
 		}
@@ -563,18 +650,19 @@ func previewVideoView(c *previewController, m *app.PreviewModel) {
 	})
 }
 
-// previewVideoPlayer lays out the video above its loading/buffering status and
-// two compact control rows that fit a ~420 DIP preview pane.
+// previewVideoPlayer places the video on a dark rounded stage above a compact
+// media-control card that fits a ~420 DIP preview pane.
 func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer) {
 	mgo.Column().Style(
-		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(6), s.Padding(8),
+		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8), s.Padding(12), s.Background(colPreviewBg),
 	).Children(func() {
 		mgo.Box().Style(
-			s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
-			s.Background(s.Palette.Background), s.Align(s.Center), s.Justify(s.Center),
+			s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Radius(10), s.Overflow(s.Clip),
+			s.Background(colVideoStage), s.BorderWidth(1), s.BorderColor(colVideoStageBorder),
+			s.Align(s.Center), s.Justify(s.Center),
 		).Children(func() {
 			mgo.Video(p).Fit(mgo.Contain).
-				Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).
+				Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colVideoStage)).
 				Label("视频预览")
 		})
 		mgo.Show(func() bool { return !p.Ready() }, func() {
@@ -675,10 +763,13 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 		return false
 	}
 
-	mgo.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2)).Children(func() {
+	mgo.Column().Style(
+		s.Width(s.Fill), s.NoShrink(true), s.Gap(8), s.Padding(8, 10), s.Radius(10),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider),
+	).Children(func() {
 		// Row 1: play/pause, progress, current/total time.
-		mgo.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-			mgo.Button(func() string {
+		mgo.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Center)).Children(func() {
+			mgo.Button("").Label(func() string {
 				if p.IsPlaying() {
 					return "暂停"
 				}
@@ -689,6 +780,17 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 				} else {
 					p.Play()
 				}
+			}).Style(
+				s.Width(34), s.Height(34), s.Padding(0), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center),
+				s.Radius(17), s.BorderWidth(0), s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText),
+				s.Hover(s.Background(s.Palette.AccentHover)), s.Pressed(s.Background(s.Palette.AccentPressed)),
+			).Children(func() {
+				mgo.Icon(func() *mgo.SVG {
+					if p.IsPlaying() {
+						return icoPause
+					}
+					return icoPlay
+				}).Style(s.FontSize(15), s.NoShrink(true))
 			})
 			mgo.DynamicOn(func() float64 {
 				if d := p.Duration().Seconds(); d > 0 {
@@ -715,12 +817,9 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 				s.NoWrap(true), s.NoShrink(true),
 			)
 		})
-		// Row 2: volume, mute, full screen.
-		mgo.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-			mgo.Text("音量").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-			mgo.Slider(volume, 0, 1).Label("音量").Tooltip("调节音量").
-				Style(s.Width(80), s.NoShrink(true))
-			mgo.Button(func() string {
+		// Row 2: mute, volume, full screen.
+		mgo.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+			mgo.Button("").Label(func() string {
 				if muted.Get() {
 					return "取消静音"
 				}
@@ -731,14 +830,31 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 				next := !muted.Peek()
 				p.SetMuted(next)
 				muted.Set(next)
+			}).Style(styleGhostIconButton, s.Width(28), s.Height(28)).Children(func() {
+				mgo.Icon(func() *mgo.SVG {
+					if muted.Get() {
+						return icoMute
+					}
+					return icoVolume
+				}).Style(s.FontSize(17), s.NoShrink(true))
 			})
-			mgo.Button(func() string {
+			mgo.Slider(volume, 0, 1).Label("音量").Tooltip("调节音量").
+				Style(s.Width(88), s.NoShrink(true))
+			mgo.Spacer()
+			mgo.Button("").Label(func() string {
 				if c.Fullscreen.Get() {
 					return "退出全屏"
 				}
 				return "全屏"
 			}).Tooltip("切换全屏（Esc 退出）").OnClick(func() {
 				c.ToggleFullscreen()
+			}).Style(styleGhostIconButton, s.Width(28), s.Height(28)).Children(func() {
+				mgo.Icon(func() *mgo.SVG {
+					if c.Fullscreen.Get() {
+						return icoExitFullscreen
+					}
+					return icoFullscreen
+				}).Style(s.FontSize(16), s.NoShrink(true))
 			})
 		})
 	})

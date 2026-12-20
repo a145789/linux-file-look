@@ -24,6 +24,7 @@ import (
 func Root(a *app.App) func() {
 	return func() {
 		c := mgo.Current()
+		applyExplorerTheme(c)
 		a.Attach(c.Post, c.After)
 
 		ctrl := newPreviewController(a)
@@ -78,7 +79,7 @@ func Root(a *app.App) func() {
 		// Width of the preview pane (the split's measured second pane). Kept
 		// outside the Show branches so entering and leaving full screen keeps
 		// the width the user dragged.
-		splitWidth := mgo.NewSignal[float32](420)
+		splitWidth := mgo.NewSignal[float32](380)
 
 		mgo.Show(ctrl.Fullscreen, func() {
 			// Full screen shows only the preview pane; its own controls
@@ -100,7 +101,7 @@ func Root(a *app.App) func() {
 					}).
 						Second().
 						Collapsed(func() bool { return !a.PreviewVisible.Get() }).
-						Reset(420).
+						Reset(380).
 						Limits(mgo.SplitLimits{FirstMin: 160, SecondMin: 260, SecondMax: 560}).
 						Style(s.Grow(1), s.Height(s.Fill))
 				})
@@ -158,33 +159,39 @@ func copySelectedPaths(a *app.App) {
 	mgo.Current().Toast("已复制远程路径")
 }
 
-// shellBanner shows the app's current message above the toolbar. It takes no
-// room when the banner is nil, so it never covers the controls below.
+// shellBanner shows the app's current message as a Fluent-style info bar above
+// the command bar. It takes no room when the banner is nil, so it never covers
+// the controls below.
 func shellBanner(a *app.App) {
 	mgo.DynamicOn(func() *app.Banner { return a.Banner.Get() }, func(b *app.Banner) {
 		if b == nil {
 			return
 		}
-		kindColor := shellBannerColor(b.Kind)
+		kindColor, kindBg, kindIcon := shellBannerLook(b.Kind)
 		mgo.Row().Role(mgo.RoleAlert).Label("通知横幅").Style(
-			s.Width(s.Fill), s.Padding(10, 8), s.Gap(8), s.Align(s.Center),
-			s.Background(s.Palette.Surface),
-			s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+			s.Width(s.Fill), s.Padding(8, 12), s.Gap(10), s.Align(s.Center),
+			s.Background(kindBg),
+			s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
 		).Children(func() {
-			mgo.Text("●").Style(s.TextColor(kindColor), s.NoWrap(true))
+			mgo.Icon(kindIcon).Style(s.FontSize(17), s.TextColor(kindColor), s.NoShrink(true))
 			mgo.Text(shellBannerKindLabel(b.Kind)).
-				Style(s.TextColor(kindColor), s.FontWeight(s.Bold), s.NoWrap(true))
+				Style(s.TextColor(kindColor), s.FontWeight(s.Semibold), s.NoWrap(true), s.Shrink(0))
 			mgo.Text(b.Message).Style(s.Grow(1), s.LineHeight(1.35)).Tooltip(b.Message)
 			switch b.Action {
 			case app.ActionReconnect:
 				mgo.PrimaryButton("重连").Tooltip("使用同一连接资料重新连接").
-					OnClick(a.RunBannerAction).Style(s.NoWrap(true), s.Shrink(0))
+					OnClick(a.RunBannerAction).
+					Style(s.NoWrap(true), s.Shrink(0), s.Height(28), s.Padding(0, 12), s.Radius(6))
 			case app.ActionRetryConnect:
 				mgo.PrimaryButton("重试").Tooltip("使用刚才的连接资料重试").
-					OnClick(a.RunBannerAction).Style(s.NoWrap(true), s.Shrink(0))
+					OnClick(a.RunBannerAction).
+					Style(s.NoWrap(true), s.Shrink(0), s.Height(28), s.Padding(0, 12), s.Radius(6))
 			}
-			mgo.Button("关闭").Tooltip("关闭此通知").
-				OnClick(a.DismissBanner).Style(s.NoWrap(true), s.Shrink(0))
+			mgo.Button("").Label("关闭").Tooltip("关闭此通知").
+				OnClick(a.DismissBanner).
+				Style(styleGhostIconButton, s.Width(28), s.Height(28)).Children(func() {
+				mgo.Icon(icoClose).Style(s.FontSize(15), s.NoShrink(true))
+			})
 		})
 	})
 }
@@ -204,18 +211,18 @@ func shellBannerKindLabel(kind app.BannerKind) string {
 	}
 }
 
-func shellBannerColor(kind app.BannerKind) s.Color {
+func shellBannerLook(kind app.BannerKind) (fg, bg s.Color, icon *mgo.SVG) {
 	switch kind {
 	case app.BannerError:
-		return s.Palette.Danger
+		return s.Palette.Danger, colBannerErrorBg, icoAlertCircle
 	case app.BannerWarning, app.BannerDisconnected:
-		return s.Palette.Warning
+		return s.Palette.Warning, colBannerWarnBg, icoAlertTriangle
 	case app.BannerSuccess:
-		return s.Palette.Success
+		return s.Palette.Success, colBannerSuccessBg, icoCheckCircle
 	case app.BannerInfo:
-		return s.Palette.Accent
+		return s.Palette.Accent, colBannerInfoBg, icoInfo
 	default:
-		return s.Palette.Text
+		return s.Palette.Text, colBannerInfoBg, icoInfo
 	}
 }
 
@@ -272,181 +279,256 @@ func shellToolbar(a *app.App, connUI *connectionUI) {
 	// including while a text field has focus.
 	mgo.Shortcut(mgo.Ctrl, mgo.KeyL, startEdit)
 
-	mgo.Row().Style(
-		s.Width(s.Fill), s.Padding(8, 6), s.Gap(6), s.Align(s.Center),
-		s.Background(s.Palette.Background),
-		s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
-	).Children(func() {
-		nav := func(text, label, tip string, disabled func() bool, click func()) {
-			mgo.Button(text).Label(label).Tooltip(tip).Disabled(disabled).OnClick(click).
-				Style(s.NoWrap(true), s.Shrink(0))
-		}
-		nav("← 后退", "后退", "后退（Alt+←）", func() bool {
-			return a.Phase.Get() != app.PhaseConnected || !a.CanBack.Get()
-		}, a.Back)
-		nav("→ 前进", "前进", "前进（Alt+→）", func() bool {
-			return a.Phase.Get() != app.PhaseConnected || !a.CanForward.Get()
-		}, a.Forward)
-		nav("↑ 上一级", "上一级", "上一级（Alt+↑）", func() bool {
-			if a.Phase.Get() != app.PhaseConnected {
-				return true
-			}
-			p := a.CurrentPath.Get()
-			return p == "" || p == "/"
-		}, a.Up)
-		nav("刷新", "刷新", "刷新当前目录（F5）", func() bool {
-			return a.Phase.Get() != app.PhaseConnected || a.CurrentPath.Get() == ""
-		}, a.Refresh)
-
-		// Address area: clicking the row (or its blank space) enters editing;
-		// buttons inside it take their own clicks and do not trigger the row.
-		mgo.Row().Label("地址栏").
-			Tooltip("点击地址栏或按 Ctrl+L，输入远程绝对路径").
-			OnClick(startEdit).
-			Style(
-				s.Grow(1), s.Basis(0), s.MinWidth(100), s.MinHeight(32),
-				s.Align(s.Center), s.Padding(0, 6),
-				s.Background(s.Palette.Surface),
-				s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(6),
-			).Children(func() {
-			mgo.Show(editing, func() {
-				input := mgo.TextInput(draft)
-				input.Label("远程路径")
-				input.Placeholder("输入绝对路径，例如 /var/log")
-				input.OnSubmit(submit)
-				input.OnKey(func(ev mgo.KeyEvent) bool {
-					if ev.Key == mgo.KeyEscape {
-						editing.Set(false)
-						editErr.Set("")
+	mgo.Column().Style(s.Width(s.Fill), s.Background(colNavPane)).Children(func() {
+		mgo.Row().Style(
+			s.Width(s.Fill), s.Height(50), s.Padding(0, 10), s.Gap(6), s.Align(s.Center),
+			s.Background(colNavPane),
+			s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+		).Children(func() {
+			// Navigation cluster: compact icon controls in the Explorer style.
+			mgo.Row().Style(s.Gap(2), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ghostIconButton(icoBack, "后退", "后退（Alt+←）", func() bool {
+					return a.Phase.Get() != app.PhaseConnected || !a.CanBack.Get()
+				}, a.Back)
+				ghostIconButton(icoForward, "前进", "前进（Alt+→）", func() bool {
+					return a.Phase.Get() != app.PhaseConnected || !a.CanForward.Get()
+				}, a.Forward)
+				ghostIconButton(icoUp, "上一级", "上一级（Alt+↑）", func() bool {
+					if a.Phase.Get() != app.PhaseConnected {
 						return true
 					}
-					return false
-				})
-				input.Style(s.Width(s.Fill), s.MinWidth(0))
-				addressInput = input
-			}, func() {
-				mgo.Row().Style(
-					s.Width(s.Fill), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(2),
+					p := a.CurrentPath.Get()
+					return p == "" || p == "/"
+				}, a.Up)
+				ghostIconButton(icoRefresh, "刷新", "刷新当前目录（F5）", func() bool {
+					return a.Phase.Get() != app.PhaseConnected || a.CurrentPath.Get() == ""
+				}, a.Refresh)
+			})
+
+			// Address bar: a rounded surface with breadcrumb buttons. Clicking
+			// its blank space or pressing Ctrl+L turns it into a path field.
+			mgo.Row().Label("地址栏").
+				Tooltip("点击地址栏或按 Ctrl+L，输入远程绝对路径").
+				OnClick(startEdit).
+				Style(
+					s.Grow(1), s.Basis(0), s.MinWidth(130), s.Height(34),
+					s.Align(s.Center), s.Padding(0, 5),
+					s.Background(colInputBg),
+					s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(8),
+					s.Hover(s.BorderColor(colDividerStrong)),
+					s.FocusWithin(s.BorderColor(s.Palette.Accent)),
 				).Children(func() {
-					mgo.DynamicOn(func() shellCrumbKey {
-						return shellCrumbKey{
-							connected: a.Phase.Get() == app.PhaseConnected,
-							path:      a.CurrentPath.Get(),
+				mgo.Show(editing, func() {
+					input := mgo.TextInput(draft)
+					input.Label("远程路径")
+					input.Placeholder("输入绝对路径，例如 /var/log")
+					input.OnSubmit(submit)
+					input.OnKey(func(ev mgo.KeyEvent) bool {
+						if ev.Key == mgo.KeyEscape {
+							editing.Set(false)
+							editErr.Set("")
+							return true
 						}
-					}, func(k shellCrumbKey) {
-						if !k.connected {
-							mgo.Text("未连接").Style(s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
-							return
-						}
-						for i, crumb := range app.Breadcrumbs(k.path) {
-							if i > 0 {
-								mgo.Text("›").Style(s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+						return false
+					})
+					input.Style(
+						s.Width(s.Fill), s.MinWidth(0), s.Height(30), s.MinHeight(28),
+						s.Padding(0, 5), s.Background(s.Transparent), s.BorderWidth(0), s.Radius(6),
+					)
+					addressInput = input
+				}, func() {
+					mgo.Row().Style(
+						s.Width(s.Fill), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(1),
+					).Children(func() {
+						mgo.DynamicOn(func() shellCrumbKey {
+							return shellCrumbKey{
+								connected: a.Phase.Get() == app.PhaseConnected,
+								path:      a.CurrentPath.Get(),
 							}
-							target := crumb.Path
-							mgo.Button(crumb.Label).Tooltip(target).
-								OnClick(func() { a.NavigateTo(target) }).
-								Style(s.NoWrap(true), s.Shrink(0))
+						}, func(k shellCrumbKey) {
+							if !k.connected {
+								mgo.Icon(icoPlug).Style(
+									s.FontSize(15), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+								)
+								mgo.Text("未连接").Style(
+									s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.Padding(0, 4),
+								)
+								return
+							}
+							crumbs := app.Breadcrumbs(k.path)
+							for i, crumb := range crumbs {
+								if i > 0 {
+									mgo.Icon(icoChevronRight).Style(
+										s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+									)
+								}
+								target := crumb.Path
+								label := crumb.Label
+								isCurrent := i == len(crumbs)-1
+								btn := mgo.Button(label).Label(label).Tooltip(target).
+									OnClick(func() { a.NavigateTo(target) }).
+									Style(styleCrumbButton)
+								if isCurrent {
+									btn.Style(s.FontWeight(s.Semibold))
+								}
+							}
+						})
+					})
+				})
+			})
+
+			toolbarToggleButton(icoEye, "隐藏文件", "显示或隐藏以 . 开头的文件",
+				func() bool { return a.ShowHidden.Get() },
+				func() { a.SetShowHidden(!a.ShowHidden.Peek()) })
+			toolbarToggleButton(icoPanelRight, "预览", "显示或隐藏预览窗格",
+				func() bool { return a.PreviewVisible.Get() }, a.TogglePreviewVisible)
+			toolbarCommandButton(icoDownload, "下载", "下载当前选中的单个文件到本地",
+				func() bool { return !a.CanDownload() }, func() { startDownloadDialog(a) })
+
+			connectText := func() string {
+				switch a.Phase.Get() {
+				case app.PhaseConnecting:
+					return "取消"
+				case app.PhaseConnected:
+					return "断开"
+				case app.PhaseDisconnecting:
+					return "断开中…"
+				default:
+					return "连接"
+				}
+			}
+			connectTip := func() string {
+				switch a.Phase.Get() {
+				case app.PhaseConnecting, app.PhaseConnected:
+					return "断开当前连接"
+				case app.PhaseDisconnecting:
+					return "正在断开当前连接"
+				default:
+					return "打开连接管理，连接到 Linux 主机"
+				}
+			}
+			mgo.Button("").Label(connectText).Tooltip(connectTip).
+				Disabled(func() bool { return a.Phase.Get() == app.PhaseDisconnecting }).
+				OnClick(func() {
+					switch a.Phase.Peek() {
+					case app.PhaseConnected, app.PhaseConnecting:
+						a.Disconnect()
+					case app.PhaseDisconnected:
+						connUI.Open.Set(true)
+					}
+				}).Children(func() {
+				mgo.Icon(func() *mgo.SVG {
+					switch a.Phase.Get() {
+					case app.PhaseConnecting:
+						return icoClose
+					case app.PhaseConnected, app.PhaseDisconnecting:
+						return icoPower
+					default:
+						return icoPlug
+					}
+				}).Style(s.FontSize(16), s.NoShrink(true))
+				mgo.Text(connectText).Style(s.NoWrap(true), s.FontWeight(s.Medium))
+			}).Style(
+				s.Height(32), s.Padding(0, 12), s.Gap(6), s.Shrink(0),
+				s.Align(s.Center), s.Justify(s.Center), s.Radius(8), s.BorderWidth(1),
+				s.Dynamic(func() s.Attr {
+					if a.Phase.Get() == app.PhaseDisconnected {
+						return s.Of(
+							s.Background(s.Palette.Accent), s.BorderColor(s.Palette.Accent),
+							s.TextColor(s.Palette.AccentText),
+							s.Hover(s.Background(s.Palette.AccentHover)),
+							s.Pressed(s.Background(s.Palette.AccentPressed)),
+						)
+					}
+					return s.Of(
+						s.Background(s.Palette.Surface), s.BorderColor(colDivider),
+						s.TextColor(s.Palette.Text),
+						s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
+					)
+				}),
+			)
+		})
+
+		// Inline error under the command bar: the input stays mounted with its text.
+		mgo.Show(func() bool { return editErr.Get() != "" }, func() {
+			mgo.Row().Style(
+				s.Width(s.Fill), s.Padding(8, 12), s.Gap(8), s.Align(s.Center),
+				s.Background(colBannerErrorBg),
+				s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+			).Children(func() {
+				mgo.Icon(icoAlertCircle).Style(
+					s.FontSize(15), s.TextColor(s.Palette.Danger), s.NoShrink(true),
+				)
+				mgo.Text(editErr).Style(s.TextColor(s.Palette.Danger), s.LineHeight(1.35))
+			})
+		})
+	})
+}
+
+// shellSidebar is the compact navigation pane: places first, then saved
+// connections, with connection management anchored at the bottom.
+func shellSidebar(a *app.App, connUI *connectionUI) {
+	mgo.Column().Style(
+		s.Width(200), s.Shrink(0), s.Height(s.Fill),
+		s.Background(colNavPane),
+		s.BorderWidth(0, 1, 0, 0), s.BorderColor(colDivider),
+		s.Padding(8, 10), s.Gap(3),
+	).Children(func() {
+		sectionLabel := func(text string) {
+			mgo.Text(text).Style(
+				s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
+				s.Padding(6, 8, 4, 8), s.NoWrap(true),
+			)
+		}
+		sectionLabel("位置")
+		connectedDisabled := func() bool { return a.Phase.Get() != app.PhaseConnected }
+		navRowButton(icoHome, "家目录", "前往远程家目录", connectedDisabled, a.GoHome)
+		navRowButton(icoDrive, "根目录 /", "前往远程根目录 /", connectedDisabled, a.GoRoot)
+
+		mgo.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(colDivider), s.Margin(6, 8))
+		sectionLabel("已保存的连接")
+
+		mgo.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+			mgo.Show(func() bool { return len(a.Profiles.Get()) == 0 }, func() {
+				mgo.Text("还没有保存的连接").Style(
+					s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(4, 8),
+				)
+			})
+			mgo.For(a.Profiles, func(p config.Connection) string { return p.ID }, func(p config.Connection) {
+				profile := p
+				name := config.DisplayName(profile)
+				summary := fmt.Sprintf("%s@%s:%d", profile.Username, profile.Host, profile.Port)
+				active := func() bool {
+					a := a.ActiveProfile.Get()
+					return a != nil && a.ID == profile.ID
+				}
+				mgo.Button("").Label(name).Tooltip(summary).Checked(active).
+					OnClick(func() { connUI.loadProfile(profile) }).
+					Style(styleNavRow, s.Dynamic(func() s.Attr {
+						if active() {
+							return s.Of(
+								s.Background(colAccentSoft), s.TextColor(s.Palette.Accent),
+								s.Hover(s.Background(colAccentSoftHover)), s.Pressed(s.Background(colAccentSoftPress)),
+							)
 						}
+						return s.Attr{}
+					})).Children(func() {
+					mgo.Icon(icoServer).Style(s.FontSize(16), s.NoShrink(true))
+					mgo.Text(name).Style(
+						s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.SingleLine(true),
+					)
+					mgo.Show(active, func() {
+						mgo.Box().Style(
+							s.Width(6), s.Height(6), s.Radius(3), s.NoShrink(true),
+							s.Background(s.Palette.Accent),
+						).AccessHidden(true)
 					})
 				})
 			})
 		})
 
-		mgo.Button("隐藏文件").Checked(func() bool { return a.ShowHidden.Get() }).
-			Tooltip("显示或隐藏以 . 开头的文件").
-			OnClick(func() { a.SetShowHidden(!a.ShowHidden.Peek()) }).
-			Style(s.NoWrap(true), s.Shrink(0))
-		mgo.Button("预览").Checked(func() bool { return a.PreviewVisible.Get() }).
-			Tooltip("显示或隐藏预览窗").
-			OnClick(a.TogglePreviewVisible).
-			Style(s.NoWrap(true), s.Shrink(0))
-		mgo.Button("下载").Disabled(func() bool { return !a.CanDownload() }).
-			Tooltip("下载当前选中的单个文件到本地").
-			OnClick(func() { startDownloadDialog(a) }).
-			Style(s.NoWrap(true), s.Shrink(0))
-
-		connectText := func() string {
-			switch a.Phase.Get() {
-			case app.PhaseConnecting:
-				return "取消"
-			case app.PhaseConnected:
-				return "断开"
-			case app.PhaseDisconnecting:
-				return "断开中…"
-			default:
-				return "连接"
-			}
-		}
-		connectTip := func() string {
-			switch a.Phase.Get() {
-			case app.PhaseConnecting, app.PhaseConnected:
-				return "断开当前连接"
-			case app.PhaseDisconnecting:
-				return "正在断开当前连接"
-			default:
-				return "打开连接管理，连接到 Linux 主机"
-			}
-		}
-		mgo.Button(connectText).Label(connectText).Tooltip(connectTip).
-			Disabled(func() bool { return a.Phase.Get() == app.PhaseDisconnecting }).
-			OnClick(func() {
-				switch a.Phase.Peek() {
-				case app.PhaseConnected, app.PhaseConnecting:
-					a.Disconnect()
-				case app.PhaseDisconnected:
-					connUI.Open.Set(true)
-				}
-			}).
-			Style(s.NoWrap(true), s.Shrink(0))
-	})
-
-	// Inline error under the toolbar: the input stays mounted with its text.
-	mgo.Show(func() bool { return editErr.Get() != "" }, func() {
-		mgo.Row().Style(
-			s.Width(s.Fill), s.Padding(8, 4), s.Background(s.Palette.Surface),
-			s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
-		).Children(func() {
-			mgo.Text(editErr).Style(s.TextColor(s.Palette.Danger), s.LineHeight(1.35))
-		})
-	})
-}
-
-// shellSidebar is the fixed-width connections column: profiles, shortcuts to
-// the remote home and root directories, and the connection manager entry.
-func shellSidebar(a *app.App, connUI *connectionUI) {
-	mgo.Column().Style(
-		s.Width(200), s.Shrink(0), s.Height(s.Fill),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(0, 1, 0, 0), s.BorderColor(s.Palette.Border),
-		s.Padding(8), s.Gap(6),
-	).Children(func() {
-		mgo.Text("连接").Style(s.FontWeight(s.Bold))
-
-		mgo.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
-			mgo.Show(func() bool { return len(a.Profiles.Get()) == 0 }, func() {
-				mgo.Text("还没有保存的连接").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-			})
-			mgo.For(a.Profiles, func(p config.Connection) string { return p.ID }, func(p config.Connection) {
-				profile := p
-				label := func() string {
-					name := config.DisplayName(profile)
-					if active := a.ActiveProfile.Get(); active != nil && active.ID == profile.ID {
-						return "● " + name
-					}
-					return "○ " + name
-				}
-				mgo.Text(label).Tooltip(func() string { return config.DisplayName(profile) }).Style(
-					s.Width(s.Fill), s.Padding(4, 4), s.NoWrap(true), s.SingleLine(true),
-				)
-			})
-		})
-
-		connectedDisabled := func() bool { return a.Phase.Get() != app.PhaseConnected }
-		mgo.Button("家目录").Tooltip("前往远程家目录").Disabled(connectedDisabled).
-			OnClick(a.GoHome).Style(s.Width(s.Fill), s.NoWrap(true))
-		mgo.Button("根目录 /").Tooltip("前往远程根目录 /").Disabled(connectedDisabled).
-			OnClick(a.GoRoot).Style(s.Width(s.Fill), s.NoWrap(true))
-		mgo.Button("管理连接…").
+		mgo.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(colDivider), s.Margin(4, 8))
+		mgo.Button("").Label("管理连接…").
 			Tooltip(func() string {
 				if a.Phase.Get() != app.PhaseDisconnected {
 					return "请先断开当前连接，再管理连接"
@@ -455,7 +537,12 @@ func shellSidebar(a *app.App, connUI *connectionUI) {
 			}).
 			Disabled(func() bool { return a.Phase.Get() != app.PhaseDisconnected }).
 			OnClick(func() { connUI.Open.Set(true) }).
-			Style(s.Width(s.Fill), s.NoWrap(true))
+			Style(styleNavRow).Children(func() {
+			mgo.Icon(icoSliders).Style(s.FontSize(17), s.NoShrink(true))
+			mgo.Text("管理连接…").Style(
+				s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.SingleLine(true),
+			)
+		})
 	})
 }
 
@@ -477,7 +564,7 @@ func shellListPane(a *app.App, connUI *connectionUI) {
 	order := mgo.NewSignal(app.DefaultSortOrder())
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Height(s.Fill),
-		s.Background(s.Palette.Background),
+		s.Background(s.Palette.Surface),
 	).ContextMenu(shellMenuBuilder(a, connUI, nil)).Children(func() {
 		mgo.DynamicOn(func() shellListState {
 			st := shellListState{phase: a.Phase.Get()}
@@ -494,22 +581,22 @@ func shellListPane(a *app.App, connUI *connectionUI) {
 		}, func(st shellListState) {
 			switch st.phase {
 			case app.PhaseConnecting:
-				shellBusyPane("正在连接…")
+				shellBusyPane("正在连接…", "正在连接")
 			case app.PhaseDisconnecting:
-				shellBusyPane("正在断开…")
+				shellBusyPane("正在断开…", "正在断开")
 			case app.PhaseConnected:
 				switch st.nav {
 				case app.NavError:
 					shellNavErrorPane(a)
 				case app.NavReady:
 					if st.empty {
-						shellMessagePane("此文件夹为空")
+						shellEmptyFolderPane()
 					} else {
 						shellFileTable(a, connUI, order)
 					}
 				default:
 					// Idle and Loading: never keep the old folder's rows.
-					shellBusyPane("正在加载…")
+					shellBusyPane("正在加载…", "正在加载")
 				}
 			default:
 				shellDisconnectedPane(a, connUI, st.retry)
@@ -518,58 +605,81 @@ func shellListPane(a *app.App, connUI *connectionUI) {
 	})
 }
 
-func shellBusyPane(text string) {
+// shellStatePanel is the shared layout for Explorer-style empty and error
+// states: a soft icon tile, a clear title, supporting copy, and optional
+// actions, centered in the content pane.
+func shellStatePanel(icon *mgo.SVG, iconFg, iconBg s.Color, title string, description func() string, actions func()) {
 	mgo.Column().Style(
-		s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center),
-		s.Gap(10), s.Padding(16),
+		s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Padding(24),
+		s.Background(s.Palette.Surface),
 	).Children(func() {
-		mgo.Spinner()
-		mgo.Text(text).Style(s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
-	})
-}
-
-func shellMessagePane(text string) {
-	mgo.Column().Style(
-		s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Padding(16),
-	).Children(func() {
-		mgo.Text(text).Style(s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
-	})
-}
-
-func shellDisconnectedPane(a *app.App, connUI *connectionUI, retry bool) {
-	mgo.Column().Style(
-		s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center),
-		s.Gap(12), s.Padding(20),
-	).Children(func() {
-		mgo.Box().Style(s.Width(s.Fill)).Children(func() {
-			mgo.Text("连接到 Linux 主机后，可在这里只读浏览远程文件。").
-				Style(s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center), s.LineHeight(1.4))
-		})
-		mgo.Row().Style(s.Gap(8), s.Justify(s.Center), s.Wrap(true)).Children(func() {
-			if retry {
-				mgo.PrimaryButton("重连").Tooltip("使用同一连接资料重新连接").
-					OnClick(func() { _ = a.Reconnect() })
-				mgo.Button("管理连接…").Tooltip("新建、编辑或删除已保存的连接").
-					OnClick(func() { connUI.Open.Set(true) })
-			} else {
-				mgo.PrimaryButton("新建连接").Tooltip("添加一个 SSH/SFTP 连接").
-					OnClick(func() { connUI.Open.Set(true) })
+		mgo.Column().Style(
+			s.Width(s.Fill), s.MaxWidth(380), s.Align(s.Center), s.Gap(8),
+		).Children(func() {
+			mgo.Box().Style(
+				s.Width(64), s.Height(64), s.Radius(16), s.Background(iconBg),
+				s.Align(s.Center), s.Justify(s.Center), s.MarginBottom(4), s.NoShrink(true),
+			).Children(func() {
+				mgo.Icon(icon).Style(s.FontSize(30), s.TextColor(iconFg), s.NoShrink(true))
+			})
+			mgo.Text(title).Style(
+				s.FontSize(16), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.35),
+			)
+			if description != nil {
+				mgo.Text(description).Style(
+					s.FontSize(13), s.TextColor(s.Palette.TextMuted),
+					s.TextAlign(s.Center), s.LineHeight(1.5),
+				)
+			}
+			if actions != nil {
+				mgo.Box().Style(s.MarginTop(6)).Children(actions)
 			}
 		})
 	})
 }
 
-func shellNavErrorPane(a *app.App) {
+func shellBusyPane(text, spinnerLabel string) {
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center),
-		s.Gap(10), s.Padding(20),
+		s.Gap(12), s.Padding(24), s.Background(s.Palette.Surface),
 	).Children(func() {
-		mgo.Text("无法加载此文件夹").Style(s.FontWeight(s.Bold))
-		mgo.Box().Style(s.Width(s.Fill)).Children(func() {
-			mgo.Text(a.NavError).Style(s.TextColor(s.Palette.Danger), s.TextAlign(s.Center), s.LineHeight(1.4))
+		mgo.Box().Style(
+			s.Width(56), s.Height(56), s.Radius(16), s.Background(colAccentTint),
+			s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			mgo.Spinner().Label(spinnerLabel)
 		})
-		mgo.Button("重试").Tooltip("重新加载当前目录").OnClick(a.Refresh)
+		mgo.Text(text).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
 	})
+}
+
+func shellEmptyFolderPane() {
+	shellStatePanel(icoFolderOutline, s.Palette.Accent, colAccentSoft,
+		"此文件夹为空", func() string { return "这个目录中没有可显示的条目。" }, nil)
+}
+
+func shellDisconnectedPane(a *app.App, connUI *connectionUI, retry bool) {
+	shellStatePanel(icoPlug, s.Palette.Accent, colAccentSoft,
+		"连接到 Linux 主机", func() string { return "连接到 Linux 主机后，可在这里只读浏览远程文件。" }, func() {
+			mgo.Row().Style(s.Gap(8), s.Justify(s.Center), s.Wrap(true)).Children(func() {
+				if retry {
+					compactPrimaryButton("重连", func() { _ = a.Reconnect() }).
+						Tooltip("使用同一连接资料重新连接")
+					compactSecondaryButton("管理连接…", func() { connUI.Open.Set(true) }).
+						Tooltip("新建、编辑或删除已保存的连接")
+				} else {
+					compactPrimaryButton("新建连接", func() { connUI.Open.Set(true) }).
+						Tooltip("添加一个 SSH/SFTP 连接")
+				}
+			})
+		})
+}
+
+func shellNavErrorPane(a *app.App) {
+	shellStatePanel(icoAlertTriangle, s.Palette.Danger, colDangerSoft,
+		"无法加载此文件夹", a.NavError.Get, func() {
+			compactPrimaryButton("重试", a.Refresh).Tooltip("重新加载当前目录")
+		})
 }
 
 // shellFileTable is the virtualized details table for the current folder.
@@ -579,48 +689,52 @@ func shellFileTable(a *app.App, connUI *connectionUI, order *mgo.Signal[mgo.Sort
 	}, slices.Equal)
 
 	cols := []mgo.TableColumn{
-		{ID: "name", Title: "名称", Width: 0, MinWidth: 140, Sortable: true},
-		{ID: "modified", Title: "修改时间", Width: 150, MinWidth: 110, Sortable: true},
-		{ID: "type", Title: "类型", Width: 96, MinWidth: 64, Sortable: true},
+		{ID: "name", Title: "名称", Width: 0, MinWidth: 150, Sortable: true},
+		{ID: "modified", Title: "修改时间", Width: 148, MinWidth: 112, Sortable: true},
+		{ID: "type", Title: "类型", Width: 92, MinWidth: 68, Sortable: true},
 		{ID: "size", Title: "大小", Width: 88, MinWidth: 64, Align: s.End, Sortable: true},
 	}
 
 	cell := func(e remote.Entry, col int) {
 		switch col {
 		case 0:
-			prefix := "  "
-			switch {
-			case e.IsDir:
-				prefix = "▸ "
-			case e.IsSymlink:
-				prefix = "↪ "
-			}
-			mgo.Text(prefix+e.Name).Tooltip(e.Name).
-				Style(s.NoWrap(true), s.SingleLine(true))
+			mgo.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
+				fileVisual(e.Name, e.IsDir, e.IsSymlink, 19)
+				mgo.Text(e.Name).Tooltip(e.Name).
+					Style(s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.SingleLine(true))
+			})
 		case 1:
-			mgo.Text(app.FormatModified(e.ModTime)).Style(s.NoWrap(true))
+			mgo.Text(app.FormatModified(e.ModTime)).Style(s.NoWrap(true), s.SingleLine(true), s.Opacity(0.82))
 		case 2:
-			mgo.Text(app.EntryTypeLabel(e)).Style(s.NoWrap(true))
+			mgo.Text(app.EntryTypeLabel(e)).Style(s.NoWrap(true), s.SingleLine(true), s.Opacity(0.82))
 		case 3:
-			mgo.Text(app.FormatSize(e.Size, e.IsDir)).Style(s.NoWrap(true))
+			mgo.Text(app.FormatSize(e.Size, e.IsDir)).Style(s.NoWrap(true), s.SingleLine(true), s.Opacity(0.82))
 		}
 	}
 
-	mgo.Table(sorted, func(e remote.Entry) string { return e.Path }, cols, cell).
-		Sort(order).
-		SelectMany(a.Selected).
-		Columns(a.TableLayout).
-		RowLabel(func(e remote.Entry) string { return e.Name }).
-		Label("文件列表").
-		OnActivate(a.ActivateEntry).
-		CellMenu(func(m *mgo.Menu, e remote.Entry, col int) {
-			entry := e
-			shellMenuBuilder(a, connUI, &entry)(m)
-		}).
-		HeaderMenu(func(m *mgo.Menu, col int) {
-			shellMenuBuilder(a, connUI, nil)(m)
-		}).
-		Style(s.Width(s.Fill), s.Height(s.Fill))
+	mgo.Column().Style(
+		s.Width(s.Fill), s.Height(s.Fill), s.Padding(6, 8, 0, 8),
+		s.Background(s.Palette.Surface),
+	).Children(func() {
+		tb := mgo.Table(sorted, func(e remote.Entry) string { return e.Path }, cols, cell).
+			Sort(order).
+			SelectMany(a.Selected).
+			Columns(a.TableLayout).
+			RoundRows().
+			RowHeight(38).
+			RowLabel(func(e remote.Entry) string { return e.Name }).
+			Label("文件列表").
+			OnActivate(a.ActivateEntry).
+			CellMenu(func(m *mgo.Menu, e remote.Entry, col int) {
+				entry := e
+				shellMenuBuilder(a, connUI, &entry)(m)
+			}).
+			HeaderMenu(func(m *mgo.Menu, col int) {
+				shellMenuBuilder(a, connUI, nil)(m)
+			}).
+			Style(s.Width(s.Fill), s.Height(s.Fill))
+		tb.Rows.SelectionColor(colRowSelected).SelectionTextColor(colRowSelectedText)
+	})
 }
 
 // shellMenuBuilder returns the context-menu builder shared by table cells and
@@ -700,58 +814,88 @@ func shellMenuBuilder(a *app.App, connUI *connectionUI, target *remote.Entry) fu
 	}
 }
 
-// shellStatusBar is the bottom line: connection state at the start, item and
-// selection counts in the middle, and the active download at the end.
+// shellStatusBar is the quiet footer: a status dot and connection text at the
+// start, item and selection counts beside it, and the active download in a
+// compact progress card at the end.
 func shellStatusBar(a *app.App) {
 	mgo.Row().Style(
-		s.Width(s.Fill), s.Padding(8, 4), s.Gap(10), s.Align(s.Center),
-		s.Background(s.Palette.Surface),
-		s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border),
+		s.Width(s.Fill), s.Height(30), s.NoShrink(true), s.Padding(0, 12), s.Gap(8), s.Align(s.Center),
+		s.Background(colNavPane),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider),
 		s.FontSize(12),
 	).Children(func() {
+		mgo.Box().Style(
+			s.Width(7), s.Height(7), s.Radius(4), s.NoShrink(true),
+			s.Background(func() s.Color {
+				switch a.Phase.Get() {
+				case app.PhaseConnected:
+					return s.Palette.Success
+				case app.PhaseConnecting, app.PhaseDisconnecting:
+					return s.Palette.Warning
+				default:
+					if a.Dropped.Get() {
+						return s.Palette.Warning
+					}
+					return s.Palette.TextMuted
+				}
+			}),
+		).AccessHidden(true)
 		mgo.Text(func() string { return shellConnectionStatusText(a) }).
 			Tooltip(func() string { return shellConnectionStatusText(a) }).
 			Style(s.NoWrap(true), s.SingleLine(true), s.MaxWidth(260), s.TextColor(s.Palette.TextMuted))
+		mgo.Box().Style(s.Width(1), s.Height(12), s.NoShrink(true), s.Background(colDivider)).AccessHidden(true)
 		mgo.Text(func() string { return shellCountsText(a) }).
 			Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
 		mgo.Row().Style(s.Grow(1), s.Justify(s.End), s.Align(s.Center), s.Gap(8)).Children(func() {
 			mgo.Show(func() bool { return a.Download.Get() != nil }, func() {
-				mgo.Text(func() string {
-					if d := a.Download.Get(); d != nil {
-						return d.Name
-					}
-					return ""
-				}).Style(s.NoWrap(true), s.SingleLine(true), s.MaxWidth(120)).
-					Tooltip(func() string {
+				mgo.Row().Style(
+					s.Height(24), s.Padding(0, 8), s.Gap(7), s.Align(s.Center), s.NoShrink(true),
+					s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(6),
+				).Children(func() {
+					mgo.Text(func() string {
 						if d := a.Download.Get(); d != nil {
-							return d.Dest
+							return shellEllipsizeMiddle(d.Name, 18)
 						}
 						return ""
-					})
-				mgo.Text(func() string {
-					if d := a.Download.Get(); d != nil {
-						return shellDownloadAmount(d)
-					}
-					return ""
-				}).Style(s.NoWrap(true))
-				mgo.ProgressBar(func() float64 {
-					if d := a.Download.Get(); d != nil {
-						return shellDownloadProgress(d)
-					}
-					return 0
-				}).Label("下载进度").Style(s.Width(80), s.Shrink(0))
-				mgo.Button(func() string {
-					if d := a.Download.Get(); d != nil && d.Canceling {
-						return "取消中…"
-					}
-					return "取消"
-				}).Tooltip("取消当前下载").
-					Disabled(func() bool {
+					}).Style(
+						s.NoShrink(true), s.NoWrap(true), s.SingleLine(true), s.FontWeight(s.Medium),
+					).
+						Tooltip(func() string {
+							if d := a.Download.Get(); d != nil {
+								return d.Dest
+							}
+							return ""
+						})
+					mgo.Text(func() string {
 						d := a.Download.Get()
-						return d == nil || d.Canceling
-					}).
-					OnClick(a.CancelDownload).
-					Style(s.NoWrap(true), s.Shrink(0))
+						if d != nil {
+							return shellDownloadAmount(d)
+						}
+						return ""
+					}).Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
+					mgo.ProgressBar(func() float64 {
+						if d := a.Download.Get(); d != nil {
+							return shellDownloadProgress(d)
+						}
+						return 0
+					}).Label("下载进度").Style(s.Width(72), s.Shrink(0))
+					mgo.Button(func() string {
+						if d := a.Download.Get(); d != nil && d.Canceling {
+							return "取消中…"
+						}
+						return "取消"
+					}).Tooltip("取消当前下载").
+						Disabled(func() bool {
+							d := a.Download.Get()
+							return d == nil || d.Canceling
+						}).
+						OnClick(a.CancelDownload).
+						Style(
+							s.NoWrap(true), s.Shrink(0), s.Height(20), s.Padding(0, 7), s.Radius(5),
+							s.Background(s.Transparent), s.BorderWidth(0),
+							s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
+						)
+				})
 			})
 		})
 	})
@@ -803,6 +947,19 @@ func shellDownloadAmount(d *app.DownloadState) string {
 		return written + " / 未知大小"
 	}
 	return written + " / " + app.FormatSize(d.Total, false)
+}
+
+// shellEllipsizeMiddle shortens a long file name while keeping both the
+// beginning and the extension visible. The full name is still available as
+// the tooltip.
+func shellEllipsizeMiddle(text string, maxRunes int) string {
+	runes := []rune(text)
+	if len(runes) <= maxRunes || maxRunes < 3 {
+		return text
+	}
+	head := (maxRunes - 1) / 2
+	tail := maxRunes - 1 - head
+	return string(runes[:head]) + "…" + string(runes[len(runes)-tail:])
 }
 
 func shellDownloadProgress(d *app.DownloadState) float64 {

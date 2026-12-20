@@ -628,10 +628,10 @@ func TestShellSidebarProfiles(t *testing.T) {
 	h := shellTestMount(t, fs, cfg, 900, 560)
 	tt := h.tt
 
-	if !tt.HasExactText("○ alpha") || !tt.HasExactText("○ beta") {
+	if !tt.HasExactText("alpha") || !tt.HasExactText("beta") {
 		t.Fatalf("saved profiles not listed as inactive; texts: %q", tt.Texts())
 	}
-	if tt.HasExactText("● alpha") || tt.HasExactText("● beta") {
+	if tt.Checked("alpha") || tt.Checked("beta") {
 		t.Errorf("no profile should be active before connecting")
 	}
 	if !tt.Checked("预览") || tt.Checked("隐藏文件") {
@@ -643,12 +643,12 @@ func TestShellSidebarProfiles(t *testing.T) {
 	active := cfg.Connections[1]
 	h.a.ActiveProfile.Set(&active)
 	tt.Frame()
-	if !tt.HasExactText("● beta") || !tt.HasExactText("○ alpha") {
+	if !tt.Checked("beta") || tt.Checked("alpha") {
 		t.Errorf("active marker not updated; texts: %q", tt.Texts())
 	}
 	h.a.ActiveProfile.Set(nil)
 	tt.Frame()
-	if !tt.HasExactText("○ beta") {
+	if tt.Checked("beta") {
 		t.Errorf("active marker not cleared; texts: %q", tt.Texts())
 	}
 	if h.connector.calls != 0 {
@@ -694,7 +694,7 @@ func TestShellConnectedTableNavigationAndPreview(t *testing.T) {
 	if !tt.HasText("文件列表") {
 		t.Errorf("file table missing; texts: %q", tt.Texts())
 	}
-	for _, want := range []string{"▸ docs", "  app.log", "↪ link"} {
+	for _, want := range []string{"docs", "app.log", "link"} {
 		if !tt.HasExactText(want) {
 			t.Errorf("row text %q missing; texts: %q", want, tt.Texts())
 		}
@@ -732,7 +732,7 @@ func TestShellConnectedTableNavigationAndPreview(t *testing.T) {
 
 	// Selecting a file updates counts, download and (after the 150 ms debounce)
 	// the preview pane.
-	if err := tt.Click("  app.log"); err != nil {
+	if err := tt.Click("app.log"); err != nil {
 		t.Fatalf("click app.log row: %v", err)
 	}
 	tt.Frame()
@@ -754,7 +754,7 @@ func TestShellConnectedTableNavigationAndPreview(t *testing.T) {
 
 	// Enter on the selected row keeps it previewed; clicking the folder row and
 	// pressing Enter enters the directory.
-	if err := tt.Click("▸ docs"); err != nil {
+	if err := tt.Click("docs"); err != nil {
 		t.Fatalf("click docs row: %v", err)
 	}
 	tt.Frame()
@@ -786,7 +786,7 @@ func TestShellConnectedTableNavigationAndPreview(t *testing.T) {
 	if _, ok := tt.AccessByRole(mgo.RoleButton, "home"); !ok {
 		t.Errorf("breadcrumb after navigating to /home should show home; access: %s", shellTestAccessSummary(tt))
 	}
-	if !tt.HasExactText("▸ u") {
+	if !tt.HasExactText("u") {
 		t.Errorf("table under /home should list u; texts: %q", tt.Texts())
 	}
 	if tt.HasExactText("远程路径") {
@@ -905,7 +905,7 @@ func TestShellAddressEditing(t *testing.T) {
 	if _, ok := tt.AccessByRole(mgo.RoleButton, "var"); !ok {
 		t.Errorf("breadcrumb should show var after navigating; access: %s", shellTestAccessSummary(tt))
 	}
-	if !tt.HasExactText("▸ log") {
+	if !tt.HasExactText("log") {
 		t.Errorf("table should list the log folder under /var; texts: %q", tt.Texts())
 	}
 	if tt.HasText("只支持以 / 开头的绝对路径") || tt.HasText("路径不能为空") {
@@ -1194,7 +1194,7 @@ func TestShellLoadingAndEmptyStates(t *testing.T) {
 	h.waitFor("root ready", func() bool {
 		return h.a.CurrentPath.Peek() == "/" && h.a.NavPhase.Peek() == app.NavReady
 	})
-	r, ok := tt.Find("▸ var")
+	r, ok := tt.Find("var")
 	if !ok {
 		t.Fatalf("var row not found; texts: %q", tt.Texts())
 	}
@@ -1220,7 +1220,7 @@ func TestShellLoadingAndEmptyStates(t *testing.T) {
 	if h.a.CurrentPath.Peek() != "/var" {
 		t.Errorf("target path not committed to the breadcrumb while loading: %q", h.a.CurrentPath.Peek())
 	}
-	if tt.HasText("▸ var") || tt.HasText("文件列表") {
+	if tt.HasText("文件列表") {
 		t.Errorf("loading state must not keep the old folder's rows; texts: %q", tt.Texts())
 	}
 	if !tt.HasText("0 项") {
@@ -1233,7 +1233,7 @@ func TestShellLoadingAndEmptyStates(t *testing.T) {
 	h.waitFor("/var ready", func() bool {
 		return h.a.CurrentPath.Peek() == "/var" && h.a.NavPhase.Peek() == app.NavReady
 	})
-	r, ok = tt.Find("▸ log")
+	r, ok = tt.Find("log")
 	if !ok {
 		t.Fatalf("log row not found; texts: %q", tt.Texts())
 	}
@@ -1279,7 +1279,7 @@ func TestShellSortingHiddenAndPreviewToggle(t *testing.T) {
 		}
 		return r.Y
 	}
-	ascending := []string{"▸ A_dir", "▸ b_dir", "  B.txt", "  z.txt"}
+	ascending := []string{"A_dir", "b_dir", "B.txt", "z.txt"}
 	for i := 1; i < len(ascending); i++ {
 		if rowY(ascending[i-1]) >= rowY(ascending[i]) {
 			t.Errorf("default order wrong: %q (y=%v) should be above %q (y=%v)", ascending[i-1], rowY(ascending[i-1]), ascending[i], rowY(ascending[i]))
@@ -1294,7 +1294,7 @@ func TestShellSortingHiddenAndPreviewToggle(t *testing.T) {
 		t.Fatalf("click 名称 header: %v", err)
 	}
 	tt.Frame()
-	descending := []string{"▸ b_dir", "▸ A_dir", "  z.txt", "  B.txt"}
+	descending := []string{"b_dir", "A_dir", "z.txt", "B.txt"}
 	for i := 1; i < len(descending); i++ {
 		if rowY(descending[i-1]) >= rowY(descending[i]) {
 			t.Errorf("descending order wrong: %q should be above %q; texts: %q", descending[i-1], descending[i], tt.Texts())
@@ -1312,7 +1312,7 @@ func TestShellSortingHiddenAndPreviewToggle(t *testing.T) {
 		t.Fatalf("click 大小 header: %v", err)
 	}
 	tt.Frame()
-	sizeAsc := []string{"▸ A_dir", "▸ b_dir", "  z.txt", "  B.txt"}
+	sizeAsc := []string{"A_dir", "b_dir", "z.txt", "B.txt"}
 	for i := 1; i < len(sizeAsc); i++ {
 		if rowY(sizeAsc[i-1]) >= rowY(sizeAsc[i]) {
 			t.Errorf("size ascending order wrong: %q should be above %q; texts: %q", sizeAsc[i-1], sizeAsc[i], tt.Texts())
@@ -1322,7 +1322,7 @@ func TestShellSortingHiddenAndPreviewToggle(t *testing.T) {
 		t.Fatalf("click 大小 header again: %v", err)
 	}
 	tt.Frame()
-	sizeDesc := []string{"▸ b_dir", "▸ A_dir", "  B.txt", "  z.txt"}
+	sizeDesc := []string{"b_dir", "A_dir", "B.txt", "z.txt"}
 	for i := 1; i < len(sizeDesc); i++ {
 		if rowY(sizeDesc[i-1]) >= rowY(sizeDesc[i]) {
 			t.Errorf("size descending order wrong: %q should be above %q; texts: %q", sizeDesc[i-1], sizeDesc[i], tt.Texts())
@@ -1351,7 +1351,7 @@ func TestShellSortingHiddenAndPreviewToggle(t *testing.T) {
 	if !h.a.ShowHidden.Peek() || !tt.Checked("隐藏文件") {
 		t.Errorf("隐藏文件 toggle did not turn on")
 	}
-	if !tt.HasExactText("  .hidden") || !tt.HasText("5 项") {
+	if !tt.HasExactText(".hidden") || !tt.HasText("5 项") {
 		t.Errorf("hidden file not listed/counted; texts: %q", tt.Texts())
 	}
 	if cfg := h.savedConfig(); !cfg.ShowHidden {
@@ -1361,7 +1361,7 @@ func TestShellSortingHiddenAndPreviewToggle(t *testing.T) {
 		t.Fatalf("click 隐藏文件 again: %v", err)
 	}
 	tt.Frame()
-	if h.a.ShowHidden.Peek() || tt.HasExactText("  .hidden") {
+	if h.a.ShowHidden.Peek() || tt.HasExactText(".hidden") {
 		t.Errorf("隐藏文件 toggle did not hide the dotfile again")
 	}
 
@@ -1424,7 +1424,7 @@ func TestShellContextMenu(t *testing.T) {
 	forbidden := []string{"改名", "重命名", "删除", "上传", "新建", "新建文件夹"}
 
 	// Cell menu on a file row: right-clicking an unselected row chooses it.
-	if err := tt.RightClick("  app.log"); err != nil {
+	if err := tt.RightClick("app.log"); err != nil {
 		t.Fatalf("right-click app.log row: %v", err)
 	}
 	tt.Frame()
@@ -1462,12 +1462,12 @@ func TestShellContextMenu(t *testing.T) {
 	if !h.a.ShowHidden.Peek() {
 		t.Errorf("menu 隐藏文件 did not toggle ShowHidden")
 	}
-	if !tt.HasExactText("  .bashrc") {
+	if !tt.HasExactText(".bashrc") {
 		t.Errorf("hidden file did not appear after menu toggle; texts: %q", tt.Texts())
 	}
 
 	// Folder row: first item becomes 打开.
-	if err := tt.RightClick("▸ docs"); err != nil {
+	if err := tt.RightClick("docs"); err != nil {
 		t.Fatalf("right-click docs row: %v", err)
 	}
 	tt.Frame()
