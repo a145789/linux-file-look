@@ -7,14 +7,16 @@ import (
 	"sort"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/richtext"
 
 	"linux-file-look/internal/preview"
 	"linux-file-look/internal/remote"
 )
 
 type previewTaskResult struct {
-	text  preview.TextResult
-	image *preview.ImageResult
+	text     preview.TextResult
+	image    *preview.ImageResult
+	markdown *richtext.Text
 }
 
 func previewBase(entry remote.Entry, ordinary bool) PreviewModel {
@@ -338,7 +340,20 @@ func runPreviewTask(ctx context.Context, fs remote.FS, entry remote.Entry, kind 
 	if err != nil {
 		return nil, err
 	}
-	return &previewTaskResult{text: text}, nil
+	result := &previewTaskResult{text: text}
+	if !text.Binary && !text.Empty && preview.IsMarkdown(entry.Name) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// ParseMarkdown is pure and returns an immutable value; doing it here
+		// keeps large Markdown documents off the UI thread.
+		parsed := richtext.ParseMarkdown(text.Text)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		result.markdown = &parsed
+	}
+	return result, nil
 }
 
 func readAtFull(ctx context.Context, r io.ReaderAt, buf []byte) error {
@@ -456,6 +471,7 @@ func (v *Viewer) finish(kind preview.Kind, result *previewTaskResult, err error)
 		m := base
 		m.Phase = PreviewReady
 		m.Kind = PreviewText
+		m.Markdown = preview.IsMarkdown(entry.Name)
 		m.Empty = true
 		m.Message = "空文件"
 		v.Preview.Set(&m)
@@ -466,9 +482,13 @@ func (v *Viewer) finish(kind preview.Kind, result *previewTaskResult, err error)
 	m.Phase = PreviewReady
 	m.Kind = PreviewText
 	m.Text = text.Text
+	m.Markdown = preview.IsMarkdown(entry.Name)
+	if m.Markdown {
+		m.MarkdownText = result.markdown
+	}
 	m.Truncated = text.Truncated
 	v.Preview.Set(&m)
-	a.logf("viewer ready id=%s path=%q kind=text bytes=%d truncated=%t", v.ID, entry.Path, len(text.Text), text.Truncated)
+	a.logf("viewer ready id=%s path=%q kind=text bytes=%d truncated=%t markdown=%t", v.ID, entry.Path, len(text.Text), text.Truncated, m.Markdown)
 }
 
 // PlaybackFailed is called when the system video player reports an error for

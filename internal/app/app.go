@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/richtext"
 
 	"linux-file-look/internal/config"
 	"linux-file-look/internal/remote"
@@ -62,23 +63,32 @@ const (
 
 // PreviewModel is an immutable snapshot published through App.Preview.
 type PreviewModel struct {
-	Phase       PreviewPhase
-	Kind        PreviewKind
-	HasEntry    bool
-	Name        string
-	TypeLabel   string
-	Size        int64
-	Message     string
-	Text        string
-	Truncated   bool
-	Empty       bool
-	Image       *ui.Bitmap
-	ImageWidth  int
-	ImageHeight int
-	VideoURL    string
-	Token       string
-	CanRetry    bool
-	CanDownload bool
+	Phase     PreviewPhase
+	Kind      PreviewKind
+	HasEntry  bool
+	Name      string
+	TypeLabel string
+	Size      int64
+	Message   string
+	Text      string
+	// Markdown reports that the previewed text is a Markdown document that
+	// the viewer renders as rich text. It is set for ready Markdown text
+	// previews (including empty files) and stays false for plain text,
+	// errors and unsupported content.
+	Markdown bool
+	// MarkdownText is the parsed rich text of a non-empty Markdown file.
+	// Parsing happens with the background read, once per load; the UI makes
+	// a Document from this value on the main thread when it builds the view.
+	MarkdownText *richtext.Text
+	Truncated    bool
+	Empty        bool
+	Image        *ui.Bitmap
+	ImageWidth   int
+	ImageHeight  int
+	VideoURL     string
+	Token        string
+	CanRetry     bool
+	CanDownload  bool
 }
 
 // BannerKind selects the tone of the banner above the content.

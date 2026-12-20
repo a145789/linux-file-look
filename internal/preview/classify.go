@@ -35,6 +35,16 @@ var videoExts = map[string]struct{}{
 	".m2ts": {},
 }
 
+// markdownExts 列出按 Markdown 渲染预览的文本扩展名。它们仍然是文本候选，
+// 读取时照常做二进制嗅探并受 TextLimit 截断限制。
+var markdownExts = map[string]struct{}{
+	".md":       {},
+	".markdown": {},
+	".mdown":    {},
+	".mkd":      {},
+	".mkdn":     {},
+}
+
 // knownBinaryExts 列出不交给文本嗅探的已知二进制类型。它与 imageExts、
 // videoExts 互斥；未列出的未知扩展名仍走嗅探，以免把少见的文本格式误判为
 // 二进制。
@@ -226,6 +236,12 @@ func IsImageExt(name string) bool {
 // IsVideoExt 报告文件名是否以受支持的视频扩展名结尾（不区分大小写）。
 func IsVideoExt(name string) bool {
 	return hasExt(name, videoExts)
+}
+
+// IsMarkdown 报告文件名是否以受支持的 Markdown 扩展名结尾（不区分大小写）。
+// 仅有一个前导点的隐藏文件名（如 .md）不视为带扩展名。
+func IsMarkdown(name string) bool {
+	return hasExt(name, markdownExts)
 }
 
 // IsKnownBinary 报告文件名是否具有已知的、无需嗅探的二进制扩展名。

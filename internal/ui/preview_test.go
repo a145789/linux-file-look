@@ -212,17 +212,17 @@ func TestPreviewIdleAndHeader(t *testing.T) {
 	}
 }
 
-func TestPreviewTextAreaScrollsBothWays(t *testing.T) {
+func TestPreviewTextAreaWrapsAndScrollsVertically(t *testing.T) {
 	st := mgo.NewScrollState()
 	longLine := strings.Repeat("0123456789", 40)
 	text := longLine + "\n" + strings.Repeat("line of text\n", 80)
 	tt := mgo.NewTester(func() {
-		previewTextArea(text).TrackScroll(st)
+		previewTextArea(text, st)
 	}, 300, 200)
 	defer tt.Close()
 	tt.Frame()
-	if st.MaxX() <= 0 {
-		t.Errorf("long line does not overflow horizontally: MaxX=%v MaxY=%v", st.MaxX(), st.MaxY())
+	if st.MaxX() != 0 {
+		t.Errorf("long line overflows horizontally: MaxX=%v", st.MaxX())
 	}
 	if st.MaxY() <= 0 {
 		t.Errorf("many lines do not overflow vertically: MaxX=%v MaxY=%v", st.MaxX(), st.MaxY())
@@ -232,8 +232,11 @@ func TestPreviewTextAreaScrollsBothWays(t *testing.T) {
 	}
 	st.ScrollTo(math.MaxFloat32, math.MaxFloat32)
 	tt.Frame()
-	if st.X() <= 0 || st.Y() <= 0 {
-		t.Errorf("ScrollTo did not move both axes: X=%v Y=%v", st.X(), st.Y())
+	if st.X() != 0 {
+		t.Errorf("ScrollTo moved horizontally: X=%v", st.X())
+	}
+	if st.Y() <= 0 {
+		t.Errorf("ScrollTo did not move vertically: Y=%v", st.Y())
 	}
 }
 
