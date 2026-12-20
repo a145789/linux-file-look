@@ -33,6 +33,15 @@ func shellToolbar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 		editing.Set(false)
 	}
 
+	// leaveEdit ends editing without submitting: the uncommitted draft and any
+	// error go, and the breadcrumbs show again. The committed path and the
+	// history are left alone.
+	leaveEdit := func() {
+		editing.Set(false)
+		draft.Set("")
+		editErr.Set("")
+	}
+
 	startEdit := func() {
 		if a.Phase.Peek() != app.PhaseConnected {
 			return
@@ -107,12 +116,17 @@ func shellToolbar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 					input.OnSubmit(submit)
 					input.OnKey(func(ev mgo.KeyEvent) bool {
 						if ev.Key == mgo.KeyEscape {
-							editing.Set(false)
-							editErr.Set("")
+							leaveEdit()
 							return true
 						}
 						return false
 					})
+					// Focus leaving the field—Tab, a click on another control,
+					// the list or the sidebar, or the window losing the
+					// keyboard—cancels editing and restores the breadcrumbs.
+					// It runs inside the focus change, so the press that moved
+					// the focus still clicks its own target.
+					input.OnFocusLeave(leaveEdit)
 					input.Style(
 						s.Width(s.Fill), s.MinWidth(0), s.Height(30), s.MinHeight(28),
 						s.Padding(0, 5), s.Background(s.Transparent), s.BorderWidth(0), s.Radius(6),
