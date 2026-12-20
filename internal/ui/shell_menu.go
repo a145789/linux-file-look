@@ -10,9 +10,10 @@ import (
 	"linux-file-look/internal/remote"
 )
 
-// selectedPreviewableEntries returns the selected ordinary files of tab that
-// have a previewer (text candidates, images or videos), in listing order.
-func selectedPreviewableEntries(tab *app.BrowserTab) []remote.Entry {
+// selectedPreviewEntries returns the selected ordinary files of tab in listing
+// order. Known-binary names stay in the list so the opener can skip them and
+// report one notice with their count.
+func selectedPreviewEntries(tab *app.BrowserTab) []remote.Entry {
 	keys := tab.Selected.PeekKeys()
 	if len(keys) == 0 {
 		return nil
@@ -26,7 +27,7 @@ func selectedPreviewableEntries(tab *app.BrowserTab) []remote.Entry {
 		if _, ok := set[e.Path]; !ok {
 			continue
 		}
-		if app.IsPreviewableEntry(e) {
+		if app.IsPreviewCandidate(e) {
 			out = append(out, e)
 		}
 	}
@@ -107,9 +108,9 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 		shellQuickAccessMenuItem(a, tab, m, target)
 
 		if connected && nav == app.NavReady {
-			if entries := selectedPreviewableEntries(tab); len(entries) > 1 {
+			if entries := selectedPreviewEntries(tab); len(entries) > 1 {
 				m.Item(fmt.Sprintf("在新窗口预览所选（%d 个）", len(entries))).
-					OnClick(func() { a.OpenPreviewEntries(entries) })
+					OnClick(func() { a.OpenPreviewEntriesForTab(tab, entries) })
 			}
 		}
 

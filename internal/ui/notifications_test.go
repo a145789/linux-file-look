@@ -468,28 +468,38 @@ func TestNoticesReachEachWindowOnceWithoutReplay(t *testing.T) {
 }
 
 func TestViewerTriggeredDownloadShowsNoticeInViewer(t *testing.T) {
-	a, _ := newPreviewTestAppWithFS(t)
+	a, _, drain := newPreviewTestAppWithFSDrain(t)
 	const body = "hello log\nsecond line\n"
 	entry := remote.Entry{
 		Path: "/home/u/app.log", Name: "app.log", Size: int64(len(body)),
 		Mode: 0o644, Type: "file",
 	}
+	// Opening a cold text candidate preflights it asynchronously. Drain the
+	// manual dispatcher until its viewer is materialized, then mount the
+	// viewer window on the Tester.
+	if got := a.OpenViewer(entry); got != nil {
+		t.Fatalf("cold OpenViewer(app.log) returned %v synchronously", got)
+	}
 	var v *app.Viewer
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		drain()
+		v = a.ViewerForPath(entry.Path)
+		if v != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("app.log preflight did not materialize a viewer")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	const width, height float32 = 520, 400
 	tt := mgo.NewTester(func() {
 		ctx := mgo.Current()
 		a.Attach(ctx.Post, ctx.After)
-		v = a.OpenViewer(entry)
-		if v == nil {
-			t.Errorf("OpenViewer returned nil for app.log")
-			return
-		}
 		viewerRootFor(a, v, nil)()
 	}, width, height)
 	t.Cleanup(tt.Close)
-	if v == nil {
-		t.Fatal("viewer was not opened")
-	}
 	tt.MoveTo(mgo.Point{X: 4, Y: 4})
 	previewPump(t, tt, "viewer text ready for download", func() bool {
 		p := v.Preview.Peek()

@@ -947,11 +947,13 @@ func selectedPaths(a *App) []string {
 }
 
 // activateViewer activates the listed file p in the legacy primary tab and
-// returns the viewer window that activation opened (or focused).
+// waits for its viewer. Image/video viewers appear synchronously; text
+// candidates appear after the background binary preflight accepts them.
 func (e *testEnv) activateViewer(p string) *Viewer {
 	e.t.Helper()
 	entry := e.entryAt(p)
 	e.app.ActivateEntry(entry)
+	e.pumpUntil("viewer for "+p, func() bool { return e.app.ViewerForPath(p) != nil })
 	v := e.app.ViewerForPath(p)
 	if v == nil {
 		e.t.Fatalf("ActivateEntry(%q) did not open a viewer", p)

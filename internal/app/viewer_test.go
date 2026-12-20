@@ -168,13 +168,21 @@ func TestOpenViewerDeduplicatesByPathAndHooks(t *testing.T) {
 		func(v *Viewer, created bool) { opened = append(opened, viewerOpenCall{v, created}) },
 		func(v *Viewer) { closed = append(closed, v) },
 	)
+	openAndWait := func(entry remote.Entry, path string) *Viewer {
+		t.Helper()
+		if v := a.OpenViewer(entry); v != nil {
+			return v
+		}
+		env.pumpUntil("viewer for "+path+" after text preflight", func() bool { return a.ViewerForPath(path) != nil })
+		return a.ViewerForPath(path)
+	}
 
 	noteEntry := env.entryAt(notePath)
 	otherEntry := env.entryAt(otherPath)
 
-	v1 := a.OpenViewer(noteEntry)
+	v1 := openAndWait(noteEntry, notePath)
 	if v1 == nil {
-		t.Fatal("OpenViewer(note.txt) returned nil while connected")
+		t.Fatal("OpenViewer(note.txt) did not create a viewer while connected")
 	}
 	if len(opened) != 1 || opened[0].v != v1 || !opened[0].created {
 		t.Fatalf("hook after first open = %+v, want (v1, created=true)", opened)
@@ -225,7 +233,7 @@ func TestOpenViewerDeduplicatesByPathAndHooks(t *testing.T) {
 	}
 
 	// A different path gets a new viewer and created=true.
-	v2 := a.OpenViewer(otherEntry)
+	v2 := openAndWait(otherEntry, otherPath)
 	if v2 == nil || v2 == v1 || v2.ID == "" || v2.ID == v1.ID {
 		t.Fatalf("OpenViewer(other.txt) = %p (v1=%p), want a new instance", v2, v1)
 	}
@@ -264,7 +272,7 @@ func TestOpenViewerDeduplicatesByPathAndHooks(t *testing.T) {
 
 	// Reopening the closed path creates a new instance and calls the hook with
 	// created=true; the old instance stays closed.
-	v3 := a.OpenViewer(noteEntry)
+	v3 := openAndWait(noteEntry, notePath)
 	if v3 == nil || v3 == v1 || v3 == v2 || v3.ID == v1.ID || v3.ID == v2.ID {
 		t.Fatalf("reopened note viewer = %p (v1=%p v2=%p), want new instance", v3, v1, v2)
 	}
@@ -334,7 +342,13 @@ func TestOpenViewerDeduplicatesByPathAndHooks(t *testing.T) {
 	quiet.app.SetViewerHooks(nil, nil)
 	qv := quiet.app.OpenViewer(quiet.entryAt(qHome + "/quiet.txt"))
 	if qv == nil {
-		t.Fatal("OpenViewer with nil hooks returned nil")
+		quiet.pumpUntil("quiet text viewer after preflight", func() bool {
+			return quiet.app.ViewerForPath(qHome+"/quiet.txt") != nil
+		})
+		qv = quiet.app.ViewerForPath(qHome + "/quiet.txt")
+	}
+	if qv == nil {
+		t.Fatal("OpenViewer with nil hooks did not create a viewer")
 	}
 	quiet.waitViewer("quiet viewer with nil hooks", qv, PreviewReady)
 	qv.Close()
@@ -606,11 +620,13 @@ func TestOpenPreviewEntriesSkipsNonPreviewableEntries(t *testing.T) {
 	var opened []viewerOpenCall
 	a.SetViewerHooks(func(v *Viewer, created bool) { opened = append(opened, viewerOpenCall{v, created}) }, nil)
 
+	// Image and video candidates need no content preflight and are returned
+	// synchronously. The text candidate is still being sniffed.
 	out := a.OpenPreviewEntries(entries)
-	if len(out) != 3 {
-		t.Fatalf("OpenPreviewEntries returned %d viewers (%v), want 3 (text, image, video)", len(out), out)
+	if len(out) != 2 {
+		t.Fatalf("synchronous OpenPreviewEntries viewers = %d (%v), want 2 (image, video)", len(out), out)
 	}
-	wantPaths := []string{notePath, picPath, clipPath}
+	wantPaths := []string{picPath, clipPath}
 	for i, wantPath := range wantPaths {
 		v := out[i]
 		if v == nil || a.ViewerForPath(wantPath) != v {
@@ -620,27 +636,41 @@ func TestOpenPreviewEntriesSkipsNonPreviewableEntries(t *testing.T) {
 			t.Fatalf("viewer %d for %s: entry=%+v CanDownload=%v closed=%v id=%q", i, wantPath, v.Entry(), v.CanDownload(), v.closed, v.ID)
 		}
 	}
-	for i, tc := range []struct {
+	if got := a.ViewerForPath(notePath); got != nil {
+		t.Fatalf("text candidate created a viewer before preflight: %v", got)
+	}
+	for _, tc := range []struct {
 		path string
 		ok   bool
 	}{
 		{docsPath, false}, {linkPath, false}, {zipPath, false}, {fifoPath, false},
 	} {
 		if got := a.ViewerForPath(tc.path); (got != nil) != tc.ok {
-			t.Fatalf("skipped entry %d (%s): ViewerForPath=%v, want nil", i, tc.path, got)
+			t.Fatalf("skipped entry %s: ViewerForPath=%v, want nil", tc.path, got)
 		}
 	}
-	if len(opened) != 3 {
-		t.Fatalf("opened hook calls = %d, want 3", len(opened))
+	if len(opened) != 2 || opened[0].v != out[0] || opened[1].v != out[1] || !opened[0].created || !opened[1].created {
+		t.Fatalf("synchronous opened hook calls = %+v, want the image and video as created", opened)
 	}
-	for i, call := range opened {
-		if call.v != out[i] || !call.created {
-			t.Fatalf("opened hook call %d = (%v, created=%v), want (%v, created=true)", i, call.v, call.created, out[i])
-		}
+
+	// The text preflight finishes: its viewer appears once through the hook,
+	// and the batch emits a single notice with the skipped-binary count.
+	env.pumpUntil("note viewer and batch skip notice", func() bool {
+		n := a.Notice.Peek()
+		return a.ViewerForPath(notePath) != nil && n != nil
+	})
+	vNote := a.ViewerForPath(notePath)
+	n := a.Notice.Peek()
+	if n.Kind != NoticeInfo || n.Title != "已跳过 1 个不支持预览的文件" || n.Description != "其余文件已在新窗口中打开或聚焦。" {
+		t.Fatalf("batch skip notice = %#v", n)
+	}
+	if len(opened) != 3 || opened[2].v != vNote || !opened[2].created {
+		t.Fatalf("opened hook after text preflight = %+v, want newly created note viewer last", opened)
 	}
 	if got := len(a.Viewers()); got != 3 {
 		t.Fatalf("open viewers = %d, want 3", got)
 	}
+	vPic, vClip := out[0], out[1]
 	for _, skipped := range []string{docsPath, linkPath, zipPath, fifoPath} {
 		if got := fsys.openCount(skipped); got != 0 {
 			t.Fatalf("skipped entry %s was opened %d time(s)", skipped, got)
@@ -648,8 +678,7 @@ func TestOpenPreviewEntriesSkipsNonPreviewableEntries(t *testing.T) {
 	}
 
 	// Every returned viewer is readable and exposes its content.
-	vNote, vPic, vClip := out[0], out[1], out[2]
-	mNote := env.waitViewer("note viewer from OpenPreviewEntries", vNote, PreviewReady)
+	mNote := vNote.Preview.Peek()
 	if mNote.Kind != PreviewText || mNote.Name != "note.txt" || mNote.Text != string(noteData) || mNote.Truncated || mNote.Empty || !mNote.CanDownload {
 		t.Fatalf("note viewer from OpenPreviewEntries = %+v", mNote)
 	}
@@ -676,7 +705,9 @@ func TestOpenPreviewEntriesSkipsNonPreviewableEntries(t *testing.T) {
 	}
 
 	// Asking again for the same entries focuses the existing viewers and
-	// returns them in listing order without reading anything again.
+	// returns them in listing order without reading anything again. The known
+	// binary is skipped again, producing one new notice and no new viewer.
+	prevNotice := a.Notice.Peek()
 	out2 := a.OpenPreviewEntries(entries)
 	if len(out2) != 3 || out2[0] != vNote || out2[1] != vPic || out2[2] != vClip {
 		t.Fatalf("second OpenPreviewEntries = %v, want [vNote vPic vClip] (%v)", out2, out)
@@ -685,22 +716,31 @@ func TestOpenPreviewEntriesSkipsNonPreviewableEntries(t *testing.T) {
 		t.Fatalf("opened hook calls after second OpenPreviewEntries = %d, want 6", len(opened))
 	}
 	for i := 3; i < 6; i++ {
-		if opened[i].created || opened[i].v != out[i-3] {
-			t.Fatalf("opened hook call %d = (%v, created=%v), want (%v, created=false)", i, opened[i].v, opened[i].created, out[i-3])
+		if opened[i].created || opened[i].v != out2[i-3] {
+			t.Fatalf("opened hook call %d = (%v, created=%v), want (%v, created=false)", i, opened[i].v, opened[i].created, out2[i-3])
 		}
+	}
+	if got := a.Notice.Peek(); got == nil || got == prevNotice || got.Seq <= prevNotice.Seq || got.Title != "已跳过 1 个不支持预览的文件" {
+		t.Fatalf("second batch notice = %#v, want a fresh skip notice", got)
 	}
 	if len(a.Viewers()) != 3 || fsys.openCount(notePath) != 1 || fsys.openCount(picPath) != 1 || fsys.openCount(clipPath) != 1 {
 		t.Fatalf("second OpenPreviewEntries changed state: viewers=%d opens note/pic/clip=%d/%d/%d", len(a.Viewers()), fsys.openCount(notePath), fsys.openCount(picPath), fsys.openCount(clipPath))
 	}
-	// A slice containing only known binaries/directories/symlinks opens nothing.
+	// A slice containing only a known binary (plus non-file entries) opens
+	// nothing and says so in a single notice with the skipped count.
+	beforeHooks := len(opened)
 	if got := a.OpenPreviewEntries([]remote.Entry{env.entryAt(zipPath), env.entryAt(docsPath), env.entryAt(linkPath), env.entryAt(fifoPath)}); len(got) != 0 {
-		t.Fatalf("OpenPreviewEntries(non-previewable only) = %v, want none", got)
+		t.Fatalf("OpenPreviewEntries(unsupported only) = %v, want none", got)
 	}
-	if len(a.Viewers()) != 3 || len(opened) != 6 {
+	allSkipped := a.Notice.Peek()
+	if allSkipped == nil || allSkipped.Kind != NoticeInfo || allSkipped.Title != "已跳过 1 个不支持预览的文件" || allSkipped.Description != "所选文件均不支持预览，未打开新窗口。" {
+		t.Fatalf("all-unsupported batch notice = %#v", allSkipped)
+	}
+	if len(a.Viewers()) != 3 || len(opened) != beforeHooks {
 		t.Fatalf("non-previewable call changed state: viewers=%d opened=%d", len(a.Viewers()), len(opened))
 	}
 
-	// While disconnected nothing opens.
+	// While disconnected nothing opens and no notice is emitted.
 	disc := newTestEnv(t, nil)
 	disc.app.SetViewerHooks(func(v *Viewer, created bool) {
 		t.Fatalf("disconnected OpenPreviewEntries called hook with (%v,%v)", v, created)
@@ -710,6 +750,9 @@ func TestOpenPreviewEntriesSkipsNonPreviewableEntries(t *testing.T) {
 		{Path: "/home/tester/clip.mp4", Name: "clip.mp4", Mode: 0o644},
 	}); len(got) != 0 || len(disc.app.Viewers()) != 0 {
 		t.Fatalf("disconnected OpenPreviewEntries = (%v, viewers=%v), want none", got, disc.app.Viewers())
+	}
+	if disc.app.Notice.Peek() != nil {
+		t.Fatalf("disconnected OpenPreviewEntries emitted notice: %#v", disc.app.Notice.Peek())
 	}
 }
 
@@ -907,6 +950,18 @@ func TestViewerCloseDuringInFlightReadIsolatesReopen(t *testing.T) {
 	f := newViewerFixture(t)
 	a := f.a
 	path := f.note
+
+	// Materialize the text viewer through its preflight read first. The
+	// blocked read below is an explicit Retry on that existing viewer.
+	v1 := f.env.activateViewer(path)
+	first := f.env.waitViewer("initial text viewer before blocked retry", v1, PreviewReady)
+	if first.Text != string(f.noteData) {
+		t.Fatalf("initial text viewer = %+v", first)
+	}
+	if got := f.fsys.openCount(path); got != 1 {
+		t.Fatalf("initial Open(note.txt) count = %d, want 1 (preflight)", got)
+	}
+
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var enterOnce, releaseOnce sync.Once
@@ -921,7 +976,7 @@ func TestViewerCloseDuringInFlightReadIsolatesReopen(t *testing.T) {
 		return readAtBytes(r.data, p, off)
 	})
 
-	v1 := f.env.activateViewer(path)
+	v1.Retry()
 	waitClosed(t, entered, "first viewer read entered")
 	if p := v1.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "note.txt" || p.Kind != PreviewText {
 		t.Fatalf("blocked viewer state = %+v", p)
@@ -947,8 +1002,8 @@ func TestViewerCloseDuringInFlightReadIsolatesReopen(t *testing.T) {
 	if m.Kind != PreviewText || m.Name != "note.txt" || m.Text != string(f.noteData) || m.Truncated || m.Empty {
 		t.Fatalf("reopened viewer preview = %+v", m)
 	}
-	if got := f.fsys.openCount(path); got != 2 {
-		t.Fatalf("Open(note.txt) count = %d, want 2 (closed attempt + reopened viewer)", got)
+	if got := f.fsys.openCount(path); got != 3 {
+		t.Fatalf("Open(note.txt) count = %d, want 3 (initial preflight + closed retry + reopened preflight)", got)
 	}
 	if got := a.Viewers(); len(got) != 1 || got[0] != v2 || a.ViewerForPath(path) != v2 {
 		t.Fatalf("registry with reopened viewer: %v", got)
@@ -976,6 +1031,9 @@ func TestViewerCloseDuringInFlightReadIsolatesReopen(t *testing.T) {
 	}
 	if a.Banner.Peek() != nil || a.Phase.Peek() != PhaseConnected {
 		t.Fatalf("late callback changed app state: phase=%v banner=%#v", a.Phase.Peek(), a.Banner.Peek())
+	}
+	if a.Notice.Peek() != nil {
+		t.Fatalf("late callback raised a notice: %#v", a.Notice.Peek())
 	}
 	if !f.fsys.allReadersClosed() {
 		t.Fatalf("readers left open after late callback: %v", f.fsys.readerSnapshot())

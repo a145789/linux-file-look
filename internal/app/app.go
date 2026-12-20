@@ -122,12 +122,14 @@ const (
 // Notice is a passive, self-dismissing notification. Unlike a Banner it needs
 // no user action and never blocks the work area; each window shows every
 // sequence at most once. Seq increases on every Notify call so windows can
-// tell a new notice from one they already showed.
+// tell a new notice from one they already showed. WindowID is empty for an
+// app-wide notice; when set, only that browser window shows it.
 type Notice struct {
 	Seq         uint64
 	Kind        NoticeKind
 	Title       string
 	Description string
+	WindowID    string
 }
 
 // Banner is a dismissible message above the file area.
@@ -272,11 +274,13 @@ type App struct {
 	nextID             int
 
 	// Independent preview viewer windows.
-	viewers      map[string]*Viewer
-	viewerByPath map[string]*Viewer
-	viewerSeq    int
-	viewerOpened func(v *Viewer, created bool)
-	viewerClosed func(v *Viewer)
+	viewers        map[string]*Viewer
+	viewerByPath   map[string]*Viewer
+	previewPending map[string]*previewProbe
+	previewBatches map[*previewBatch]struct{}
+	viewerSeq      int
+	viewerOpened   func(v *Viewer, created bool)
+	viewerClosed   func(v *Viewer)
 
 	background   sync.WaitGroup
 	shutdownOnce sync.Once
@@ -353,6 +357,8 @@ func New(opts Options) (*App, error) {
 	}
 	a.viewers = make(map[string]*Viewer)
 	a.viewerByPath = make(map[string]*Viewer)
+	a.previewPending = make(map[string]*previewProbe)
+	a.previewBatches = make(map[*previewBatch]struct{})
 	// Before the first connection, show the last used saved profile's pins so
 	// they are discoverable (the sidebar keeps them disabled until connected).
 	if id := cfg.LastConnectionID; id != "" {
@@ -461,6 +467,12 @@ func (a *App) setBanner(kind BannerKind, message string, action BannerAction) {
 // reaches it through dispatch. Each call gets a new sequence, even when the
 // text repeats, so one event is shown at most once per window.
 func (a *App) Notify(kind NoticeKind, title, description string) {
+	a.notifyWindow("", kind, title, description)
+}
+
+// notifyWindow publishes a notice for one browser window, or app-wide when
+// windowID is empty. Background work reaches it only through dispatch.
+func (a *App) notifyWindow(windowID string, kind NoticeKind, title, description string) {
 	if a.closed || title == "" {
 		return
 	}
@@ -475,6 +487,7 @@ func (a *App) Notify(kind NoticeKind, title, description string) {
 		Kind:        kind,
 		Title:       title,
 		Description: description,
+		WindowID:    windowID,
 	})
 }
 
@@ -577,6 +590,7 @@ func (a *App) Shutdown() {
 				t.cancelWork()
 			}
 		}
+		a.cancelAllPreviewWork()
 		a.closeAllViewers()
 		if a.downloadCancel != nil {
 			a.downloadCancel()

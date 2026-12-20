@@ -196,10 +196,24 @@ func TestViewerMarkdownPreviews(t *testing.T) {
 	})
 
 	t.Run("binary content with Markdown extension is sniffed as unsupported", func(t *testing.T) {
-		v := env.activateViewer(binaryPath)
-		m := env.waitViewer("binary markdown viewer", v, PreviewUnsupported)
-		if m.Kind != PreviewOther || m.Message != "不支持预览此类型" || m.Text != "" || m.Markdown || m.MarkdownText != nil || !m.CanDownload || m.CanRetry {
-			t.Fatalf("binary markdown viewer = %+v, want unsupported", m)
+		viewersBefore := len(env.app.Viewers())
+		env.app.ActivateEntry(env.entryAt(binaryPath))
+		env.pumpUntil("binary markdown notice", func() bool {
+			n := env.app.Notice.Peek()
+			return n != nil && n.Kind == NoticeInfo && n.Title == "不支持预览此类型"
+		})
+		n := env.app.Notice.Peek()
+		if n.Description != "“broken.markdown”无法在应用内预览。" {
+			t.Fatalf("binary markdown notice = %#v", n)
+		}
+		if env.app.ViewerForPath(binaryPath) != nil || len(env.app.Viewers()) != viewersBefore {
+			t.Fatalf("binary markdown created a viewer: %v", env.app.Viewers())
+		}
+		if got := fsys.openCount(binaryPath); got != 1 {
+			t.Fatalf("binary markdown Open count=%d, want one preflight read", got)
+		}
+		if env.app.Banner.Peek() != nil {
+			t.Fatalf("binary markdown raised a top banner: %#v", env.app.Banner.Peek())
 		}
 	})
 }

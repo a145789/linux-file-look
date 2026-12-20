@@ -29,7 +29,7 @@ func browserRoot(a *app.App, win *app.BrowserWindow, isMain bool) func() {
 	return func() {
 		c := mgo.Current()
 		applyExplorerTheme(c)
-		installNotices(a, isMain)
+		installNotices(a, win.ID, isMain)
 		if isMain {
 			a.Attach(c.Post, c.After)
 		}

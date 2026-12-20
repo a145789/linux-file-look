@@ -620,6 +620,7 @@ func (a *App) stopActiveWork() {
 			t.cancelWork()
 		}
 	}
+	a.cancelAllPreviewWork()
 	a.closeAllViewers()
 	if a.downloadCancel != nil {
 		a.downloadCancel()

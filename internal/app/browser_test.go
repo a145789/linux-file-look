@@ -1248,10 +1248,11 @@ func TestMultiTabDisconnectClearsAndReconnectRestoresPaths(t *testing.T) {
 	if !ok {
 		t.Fatalf("note entry missing from t0 listing: %v", entryNames(t0.Entries.Peek()))
 	}
-	textViewer := a.OpenViewer(noteEntry)
-	if textViewer == nil {
-		t.Fatal("OpenViewer(note.txt) returned nil")
+	if got := a.OpenViewer(noteEntry); got != nil {
+		t.Fatalf("cold OpenViewer(note.txt) returned %v before text preflight finished", got)
 	}
+	f.env.pumpUntil("note text viewer after preflight", func() bool { return a.ViewerForPath(notePath) != nil })
+	textViewer := a.ViewerForPath(notePath)
 	tm := f.env.waitViewer("text viewer before disconnect", textViewer, PreviewReady)
 	if tm.Kind != PreviewText || tm.Text != "docs note" {
 		t.Fatalf("text viewer before disconnect = %+v", tm)

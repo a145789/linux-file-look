@@ -19,14 +19,22 @@ func isOrdinaryFile(entry remote.Entry) bool {
 	return !entry.IsDir && !entry.IsSymlink && (entry.Mode == 0 || entry.Mode.IsRegular())
 }
 
-// IsPreviewableEntry reports whether an entry is a regular file that has a
-// chance of being previewed (text, image or video candidates). It is used to
-// decide which entries a multi-selection "preview selected" opens.
+// IsPreviewableEntry reports whether entry is a regular file whose extension
+// names a potentially previewable type (text candidate, image or video). It
+// excludes known-binary extensions but does not sniff file content. Actual
+// opening uses IsPreviewCandidate and the preview preflight policy.
 func IsPreviewableEntry(entry remote.Entry) bool {
 	if !isOrdinaryFile(entry) {
 		return false
 	}
 	return preview.Classify(entry.Name) != preview.KindOther
+}
+
+// IsPreviewCandidate reports whether entry is an ordinary file that belongs
+// in a multi-selection preview request. Known-binary extensions are included
+// so the opener can skip them and report the skipped count in one notice.
+func IsPreviewCandidate(entry remote.Entry) bool {
+	return isOrdinaryFile(entry)
 }
 
 // --- Legacy single-tab App methods -----------------------------------------
@@ -95,22 +103,6 @@ func (a *App) ActivateEntry(entry remote.Entry) {
 	if t := a.primaryTab(); t != nil {
 		t.ActivateEntry(entry)
 	}
-}
-
-// OpenPreviewEntries opens an independent viewer window for every previewable
-// file in entries. Unsupported, directory and symlink entries are skipped.
-// Returning the viewers lets the caller (and tests) see what was opened.
-func (a *App) OpenPreviewEntries(entries []remote.Entry) []*Viewer {
-	var out []*Viewer
-	for _, entry := range entries {
-		if !IsPreviewableEntry(entry) {
-			continue
-		}
-		if v := a.openViewer(entry, true); v != nil {
-			out = append(out, v)
-		}
-	}
-	return out
 }
 
 // --- BrowserTab navigation -------------------------------------------------
@@ -421,14 +413,35 @@ func (t *BrowserTab) ActivateEntry(entry remote.Entry) {
 
 func (t *BrowserTab) activateRegularFile(entry remote.Entry) {
 	a := t.app
+	// Activating the same pending text candidate again is a duplicate request:
+	// keep the single preflight and its eventual viewer instead of canceling
+	// and reading the file a second time.
+	if probe := a.previewPending[entry.Path]; probe != nil {
+		for _, listener := range probe.listeners {
+			if listener.active && listener.batch == nil && listener.tab == t {
+				t.Selected.Replace(entry.Path)
+				t.setLastSelection([]string{entry.Path})
+				return
+			}
+		}
+	}
 	t.cancelActivation()
 	t.Selected.Replace(entry.Path)
 	t.setLastSelection([]string{entry.Path})
-	a.openViewer(entry, true)
+	if _, listener := a.requestPreview(entry, true, "", t, nil); listener != nil {
+		t.activateCancel = func() { a.removePreviewListener(listener) }
+	}
 }
 
 func (t *BrowserTab) activateSymlink(link remote.Entry) {
 	a := t.app
+	if probe := a.previewPending[link.Path]; probe != nil {
+		for _, listener := range probe.listeners {
+			if listener.active && listener.batch == nil && listener.tab == t {
+				return
+			}
+		}
+	}
 	t.cancelActivation()
 	gen := a.gen
 	seq := t.activateSeq
@@ -476,7 +489,9 @@ func (t *BrowserTab) activateSymlink(link remote.Entry) {
 			target.IsSymlink = true
 			t.Selected.Replace(link.Path)
 			t.setLastSelection([]string{link.Path})
-			a.openViewer(target, false)
+			if _, listener := a.requestPreview(target, false, "", t, nil); listener != nil {
+				t.activateCancel = func() { a.removePreviewListener(listener) }
+			}
 		})
 	}()
 }

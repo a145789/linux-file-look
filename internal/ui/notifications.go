@@ -24,11 +24,14 @@ const (
 // added at most once per window. New windows start after the current notice
 // instead of replaying old ones; the main window replays the startup notice
 // (such as a corrupt config warning) published before its view existed.
+// windowID is this browser window's ID; a notice with a non-empty WindowID is
+// shown only by the matching window. Viewer windows and harnesses without a
+// browser window pass "" and receive app-wide notices only.
 //
 // Call from the window's root view. The layer uses MyGo's window clock, so
 // tt.Advance drives the five-second timeout; MyGo also pauses it while the
 // pointer rests on the viewport or focus is on the close button.
-func installNotices(a *app.App, replayCurrent bool) {
+func installNotices(a *app.App, windowID string, replayCurrent bool) {
 	if a == nil || a.Notice == nil {
 		return
 	}
@@ -54,6 +57,9 @@ func installNotices(a *app.App, replayCurrent bool) {
 			return
 		}
 		seen = n.Seq
+		if n.WindowID != "" && n.WindowID != windowID {
+			return
+		}
 		c.AddToast(mgo.Toast{
 			// Identical text shown again replaces its card and restarts the
 			// five seconds instead of stacking duplicate cards. Seq still

@@ -315,15 +315,7 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 
 	// The UI stays usable: open a viewer for another file, then navigate, all
 	// while the first download remains blocked mid-stream.
-	otherEntry, ok := findEntry(a.Entries.Peek(), otherPath)
-	if !ok {
-		t.Fatal("other.txt entry missing")
-	}
-	a.ActivateEntry(otherEntry)
-	otherViewer := a.ViewerForPath(otherPath)
-	if otherViewer == nil {
-		t.Fatal("ActivateEntry(other.txt) did not open a viewer")
-	}
+	otherViewer := env.activateViewer(otherPath)
 	m := env.waitViewer("viewer during active download", otherViewer, PreviewReady)
 	if m.Name != "other.txt" || m.Text != string(otherData) || m.Kind != PreviewText {
 		t.Fatalf("viewer during download = %+v", m)

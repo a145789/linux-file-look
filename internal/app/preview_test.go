@@ -69,6 +69,7 @@ func TestViewerTextVariants(t *testing.T) {
 		fileEntry(legacyPath, legacyData, mod),
 	)
 	env := newTestEnv(t, fsys)
+	a := env.app
 	env.connectOK()
 
 	t.Run("utf8 text ready", func(t *testing.T) {
@@ -114,25 +115,33 @@ func TestViewerTextVariants(t *testing.T) {
 	})
 
 	t.Run("unknown extension containing NUL is binary", func(t *testing.T) {
-		v := env.activateViewer(nulPath)
-		m := env.waitViewer("NUL binary viewer", v, PreviewUnsupported)
-		if m.Kind != PreviewOther || m.Message != "不支持预览此类型" || m.Name != "blob.dat" || m.TypeLabel != "DAT" || !m.CanDownload || m.CanRetry || m.Text != "" || !m.HasEntry {
-			t.Fatalf("NUL binary viewer = %+v", m)
+		a.ActivateEntry(env.entryAt(nulPath))
+		env.pumpUntil("NUL binary notice", func() bool {
+			n := a.Notice.Peek()
+			return n != nil && n.Kind == NoticeInfo && n.Title == "不支持预览此类型"
+		})
+		n := a.Notice.Peek()
+		if n.Description != "“blob.dat”无法在应用内预览。" || a.ViewerForPath(nulPath) != nil {
+			t.Fatalf("NUL binary activation = notice %#v, viewer %v", n, a.ViewerForPath(nulPath))
 		}
-		if !v.CanDownload() {
-			t.Fatal("binary ordinary file viewer should still allow download")
+		if got := fsys.openCount(nulPath); got != 1 {
+			t.Fatalf("NUL candidate Open count=%d, want 1 preflight read and no viewer reread", got)
+		}
+		if a.Banner.Peek() != nil {
+			t.Fatalf("binary rejection used a top banner: %#v", a.Banner.Peek())
 		}
 	})
 
 	t.Run("known binary extension rejected without opening", func(t *testing.T) {
 		opensBefore := fsys.openCount(zipPath)
-		v := env.activateViewer(zipPath)
-		m := env.waitViewer("known binary viewer", v, PreviewUnsupported)
-		if m.Kind != PreviewOther || m.Message != "不支持预览此类型" || m.Name != "archive.zip" || m.TypeLabel != "ZIP" || !m.CanDownload || m.CanRetry {
-			t.Fatalf("known binary viewer = %+v", m)
+		prev := a.Notice.Peek()
+		a.ActivateEntry(env.entryAt(zipPath))
+		n := a.Notice.Peek()
+		if n == nil || n == prev || n.Kind != NoticeInfo || n.Title != "不支持预览此类型" || n.Description != "“archive.zip”无法在应用内预览。" {
+			t.Fatalf("known binary notice = %#v", n)
 		}
-		if !v.CanDownload() {
-			t.Fatal("zip ordinary file viewer should allow download")
+		if a.ViewerForPath(zipPath) != nil {
+			t.Fatal("known binary extension created a viewer")
 		}
 		if fsys.openCount(zipPath) != opensBefore || opensBefore != 0 {
 			t.Fatalf("known binary was opened: count=%d before=%d", fsys.openCount(zipPath), opensBefore)
@@ -147,8 +156,8 @@ func TestViewerTextVariants(t *testing.T) {
 		}
 	})
 
-	if got := len(env.app.Viewers()); got != 6 {
-		t.Fatalf("open viewers = %d, want 6 (one per activated file)", got)
+	if got := len(env.app.Viewers()); got != 4 {
+		t.Fatalf("open viewers = %d, want 4 (note, empty, huge, legacy)", got)
 	}
 	if env.app.ViewerForPath(".invalid") != nil {
 		t.Fatal("ViewerForPath found a viewer for an unrelated path")
@@ -498,14 +507,29 @@ func TestViewerRetryDiscardsLateSupersededAttempt(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 10, 6, 8, 0, 0, 0, time.UTC)
 	slowPath := home + "/slow.txt"
+	initialData := []byte("INITIAL INITIAL INITIAL ")
 	oldData := []byte("OLD OLD OLD OLD OLD ")
 	newData := []byte("NEW NEW NEW NEW NEW ")
 	if len(oldData) != len(newData) {
 		t.Fatal("fixture bug: attempt payloads must have equal length")
 	}
 	fsys := newFakeFS(home)
-	fsys.setFile(slowPath, oldData)
-	fsys.setDir(home, fileEntry(slowPath, oldData, mod))
+	fsys.setFile(slowPath, initialData)
+	fsys.setDir(home, fileEntry(slowPath, initialData, mod))
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+
+	// The first open uses the text preflight and materializes the viewer from
+	// that same read, so the viewer exists before the superseded Retry reads.
+	v := env.activateViewer(slowPath)
+	first := env.waitViewer("initial viewer before superseded retry", v, PreviewReady)
+	if first.Kind != PreviewText || first.Name != "slow.txt" || first.Text != string(initialData) {
+		t.Fatalf("initial viewer = %+v", first)
+	}
+	if fsys.openCount(slowPath) != 1 {
+		t.Fatalf("initial Open count = %d, want 1 (preflight only)", fsys.openCount(slowPath))
+	}
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -520,16 +544,12 @@ func TestViewerRetryDiscardsLateSupersededAttempt(t *testing.T) {
 		}
 		return readAtBytes(newData, p, off)
 	})
-	env := newTestEnv(t, fsys)
-	a := env.app
-	env.connectOK()
 
-	v := env.activateViewer(slowPath)
-	waitClosed(t, entered, "first viewer read entered")
+	v.Retry()
+	waitClosed(t, entered, "blocked retry read entered")
 	if p := v.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "slow.txt" || p.Kind != PreviewText {
-		t.Fatalf("slow viewer while blocked = %+v", p)
+		t.Fatalf("viewer while retry blocked = %+v", p)
 	}
-
 	v.Retry()
 	if p := v.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "slow.txt" {
 		t.Fatalf("viewer right after Retry = %+v, want loading slow.txt", p)
@@ -538,8 +558,8 @@ func TestViewerRetryDiscardsLateSupersededAttempt(t *testing.T) {
 	if second.Kind != PreviewText || second.Name != "slow.txt" || second.Text != string(newData) || second.Truncated || second.Empty {
 		t.Fatalf("second attempt viewer = %+v", second)
 	}
-	if fsys.openCount(slowPath) != 2 {
-		t.Fatalf("open count after superseding read = %d, want 2", fsys.openCount(slowPath))
+	if fsys.openCount(slowPath) != 3 {
+		t.Fatalf("open count after superseding read = %d, want 3 (preflight + two retries)", fsys.openCount(slowPath))
 	}
 
 	postedBefore := env.sched.postedCount()
@@ -550,7 +570,7 @@ func TestViewerRetryDiscardsLateSupersededAttempt(t *testing.T) {
 	if after == nil || after.Phase != PreviewReady || after.Kind != PreviewText || after.Name != "slow.txt" || after.Text != string(newData) {
 		t.Fatalf("late superseded attempt overwrote newer result: %+v", after)
 	}
-	if fsys.openCount(slowPath) != 2 {
+	if fsys.openCount(slowPath) != 3 {
 		t.Fatalf("late attempt reopened file: count=%d", fsys.openCount(slowPath))
 	}
 	if !fsys.allReadersClosed() {
@@ -558,6 +578,9 @@ func TestViewerRetryDiscardsLateSupersededAttempt(t *testing.T) {
 	}
 	if a.Banner.Peek() != nil {
 		t.Fatalf("superseded attempt raised banner: %#v", a.Banner.Peek())
+	}
+	if a.Notice.Peek() != nil {
+		t.Fatalf("superseded attempt raised notice: %#v", a.Notice.Peek())
 	}
 	if got := a.Viewers(); len(got) != 1 || got[0] != v {
 		t.Fatalf("Viewers() = %v, want only the original viewer", got)
@@ -569,15 +592,31 @@ func TestReconnectDoesNotAdmitOldViewerResult(t *testing.T) {
 	mod := time.Date(2026, 10, 7, 8, 0, 0, 0, time.UTC)
 	slowPath := home + "/slow.txt"
 	freshPath := home + "/fresh.txt"
+	initialSlow := []byte("INITIAL_SLOW_RESULT")
 	slowData := []byte("OLD_GENERATION_RESULT")
 	freshData := []byte("fresh result")
 	fsys := newFakeFS(home)
-	fsys.setFile(slowPath, slowData)
+	fsys.setFile(slowPath, initialSlow)
 	fsys.setFile(freshPath, freshData)
 	fsys.setDir(home,
-		fileEntry(slowPath, slowData, mod),
+		fileEntry(slowPath, initialSlow, mod),
 		fileEntry(freshPath, freshData, mod),
 	)
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+
+	// A text viewer is materialized by the preflight; the blocked read below
+	// is a Retry of that already-existing viewer, so there is a Viewer to close
+	// when the connection drops.
+	old := env.activateViewer(slowPath)
+	initial := env.waitViewer("initial slow viewer before retry", old, PreviewReady)
+	if initial.Text != string(initialSlow) {
+		t.Fatalf("initial slow viewer = %+v", initial)
+	}
+	if fsys.openCount(slowPath) != 1 {
+		t.Fatalf("initial Open(slow.txt) count = %d, want 1 (preflight)", fsys.openCount(slowPath))
+	}
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -588,11 +627,12 @@ func TestReconnectDoesNotAdmitOldViewerResult(t *testing.T) {
 		<-release // survive cancellation so only generation/closed guards can reject it
 		return readAtBytes(r.data, p, off)
 	})
-	env := newTestEnv(t, fsys)
-	a := env.app
-	env.connectOK()
 
-	old := env.activateViewer(slowPath)
+	// The viewer's Retry is now the old-generation attempt: its read gets the
+	// renamed slowData content (the fixture data did not change; the hook
+	// returns the same length), and it blocks until released below.
+	fsys.setFile(slowPath, slowData)
+	old.Retry()
 	waitClosed(t, entered, "old-generation viewer read entered")
 	if p := old.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "slow.txt" {
 		t.Fatalf("old viewer while blocked = %+v", p)
@@ -645,7 +685,10 @@ func TestReconnectDoesNotAdmitOldViewerResult(t *testing.T) {
 	if a.Banner.Peek() != nil {
 		t.Fatalf("late old result raised a banner: %#v", a.Banner.Peek())
 	}
-	if fsys.openCount(slowPath) != 1 || fsys.openCount(freshPath) != 1 {
+	if a.Notice.Peek() != nil {
+		t.Fatalf("late old result raised a notice: %#v", a.Notice.Peek())
+	}
+	if fsys.openCount(slowPath) != 2 || fsys.openCount(freshPath) != 1 {
 		t.Fatalf("unexpected opens slow=%d fresh=%d", fsys.openCount(slowPath), fsys.openCount(freshPath))
 	}
 	if got := a.Viewers(); len(got) != 1 || got[0] != fresh {

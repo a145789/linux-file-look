@@ -30,6 +30,14 @@ func newPreviewTestApp(t *testing.T) *app.App {
 
 func newPreviewTestAppWithFS(t *testing.T) (*app.App, *shellTestFS) {
 	t.Helper()
+	a, fs, _ := newPreviewTestAppWithFSDrain(t)
+	return a, fs
+}
+
+// newPreviewTestAppWithFSDrain also returns the manual dispatcher's drain for
+// tests that open an asynchronous text preview before mounting a Tester.
+func newPreviewTestAppWithFSDrain(t *testing.T) (*app.App, *shellTestFS, func()) {
+	t.Helper()
 	fs := shellTestNewFS()
 	dir := t.TempDir()
 	a, err := app.New(app.Options{
@@ -82,7 +90,7 @@ func newPreviewTestAppWithFS(t *testing.T) (*app.App, *shellTestFS) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Cleanup(a.Shutdown)
-	return a, fs
+	return a, fs, drain
 }
 
 func previewTestEntry(name string) remote.Entry {
@@ -91,16 +99,16 @@ func previewTestEntry(name string) remote.Entry {
 	}
 }
 
-// previewTestViewer opens a viewer for an ordinary file with no in-app
-// previewer. Opening it publishes its unsupported model synchronously and
-// starts no background read, so tests may then publish any model they need on
-// the viewer's own Preview signal.
+// previewTestViewer opens a viewer through a synchronous video candidate and
+// resets its model to idle. This gives UI tests a registered viewer without a
+// background read or player, so they may publish any preview model they need.
 func previewTestViewer(t *testing.T, a *app.App) *app.Viewer {
 	t.Helper()
-	v := a.OpenViewer(previewTestEntry("archive.bin"))
+	v := a.OpenViewer(previewTestEntry("archive.mp4"))
 	if v == nil {
 		t.Fatalf("OpenViewer returned nil on a connected app")
 	}
+	v.Preview.Set(previewIdleModel("选择一个文件以预览"))
 	return v
 }
 
@@ -1808,7 +1816,7 @@ func previewPump(t *testing.T, tt *mgo.Tester, what string, cond func() bool) {
 // the app, and the loaded text is read-only and copyable. Closing the viewer
 // root closes the viewer and runs the manager's onClosed hook.
 func TestPreviewViewerLoadsTextFromFakeFSAndRetries(t *testing.T) {
-	a, fs := newPreviewTestAppWithFS(t)
+	a, fs, drain := newPreviewTestAppWithFSDrain(t)
 	var hookClosed []*app.Viewer
 	a.SetViewerHooks(nil, func(v *app.Viewer) { hookClosed = append(hookClosed, v) })
 
@@ -1818,23 +1826,27 @@ func TestPreviewViewerLoadsTextFromFakeFSAndRetries(t *testing.T) {
 		Mode: 0o644, Type: "file",
 	}
 	onClosedCalls := 0
-	var v *app.Viewer
+	// The text candidate is sniffed before any viewer exists. Drain the manual
+	// dispatcher until the accepted error-state viewer is materialized.
+	v := a.OpenViewer(entry)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		drain()
+		v = a.ViewerForPath(entry.Path)
+		if v != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("text preflight did not materialize a viewer")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	tt := mgo.NewTester(func() {
 		ctx := mgo.Current()
 		a.Attach(ctx.Post, ctx.After)
-		// Open the viewer inside the mounted window so the read it starts is
-		// dispatched through this Tester's queue, as in the real app.
-		v = a.OpenViewer(entry)
-		if v == nil {
-			t.Errorf("OpenViewer returned nil for a connected app")
-			return
-		}
 		viewerRootFor(a, v, func() { onClosedCalls++ })()
 	}, 420, 360)
 	t.Cleanup(tt.Close)
-	if v == nil {
-		t.Fatalf("viewer was not opened")
-	}
 
 	previewPump(t, tt, "missing file error", func() bool {
 		p := v.Preview.Peek()
@@ -1923,23 +1935,21 @@ func TestPreviewViewerLoadsTextFromFakeFSAndRetries(t *testing.T) {
 // viewerRootFor with a nil onClosed still closes its viewer cleanly.
 func TestPreviewViewerRootWithoutOnClosed(t *testing.T) {
 	a := newPreviewTestApp(t)
-	entry := previewTestEntry("other.bin")
-	v := a.OpenViewer(entry)
-	if v == nil {
-		t.Fatalf("OpenViewer returned nil")
-	}
+	v := previewTestViewer(t, a)
+	path := v.Entry().Path
 	root := viewerRootFor(a, v, nil)
 	tt := mgo.NewTester(func() {
 		ctx := mgo.Current()
 		a.Attach(ctx.Post, ctx.After)
 		root()
 	}, 420, 360)
+	t.Cleanup(tt.Close)
 	tt.Frame()
-	if !tt.HasExactText("other.bin") || !tt.HasExactText("不支持预览此类型") {
-		t.Errorf("unsupported viewer content missing; texts=%q", tt.Texts())
+	if !tt.HasExactText("预览") || !tt.HasExactText("选择一个文件以预览") {
+		t.Errorf("neutral viewer content missing; texts=%q", tt.Texts())
 	}
 	tt.Close()
-	if a.ViewerForPath(entry.Path) != nil || len(a.Viewers()) != 0 {
+	if a.ViewerForPath(path) != nil || len(a.Viewers()) != 0 {
 		t.Errorf("viewer still registered after close: %v", a.Viewers())
 	}
 }

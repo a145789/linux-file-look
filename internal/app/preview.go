@@ -91,24 +91,33 @@ func (a *App) SetViewerHooks(opened func(v *Viewer, created bool), closed func(v
 	a.viewerClosed = closed
 }
 
-// OpenViewer opens (or focuses, when already open) the viewer for entry. It
-// returns nil while disconnected. Binary types open a viewer showing the
-// unsupported state with a download action.
+// OpenViewer is the direct entry point for opening a preview. An already open
+// viewer is focused and returned immediately; image and video candidates open
+// a viewer synchronously. Text candidates are sniffed first on a background
+// read, so for them OpenViewer returns nil until the viewer is created and
+// announced through the viewer-opened hook. Known-binary or sniffed-binary
+// files never create a viewer; they publish an informational Notice instead.
+// It returns nil while disconnected or after Shutdown.
 func (a *App) OpenViewer(entry remote.Entry) *Viewer {
-	return a.openViewer(entry, isOrdinaryFile(entry))
+	v, _ := a.requestPreview(entry, isOrdinaryFile(entry), "", nil, nil)
+	return v
 }
 
-func (a *App) openViewer(entry remote.Entry, ordinary bool) *Viewer {
-	if a.closed || a.Phase.Peek() != PhaseConnected || entry.Path == "" {
-		return nil
-	}
-	if existing := a.viewerByPath[entry.Path]; existing != nil && !existing.closed {
-		a.logf("viewer focus existing id=%s path=%q", existing.ID, entry.Path)
+// focusViewer announces that an existing viewer should be focused and returns it.
+func (a *App) focusViewer(existing *Viewer) *Viewer {
+	if existing != nil && !existing.closed {
+		a.logf("viewer focus existing id=%s path=%q", existing.ID, existing.entry.Path)
 		if hook := a.viewerOpened; hook != nil {
 			hook(existing, false)
 		}
-		return existing
 	}
+	return existing
+}
+
+// createViewer registers a fresh idle viewer without starting a read or
+// announcing a window. Callers fill its preview first and then call the
+// viewer-opened hook.
+func (a *App) createViewer(entry remote.Entry, ordinary bool) *Viewer {
 	a.viewerSeq++
 	v := &Viewer{
 		app:      a,
@@ -120,6 +129,14 @@ func (a *App) openViewer(entry remote.Entry, ordinary bool) *Viewer {
 	}
 	a.viewers[v.ID] = v
 	a.viewerByPath[entry.Path] = v
+	return v
+}
+
+// openImmediateViewer creates and announces a viewer for a type that needs no
+// content preflight (image or video). Text viewers are materialized from a
+// completed preflight instead.
+func (a *App) openImmediateViewer(entry remote.Entry, ordinary bool) *Viewer {
+	v := a.createViewer(entry, ordinary)
 	v.reload(false)
 	if hook := a.viewerOpened; hook != nil {
 		hook(v, true)

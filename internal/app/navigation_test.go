@@ -371,11 +371,7 @@ func (c *refreshCase) waitReady(desc string) {
 func TestRefreshKeepsSelectionIntersectionWithoutDrivingViewers(t *testing.T) {
 	t.Run("single ordinary file kept and existing viewer stays on its own snapshot", func(t *testing.T) {
 		c := newRefreshCase(t)
-		c.a.ActivateEntry(c.env.entryAt(c.aPath))
-		v := c.a.ViewerForPath(c.aPath)
-		if v == nil {
-			t.Fatal("activating a.txt did not open a viewer")
-		}
+		v := c.env.activateViewer(c.aPath)
 		m := c.env.waitViewer("initial a viewer", v, PreviewReady)
 		if m.Text != "alpha" || m.Name != "a.txt" {
 			t.Fatalf("initial viewer = %+v", m)
@@ -436,11 +432,7 @@ func TestRefreshKeepsSelectionIntersectionWithoutDrivingViewers(t *testing.T) {
 
 	t.Run("multiple selected files survive without opening viewers", func(t *testing.T) {
 		c := newRefreshCase(t)
-		c.a.ActivateEntry(c.env.entryAt(c.aPath))
-		v := c.a.ViewerForPath(c.aPath)
-		if v == nil {
-			t.Fatal("activating a.txt did not open a viewer")
-		}
+		v := c.env.activateViewer(c.aPath)
 		c.env.waitViewer("initial viewer", v, PreviewReady)
 		c.a.Selected.Replace(c.aPath, c.bPath)
 		c.a.SelectionChanged([]string{c.bPath, c.aPath})
@@ -485,11 +477,7 @@ func TestRefreshKeepsSelectionIntersectionWithoutDrivingViewers(t *testing.T) {
 
 	t.Run("vanished selection is pruned and open viewer is left alone", func(t *testing.T) {
 		c := newRefreshCase(t)
-		c.a.ActivateEntry(c.env.entryAt(c.aPath))
-		v := c.a.ViewerForPath(c.aPath)
-		if v == nil {
-			t.Fatal("activating a.txt did not open a viewer")
-		}
+		v := c.env.activateViewer(c.aPath)
 		c.env.waitViewer("initial viewer", v, PreviewReady)
 		opensBefore := c.fsys.openCount(c.aPath)
 		c.fsys.setDir(c.home,
@@ -683,14 +671,15 @@ func TestActivateEntryDirectoryFileAndSpecial(t *testing.T) {
 	env.connectOK()
 
 	a.ActivateEntry(env.entryAt(notePath))
+	if got := a.ViewerForPath(notePath); got != nil {
+		t.Fatalf("text activation created a viewer before preflight completed: %+v", got)
+	}
+	env.pumpUntil("text preflight opened the note viewer", func() bool { return a.ViewerForPath(notePath) != nil })
 	noteViewer := a.ViewerForPath(notePath)
-	if noteViewer == nil {
-		t.Fatal("ordinary file activation did not open a viewer")
+	m := noteViewer.Preview.Peek()
+	if m == nil || m.Phase != PreviewReady || m.Kind != PreviewText {
+		t.Fatalf("activated note viewer = %+v, want ready text from its preflight", m)
 	}
-	if p := noteViewer.Preview.Peek(); p == nil || p.Phase != PreviewLoading {
-		t.Fatalf("ordinary file activation viewer phase = %v, want immediate loading (no debounce)", p)
-	}
-	m := env.waitViewer("activated regular file", noteViewer, PreviewReady)
 	if m.Name != "note.txt" || m.Kind != PreviewText || m.Text != "hello note" || !m.CanDownload || !noteViewer.CanDownload() {
 		t.Fatalf("activated file viewer = %+v CanDownload=%v", m, noteViewer.CanDownload())
 	}
@@ -698,7 +687,7 @@ func TestActivateEntryDirectoryFileAndSpecial(t *testing.T) {
 		t.Fatalf("activated file selection = %v, want [%s]", got, notePath)
 	}
 	if env.sched.activeTimers() != 0 {
-		t.Fatal("ordinary file activation used a timer instead of opening immediately")
+		t.Fatal("ordinary file preflight used a debounce timer")
 	}
 
 	docsEntry := env.entryAt(docs)

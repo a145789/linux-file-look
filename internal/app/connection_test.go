@@ -1421,22 +1421,19 @@ func TestListTransportErrorCancelsWorkAndReconnectResumesDirectory(t *testing.T)
 		t.Fatal("Download state missing while download is blocked")
 	}
 
-	// Open a viewer for another file while the download is still blocked.
+	// Start a text preview preflight for another file while the download is
+	// still blocked. The viewer is not created until the sniff read settles.
 	notesEntry, ok := findEntry(a.Entries.Peek(), notesPath)
 	if !ok {
 		t.Fatalf("notes entry missing from listing: %+v", a.Entries.Peek())
 	}
 	a.ActivateEntry(notesEntry)
-	notesViewer := a.ViewerForPath(notesPath)
-	if notesViewer == nil {
-		t.Fatal("ActivateEntry(notes.txt) did not open a viewer")
-	}
 	waitClosed(t, previewEntered, "blocking viewer read")
-	if m := notesViewer.Preview.Peek(); m == nil || m.Phase != PreviewLoading || m.Name != "notes.txt" {
-		t.Fatalf("viewer while blocked = %#v, want loading notes.txt", m)
+	if got := a.ViewerForPath(notesPath); got != nil {
+		t.Fatalf("text preflight created a viewer before its read finished: %+v", got)
 	}
-	if !notesViewer.CanDownload() {
-		t.Fatal("notes viewer should allow downloading its ordinary file")
+	if a.Notice.Peek() != nil {
+		t.Fatalf("pending preflight emitted a notice before reading: %#v", a.Notice.Peek())
 	}
 	if a.Download.Peek() == nil {
 		t.Fatal("opening a viewer cleared the active download")
@@ -1464,8 +1461,8 @@ func TestListTransportErrorCancelsWorkAndReconnectResumesDirectory(t *testing.T)
 	if a.CanBack.Peek() || a.CanForward.Peek() {
 		t.Fatal("history flags remain set after disconnect")
 	}
-	if a.Download.Peek() != nil || len(a.Viewers()) != 0 || a.ViewerForPath(notesPath) != nil || !notesViewer.closed || notesViewer.token != "" {
-		t.Fatalf("in-flight tasks not cleared: download=%#v viewers=%v closed=%v token=%q", a.Download.Peek(), a.Viewers(), notesViewer.closed, notesViewer.token)
+	if a.Download.Peek() != nil || len(a.Viewers()) != 0 || a.ViewerForPath(notesPath) != nil || a.Notice.Peek() != nil {
+		t.Fatalf("in-flight tasks not cleared: download=%#v viewers=%v notices=%#v", a.Download.Peek(), a.Viewers(), a.Notice.Peek())
 	}
 	if pathExists(part) {
 		t.Fatal("partial download file remains after transport disconnect")
@@ -1511,8 +1508,8 @@ func TestListTransportErrorCancelsWorkAndReconnectResumesDirectory(t *testing.T)
 	if a.Banner.Peek() != nil || a.RetryAvailable.Peek() || a.Dropped.Peek() || a.CanBack.Peek() || a.CanForward.Peek() {
 		t.Fatalf("state after reconnect banner=%#v retry=%v dropped=%v back=%v forward=%v", a.Banner.Peek(), a.RetryAvailable.Peek(), a.Dropped.Peek(), a.CanBack.Peek(), a.CanForward.Peek())
 	}
-	if a.Download.Peek() != nil || len(a.Viewers()) != 0 || a.ViewerForPath(notesPath) != nil || a.Selected.PeekLen() != 0 {
-		t.Fatalf("reconnect auto-restored transient work: download=%#v viewers=%v selected=%d", a.Download.Peek(), a.Viewers(), a.Selected.PeekLen())
+	if a.Download.Peek() != nil || len(a.Viewers()) != 0 || a.ViewerForPath(notesPath) != nil || a.Selected.PeekLen() != 0 || a.Notice.Peek() != nil {
+		t.Fatalf("reconnect auto-restored transient work: download=%#v viewers=%v selected=%d notices=%#v", a.Download.Peek(), a.Viewers(), a.Selected.PeekLen(), a.Notice.Peek())
 	}
 	if got := fsys.openCount(bigPath); got != 1 {
 		t.Fatalf("download file opened %d times, want 1 (no automatic replay)", got)

@@ -17,7 +17,7 @@ func TestNotifyPublishesNumberedImmutableSnapshots(t *testing.T) {
 	a.Notify(NoticeKind("unknown"), "", "no title")
 	a.Notify(NoticeKind("unknown"), "一", "")
 	first := a.Notice.Peek()
-	if first == nil || first.Seq != 1 || first.Kind != NoticeInfo || first.Title != "一" || first.Description != "" {
+	if first == nil || first.Seq != 1 || first.Kind != NoticeInfo || first.Title != "一" || first.Description != "" || first.WindowID != "" {
 		t.Fatalf("first Notice = %#v, want seq 1 normalized to info", first)
 	}
 	if a.Banner.Peek() != nil {
