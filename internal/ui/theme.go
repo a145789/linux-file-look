@@ -115,4 +115,5 @@ var (
 	colVideoStage       = s.Hex("#111111")
 	colVideoStageBorder = s.LightDark(s.Hex("#D9D9D9"), s.Hex("#333333"))
 	colWhite            = s.Hex("#FFFFFF")
+	colTabActive        = s.LightDark(s.Hex("#FBFBFB"), s.Hex("#2D2D2D"))
 )

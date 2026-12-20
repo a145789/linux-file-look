@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"linux-file-look/internal/preview"
 	"linux-file-look/internal/remote"
 )
 
@@ -18,112 +19,216 @@ func isOrdinaryFile(entry remote.Entry) bool {
 	return !entry.IsDir && !entry.IsSymlink && (entry.Mode == 0 || entry.Mode.IsRegular())
 }
 
+// IsPreviewableEntry reports whether an entry is a regular file that has a
+// chance of being previewed (text, image or video candidates). It is used to
+// decide which entries a multi-selection "preview selected" opens.
+func IsPreviewableEntry(entry remote.Entry) bool {
+	if !isOrdinaryFile(entry) {
+		return false
+	}
+	return preview.Classify(entry.Name) != preview.KindOther
+}
+
+// --- Legacy single-tab App methods -----------------------------------------
+//
+// These operate on the primary tab so existing callers and tests that think
+// in terms of "the" directory keep working. The multi-tab UI calls the
+// BrowserTab methods directly.
+
+func (a *App) NavigateTo(target string) {
+	if t := a.primaryTab(); t != nil {
+		t.NavigateTo(target)
+	}
+}
+
+func (a *App) OpenAddress(raw string) error {
+	t := a.primaryTab()
+	if t == nil {
+		return errors.New("当前未连接")
+	}
+	return t.OpenAddress(raw)
+}
+
+func (a *App) Back() {
+	if t := a.primaryTab(); t != nil {
+		t.Back()
+	}
+}
+
+func (a *App) Forward() {
+	if t := a.primaryTab(); t != nil {
+		t.Forward()
+	}
+}
+
+func (a *App) Up() {
+	if t := a.primaryTab(); t != nil {
+		t.Up()
+	}
+}
+
+func (a *App) Refresh() {
+	if t := a.primaryTab(); t != nil {
+		t.Refresh()
+	}
+}
+
+func (a *App) GoHome() {
+	if t := a.primaryTab(); t != nil {
+		t.GoHome()
+	}
+}
+
+func (a *App) GoRoot() {
+	if t := a.primaryTab(); t != nil {
+		t.GoRoot()
+	}
+}
+
+func (a *App) SelectionChanged(keys []string) {
+	if t := a.primaryTab(); t != nil {
+		t.SyncSelection(keys)
+	}
+}
+
+func (a *App) ActivateEntry(entry remote.Entry) {
+	if t := a.primaryTab(); t != nil {
+		t.ActivateEntry(entry)
+	}
+}
+
+// OpenPreviewEntries opens an independent viewer window for every previewable
+// file in entries. Unsupported, directory and symlink entries are skipped.
+// Returning the viewers lets the caller (and tests) see what was opened.
+func (a *App) OpenPreviewEntries(entries []remote.Entry) []*Viewer {
+	var out []*Viewer
+	for _, entry := range entries {
+		if !IsPreviewableEntry(entry) {
+			continue
+		}
+		if v := a.openViewer(entry, true); v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// --- BrowserTab navigation -------------------------------------------------
+
 // NavigateTo enters a new directory (or retries a failed target). A new
 // navigation clears the forward stack; the previous target stays in the back
 // stack even when the new directory fails to load.
-func (a *App) NavigateTo(target string) {
-	if a.Phase.Peek() != PhaseConnected {
+func (t *BrowserTab) NavigateTo(target string) {
+	a := t.app
+	if a.closed || t.closed || a.Phase.Peek() != PhaseConnected {
 		return
 	}
 	cleaned := path.Clean(target)
 	if !strings.HasPrefix(cleaned, "/") {
 		return
 	}
-	current := a.CurrentPath.Peek()
+	current := t.CurrentPath.Peek()
 	if cleaned == current && current != "" {
-		a.Refresh()
+		t.Refresh()
 		return
 	}
 	if current != "" {
-		a.back = append(a.back, current)
+		t.back = append(t.back, current)
 	}
-	a.forward = nil
-	a.CurrentPath.Set(cleaned)
-	a.updateHistorySignals()
-	a.startLoad(a.gen, cleaned, false)
+	t.forward = nil
+	t.CurrentPath.Set(cleaned)
+	t.updateHistorySignals()
+	t.startLoad(a.gen, cleaned, false)
 }
 
 // OpenAddress validates and submits text from the editable address bar.
-func (a *App) OpenAddress(raw string) error {
-	if a.Phase.Peek() != PhaseConnected {
+func (t *BrowserTab) OpenAddress(raw string) error {
+	a := t.app
+	if a.closed || a.Phase.Peek() != PhaseConnected {
 		return errors.New("当前未连接")
 	}
 	target, err := NormalizeRemotePath(raw)
 	if err != nil {
 		return err
 	}
-	a.NavigateTo(target)
+	t.NavigateTo(target)
 	return nil
 }
 
-// Back returns to the previous entry in this connection session.
-func (a *App) Back() {
-	if a.Phase.Peek() != PhaseConnected || len(a.back) == 0 {
+// Back returns to the previous entry in this tab's history.
+func (t *BrowserTab) Back() {
+	a := t.app
+	if a.closed || a.Phase.Peek() != PhaseConnected || len(t.back) == 0 {
 		return
 	}
-	prev := a.back[len(a.back)-1]
-	a.back = a.back[:len(a.back)-1]
-	a.forward = append(a.forward, a.CurrentPath.Peek())
-	a.CurrentPath.Set(prev)
-	a.updateHistorySignals()
-	a.startLoad(a.gen, prev, false)
+	prev := t.back[len(t.back)-1]
+	t.back = t.back[:len(t.back)-1]
+	t.forward = append(t.forward, t.CurrentPath.Peek())
+	t.CurrentPath.Set(prev)
+	t.updateHistorySignals()
+	t.startLoad(a.gen, prev, false)
 }
 
-// Forward moves to the next entry in this connection session.
-func (a *App) Forward() {
-	if a.Phase.Peek() != PhaseConnected || len(a.forward) == 0 {
+// Forward moves to the next entry in this tab's forward history.
+func (t *BrowserTab) Forward() {
+	a := t.app
+	if a.closed || a.Phase.Peek() != PhaseConnected || len(t.forward) == 0 {
 		return
 	}
-	next := a.forward[len(a.forward)-1]
-	a.forward = a.forward[:len(a.forward)-1]
-	a.back = append(a.back, a.CurrentPath.Peek())
-	a.CurrentPath.Set(next)
-	a.updateHistorySignals()
-	a.startLoad(a.gen, next, false)
+	next := t.forward[len(t.forward)-1]
+	t.forward = t.forward[:len(t.forward)-1]
+	t.back = append(t.back, t.CurrentPath.Peek())
+	t.CurrentPath.Set(next)
+	t.updateHistorySignals()
+	t.startLoad(a.gen, next, false)
 }
 
 // Up navigates to the parent directory. At "/" it does nothing.
-func (a *App) Up() {
-	if a.Phase.Peek() != PhaseConnected {
+func (t *BrowserTab) Up() {
+	a := t.app
+	if a.closed || a.Phase.Peek() != PhaseConnected {
 		return
 	}
-	current := a.CurrentPath.Peek()
+	current := t.CurrentPath.Peek()
 	if current == "" || current == "/" {
 		return
 	}
-	a.NavigateTo(RemoteParent(current))
+	t.NavigateTo(RemoteParent(current))
 }
 
-// Refresh reloads the current directory in place, keeping history intact.
-func (a *App) Refresh() {
-	if a.Phase.Peek() != PhaseConnected {
+// Refresh reloads this tab's current directory in place, keeping history.
+func (t *BrowserTab) Refresh() {
+	a := t.app
+	if a.closed || a.Phase.Peek() != PhaseConnected {
 		return
 	}
-	current := a.CurrentPath.Peek()
+	current := t.CurrentPath.Peek()
 	if current == "" {
 		return
 	}
-	a.startLoad(a.gen, current, true)
+	t.startLoad(a.gen, current, true)
 }
 
-// GoHome navigates to the remote home directory.
-func (a *App) GoHome() {
-	if a.Phase.Peek() != PhaseConnected {
+// GoHome navigates this tab to the remote home directory.
+func (t *BrowserTab) GoHome() {
+	a := t.app
+	if a.closed || a.Phase.Peek() != PhaseConnected {
 		return
 	}
 	home := a.HomePath.Peek()
 	if home == "" {
 		home = "/"
 	}
-	a.NavigateTo(home)
+	t.NavigateTo(home)
 }
 
-// GoRoot navigates to the remote root.
-func (a *App) GoRoot() {
-	if a.Phase.Peek() != PhaseConnected {
+// GoRoot navigates this tab to the remote root.
+func (t *BrowserTab) GoRoot() {
+	a := t.app
+	if a.closed || a.Phase.Peek() != PhaseConnected {
 		return
 	}
-	a.NavigateTo("/")
+	t.NavigateTo("/")
 }
 
 func friendlyPathError(err error) string {
@@ -137,8 +242,9 @@ func friendlyPathError(err error) string {
 	}
 }
 
-func (a *App) startLoad(gen uint64, target string, refresh bool) {
-	if a.closed || gen != a.gen || a.Phase.Peek() != PhaseConnected {
+func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
+	a := t.app
+	if a.closed || t.closed || gen != a.gen || a.Phase.Peek() != PhaseConnected {
 		return
 	}
 	fs := a.sessionFS
@@ -146,37 +252,36 @@ func (a *App) startLoad(gen uint64, target string, refresh bool) {
 		a.handleTransportError(gen, remote.Wrap(remote.KindDisconnected, "list", errors.New("no session")))
 		return
 	}
-	if a.navCancel != nil {
-		a.navCancel()
-		a.navCancel = nil
+	if t.navCancel != nil {
+		t.navCancel()
+		t.navCancel = nil
 	}
-	a.navReq++
-	req := a.navReq
-	a.cancelActivation()
-	a.clearPreview()
+	t.navReq++
+	req := t.navReq
+	t.cancelActivation()
+	t.lastPath = target
 	if !refresh {
-		a.Selected.Clear()
-		a.lastSelection = nil
-		a.allEntries = nil
+		t.Selected.Clear()
+		t.setLastSelection(nil)
+		t.allEntries = nil
 	}
-	a.Entries.Set([]remote.Entry{})
-	a.NavPhase.Set(NavLoading)
-	a.NavError.Set("")
+	t.Entries.Set([]remote.Entry{})
+	t.NavPhase.Set(NavLoading)
+	t.NavError.Set("")
+	a.logf("tab list start tab=%s path=%q refresh=%t", t.ID, target, refresh)
 
 	ctx, cancel := context.WithCancel(a.connCtx)
-	a.navCancel = cancel
-	a.logf("list start path=%q refresh=%t", target, refresh)
-
+	t.navCancel = cancel
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
 		entries, err := fs.List(ctx, target)
 		cancel()
 		a.dispatch(func() {
-			if a.closed || gen != a.gen || req != a.navReq || a.Phase.Peek() != PhaseConnected {
+			if a.closed || t.closed || gen != a.gen || req != t.navReq || a.Phase.Peek() != PhaseConnected {
 				return
 			}
-			a.navCancel = nil
+			t.navCancel = nil
 			if err != nil {
 				if errors.Is(err, context.Canceled) || remote.IsCanceled(err) {
 					return
@@ -185,13 +290,13 @@ func (a *App) startLoad(gen uint64, target string, refresh bool) {
 					a.handleTransportError(gen, err)
 					return
 				}
-				a.allEntries = nil
-				a.Entries.Set([]remote.Entry{})
-				a.Selected.Clear()
-				a.lastSelection = nil
-				a.NavPhase.Set(NavError)
-				a.NavError.Set(friendlyPathError(err))
-				a.logf("list failed path=%q err=%v", target, err)
+				t.allEntries = nil
+				t.Entries.Set([]remote.Entry{})
+				t.Selected.Clear()
+				t.setLastSelection(nil)
+				t.NavPhase.Set(NavError)
+				t.NavError.Set(friendlyPathError(err))
+				a.logf("tab list failed tab=%s path=%q err=%v", t.ID, target, err)
 				return
 			}
 			for i := range entries {
@@ -202,14 +307,14 @@ func (a *App) startLoad(gen uint64, target string, refresh bool) {
 					entries[i].Path = path.Join(target, entries[i].Name)
 				}
 			}
-			a.allEntries = entries
+			t.allEntries = entries
 			visible := FilterHidden(entries, a.ShowHidden.Peek())
-			a.Entries.Set(visible)
-			a.NavPhase.Set(NavReady)
-			a.NavError.Set("")
+			t.Entries.Set(visible)
+			t.NavPhase.Set(NavReady)
+			t.NavError.Set("")
 
 			if refresh {
-				oldKeys := sortedKeys(a.Selected.PeekKeys())
+				oldKeys := sortedKeys(t.Selected.PeekKeys())
 				visibleSet := make(map[string]struct{}, len(visible))
 				for _, entry := range visible {
 					visibleSet[entry.Path] = struct{}{}
@@ -220,63 +325,36 @@ func (a *App) startLoad(gen uint64, target string, refresh bool) {
 						kept = append(kept, key)
 					}
 				}
-				a.Selected.Replace(kept...)
-				a.lastSelection = kept
-				if len(kept) == 1 {
-					if entry, ok := findEntry(visible, kept[0]); ok && isOrdinaryFile(entry) {
-						a.schedulePreview(entry)
-					}
-				}
+				t.Selected.Replace(kept...)
+				t.setLastSelection(kept)
 			} else {
-				a.Selected.Clear()
-				a.lastSelection = nil
+				t.Selected.Clear()
+				t.setLastSelection(nil)
 			}
-			a.logf("list done path=%q entries=%d visible=%d", target, len(entries), len(visible))
+			a.logf("tab list done tab=%s path=%q entries=%d visible=%d", t.ID, target, len(entries), len(visible))
 		})
 	}()
 }
 
-// SelectionChanged mirrors the table's selected paths into the app. The UI
-// watches its table selection set and calls this on the main thread.
-func (a *App) SelectionChanged(keys []string) {
-	if a.closed {
+// SyncSelection mirrors the file table's selected paths into this tab. The
+// tab's Selected set stays the source of truth; this only records the
+// normalized snapshot used to ignore redundant callbacks.
+func (t *BrowserTab) SyncSelection(keys []string) {
+	a := t.app
+	if a.closed || t.closed {
 		return
 	}
 	normalized := sortedKeys(keys)
-	if slices.Equal(normalized, a.lastSelection) {
+	if slices.Equal(normalized, t.lastSelection) {
 		return
 	}
-	a.lastSelection = normalized
-	a.logf("selection changed count=%d", len(normalized))
-	a.reconcilePreviewForSelection()
+	t.setLastSelection(normalized)
+	a.logf("tab selection changed tab=%s count=%d", t.ID, len(normalized))
 }
 
-// SelectedPaths returns the selected remote absolute paths in deterministic
-// order, for the Copy Remote Path command.
-func (a *App) SelectedPaths() []string {
-	return sortedKeys(a.Selected.PeekKeys())
-}
-
-// reconcilePreviewForSelection cancels any current preview, stops the video and
-// then schedules a debounced preview only for exactly one ordinary file.
-func (a *App) reconcilePreviewForSelection() {
-	a.cancelActivation()
-	a.clearPreview()
-	if a.closed || !a.PreviewVisible.Peek() || a.Phase.Peek() != PhaseConnected || a.NavPhase.Peek() != NavReady {
-		return
-	}
-	if len(a.lastSelection) != 1 {
-		return
-	}
-	entry, ok := findEntry(a.Entries.Peek(), a.lastSelection[0])
-	if !ok || !isOrdinaryFile(entry) {
-		return
-	}
-	a.schedulePreview(entry)
-}
-
-// SetShowHidden toggles dotfile visibility and persists the preference. When
-// turning it off, selected hidden entries are removed and their preview stops.
+// SetShowHidden toggles dotfile visibility, persists the preference and
+// refilters every tab's loaded entries. When turning it off, selected hidden
+// entries are removed from each tab's selection.
 func (a *App) SetShowHidden(show bool) {
 	if a.closed || a.ShowHidden.Peek() == show {
 		return
@@ -287,13 +365,22 @@ func (a *App) SetShowHidden(show bool) {
 	if a.Phase.Peek() != PhaseConnected {
 		return
 	}
-	a.Entries.Set(FilterHidden(a.allEntries, show))
+	for _, w := range a.windows {
+		for _, t := range w.Tabs.Peek() {
+			t.applyHiddenFilter(show)
+		}
+	}
+}
+
+func (t *BrowserTab) applyHiddenFilter(show bool) {
+	visible := FilterHidden(t.allEntries, show)
+	t.Entries.Set(visible)
 	if show {
 		return
 	}
-	oldKeys := sortedKeys(a.Selected.PeekKeys())
-	visibleSet := make(map[string]struct{})
-	for _, entry := range FilterHidden(a.allEntries, false) {
+	oldKeys := sortedKeys(t.Selected.PeekKeys())
+	visibleSet := make(map[string]struct{}, len(visible))
+	for _, entry := range visible {
 		visibleSet[entry.Path] = struct{}{}
 	}
 	kept := make([]string, 0, len(oldKeys))
@@ -303,96 +390,65 @@ func (a *App) SetShowHidden(show bool) {
 		}
 	}
 	if len(kept) != len(oldKeys) {
-		a.Selected.Replace(kept...)
-		a.lastSelection = kept
-		a.logf("hidden filter removed selection: before=%d after=%d", len(oldKeys), len(kept))
-		a.reconcilePreviewForSelection()
+		t.Selected.Replace(kept...)
+		t.setLastSelection(kept)
+		t.app.logf("tab hidden filter removed selection tab=%s: before=%d after=%d", t.ID, len(oldKeys), len(kept))
 	}
-}
-
-// SetPreviewVisible toggles the preview pane and persists the preference.
-// Hiding it always cancels the preview, revokes the stream and stops sound.
-func (a *App) SetPreviewVisible(visible bool) {
-	if a.closed || a.PreviewVisible.Peek() == visible {
-		return
-	}
-	a.PreviewVisible.Set(visible)
-	a.cfg.PreviewVisible = visible
-	a.savePreference("preview_visible")
-	if !visible {
-		a.cancelActivation()
-		a.clearPreview()
-		return
-	}
-	if a.Phase.Peek() == PhaseConnected && a.NavPhase.Peek() == NavReady {
-		a.reconcilePreviewForSelection()
-	}
-}
-
-// TogglePreviewVisible flips preview pane visibility.
-func (a *App) TogglePreviewVisible() {
-	a.SetPreviewVisible(!a.PreviewVisible.Peek())
 }
 
 // ActivateEntry handles Enter/double-click in the file table. Directories are
-// entered; ordinary files are selected and previewed immediately; symlinks are
+// entered; ordinary files open in an independent viewer window; symlinks are
 // resolved with Stat first.
-func (a *App) ActivateEntry(entry remote.Entry) {
-	if a.closed || a.Phase.Peek() != PhaseConnected || a.NavPhase.Peek() != NavReady {
+func (t *BrowserTab) ActivateEntry(entry remote.Entry) {
+	a := t.app
+	if a.closed || t.closed || a.Phase.Peek() != PhaseConnected || t.NavPhase.Peek() != NavReady {
 		return
 	}
 	if entry.IsDir {
-		a.NavigateTo(entry.Path)
+		t.NavigateTo(entry.Path)
 		return
 	}
 	if entry.IsSymlink {
-		a.activateSymlink(entry)
+		t.activateSymlink(entry)
 		return
 	}
 	if !isOrdinaryFile(entry) {
 		a.setBanner(BannerError, fmt.Sprintf("无法打开“%s”：不是普通文件。", entry.Name), ActionNone)
 		return
 	}
-	a.activateRegularFile(entry)
+	t.activateRegularFile(entry)
 }
 
-func (a *App) cancelActivation() {
-	if a.activateCancel != nil {
-		a.activateCancel()
-		a.activateCancel = nil
-	}
-	a.activateSeq++
+func (t *BrowserTab) activateRegularFile(entry remote.Entry) {
+	a := t.app
+	t.cancelActivation()
+	t.Selected.Replace(entry.Path)
+	t.setLastSelection([]string{entry.Path})
+	a.openViewer(entry, true)
 }
 
-func (a *App) activateRegularFile(entry remote.Entry) {
-	a.cancelActivation()
-	a.Selected.Replace(entry.Path)
-	a.lastSelection = []string{entry.Path}
-	a.clearPreview()
-	a.beginPreview(a.gen, a.previewReq, entry)
-}
-
-func (a *App) activateSymlink(link remote.Entry) {
-	a.cancelActivation()
+func (t *BrowserTab) activateSymlink(link remote.Entry) {
+	a := t.app
+	t.cancelActivation()
 	gen := a.gen
-	seq := a.activateSeq
+	seq := t.activateSeq
 	fs := a.sessionFS
 	if fs == nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(a.connCtx)
-	a.activateCancel = cancel
-	a.logf("follow symlink path=%q", link.Path)
+	t.activateCancel = cancel
+	a.logf("follow symlink tab=%s path=%q", t.ID, link.Path)
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
 		resolved, err := fs.Stat(ctx, link.Path)
 		cancel()
 		a.dispatch(func() {
-			if a.closed || gen != a.gen || seq != a.activateSeq || a.Phase.Peek() != PhaseConnected {
+			if a.closed || t.closed || gen != a.gen || seq != t.activateSeq || a.Phase.Peek() != PhaseConnected {
 				return
 			}
-			a.activateCancel = nil
+			t.activateCancel = nil
 			if err != nil {
 				if errors.Is(err, context.Canceled) || remote.IsCanceled(err) {
 					return
@@ -401,12 +457,12 @@ func (a *App) activateSymlink(link remote.Entry) {
 					a.handleTransportError(gen, err)
 					return
 				}
-				a.logf("symlink stat failed path=%q err=%v", link.Path, err)
+				a.logf("symlink stat failed tab=%s path=%q err=%v", t.ID, link.Path, err)
 				a.setBanner(BannerError, "无法打开“"+link.Name+"”："+friendlyError(err), ActionNone)
 				return
 			}
 			if resolved.IsDir {
-				a.NavigateTo(link.Path)
+				t.NavigateTo(link.Path)
 				return
 			}
 			if resolved.Mode != 0 && !resolved.Mode.IsRegular() {
@@ -418,12 +474,62 @@ func (a *App) activateSymlink(link remote.Entry) {
 			target.Path = link.Path
 			target.IsDir = false
 			target.IsSymlink = true
-			a.Selected.Replace(link.Path)
-			a.lastSelection = []string{link.Path}
-			a.clearPreview()
-			a.beginPreview(gen, a.previewReq, target)
+			t.Selected.Replace(link.Path)
+			t.setLastSelection([]string{link.Path})
+			a.openViewer(target, false)
 		})
 	}()
+}
+
+func (t *BrowserTab) updateHistorySignals() {
+	t.CanBack.Set(len(t.back) > 0)
+	t.CanForward.Set(len(t.forward) > 0)
+}
+
+// resetForDisconnect clears the tab's directory state while remembering its
+// path for a later reconnect.
+func (t *BrowserTab) resetForDisconnect() {
+	if p := t.CurrentPath.Peek(); p != "" {
+		t.lastPath = p
+	}
+	t.cancelWork()
+	t.Selected.Clear()
+	t.setLastSelection(nil)
+	t.allEntries = nil
+	t.Entries.Set([]remote.Entry{})
+	t.CurrentPath.Set("")
+	t.NavPhase.Set(NavIdle)
+	t.NavError.Set("")
+	t.back = nil
+	t.forward = nil
+	t.updateHistorySignals()
+}
+
+// beginConnected resets a tab for a fresh connection generation and loads its
+// starting directory. The legacy primary tab always resumes target; other tabs
+// resume their last path, or the home directory when they never navigated.
+func (t *BrowserTab) beginConnected(gen uint64, target string) {
+	a := t.app
+	t.cancelWork()
+	t.Selected.Clear()
+	t.setLastSelection(nil)
+	t.allEntries = nil
+	t.Entries.Set([]remote.Entry{})
+	t.back = nil
+	t.forward = nil
+	t.updateHistorySignals()
+
+	p := t.lastPath
+	if t == a.legacyTab {
+		p = target
+	} else if p == "" {
+		p = a.HomePath.Peek()
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = target
+	}
+	t.CurrentPath.Set(p)
+	t.startLoad(gen, p, false)
 }
 
 // SaveTableLayout persists the table's column order and widths.

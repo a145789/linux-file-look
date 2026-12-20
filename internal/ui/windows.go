@@ -1,0 +1,333 @@
+package ui
+
+import (
+	"sync"
+
+	mygo "github.com/egoist/mygo"
+	mgo "github.com/egoist/mygo/ui"
+
+	"linux-file-look/internal/app"
+	"linux-file-look/internal/preview"
+)
+
+// windowManager owns the native windows created for an App: one main browser
+// window, detached browser windows, and independent preview viewer windows.
+// It lives beside the root view so handlers deep in the tree can open, focus
+// and close windows without threading a manager through every component.
+//
+// All window creation, focus and close calls happen on the native UI thread.
+// In a ui.Tester (no native window) the manager still tracks viewer/browser
+// registrations only at the app model level and creates no native windows.
+type windowManager struct {
+	a *app.App
+
+	mu       sync.Mutex
+	native   bool
+	browsers map[string]*mygo.Window
+	viewers  map[string]*mygo.Window
+	cascade  int
+}
+
+var windowManagers sync.Map // *app.App -> *windowManager
+
+// managerFor returns the one window manager of an App, creating it (and
+// installing the viewer hooks on the app) on first use.
+func managerFor(a *app.App) *windowManager {
+	if existing, ok := windowManagers.Load(a); ok {
+		return existing.(*windowManager)
+	}
+	m := &windowManager{
+		a:        a,
+		browsers: make(map[string]*mygo.Window),
+		viewers:  make(map[string]*mygo.Window),
+	}
+	actual, loaded := windowManagers.LoadOrStore(a, m)
+	if loaded {
+		return actual.(*windowManager)
+	}
+	a.SetViewerHooks(m.onViewerOpened, m.onViewerClosed)
+	return m
+}
+
+// attachBrowser registers the native window that is currently building the
+// browser root. In a Tester there is no native window, so native creation
+// stays disabled and the model remains inspectable.
+func (m *windowManager) attachBrowser(win *app.BrowserWindow, native *mygo.Window) {
+	if m == nil || native == nil {
+		return
+	}
+	m.mu.Lock()
+	m.native = true
+	m.browsers[win.ID] = native
+	m.mu.Unlock()
+}
+
+func (m *windowManager) browserNative(win *app.BrowserWindow) *mygo.Window {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.browsers[win.ID]
+}
+
+// originLocked returns a screen position near the main window for cascading
+// new windows. Callers hold m.mu.
+func (m *windowManager) originLocked() (int, int) {
+	if main := m.browsers[m.a.MainWindow().ID]; main != nil {
+		b := main.Bounds()
+		return b.X + 48, b.Y + 48
+	}
+	if cur := mygo.CurrentWindow(); cur != nil {
+		x, y := cur.Position()
+		return x + 48, y + 48
+	}
+	return 120, 90
+}
+
+func focusNative(w *mygo.Window) {
+	if w == nil {
+		return
+	}
+	if w.IsMinimized() {
+		w.Restore()
+	}
+	w.Focus()
+}
+
+// openBrowserWindow shows a detached browser window at pos (or cascaded from
+// the main window when pos is nil). It is a no-op without a native window.
+func (m *windowManager) openBrowserWindow(win *app.BrowserWindow, pos *mygo.Point) {
+	if m == nil || win == nil {
+		return
+	}
+	m.mu.Lock()
+	if !m.native {
+		m.mu.Unlock()
+		return
+	}
+	if existing := m.browsers[win.ID]; existing != nil {
+		m.mu.Unlock()
+		focusNative(existing)
+		return
+	}
+	bx, by := m.originLocked()
+	m.cascade++
+	off := 26 * ((m.cascade-1)%6 + 1)
+	m.mu.Unlock()
+
+	opts := mygo.WindowOptions{
+		Title:     "Linux File Look",
+		Width:     1180,
+		Height:    760,
+		MinWidth:  860,
+		MinHeight: 560,
+		Content:   mgo.View(browserRoot(m.a, win, false)),
+	}
+	if pos != nil {
+		opts.Position = pos
+	} else {
+		opts.Position = &mygo.Point{X: bx + off, Y: by + off}
+	}
+	nw := mygo.NewWindow(opts)
+	m.mu.Lock()
+	m.browsers[win.ID] = nw
+	m.mu.Unlock()
+}
+
+// detachTab removes tab from win, creates its detached browser window and
+// shows it at the drop position reported by ui.TabsBase.OnDragMissed. The
+// pointer coordinate is in the source window's content; the new window is
+// placed so its top-left sits near the pointer.
+func (m *windowManager) detachTab(win *app.BrowserWindow, tab *app.BrowserTab, at mgo.Point) {
+	if m == nil || win == nil || tab == nil {
+		return
+	}
+	var pos *mygo.Point
+	if native := m.browserNative(win); native != nil {
+		x, y := native.Position()
+		gx := x + int(at.X) - 64
+		gy := y + int(at.Y) - 16
+		if gx < 0 {
+			gx = 0
+		}
+		if gy < 0 {
+			gy = 0
+		}
+		pos = &mygo.Point{X: gx, Y: gy}
+	}
+	newWin := win.DetachTab(tab)
+	if newWin == nil {
+		return
+	}
+	if win != m.a.MainWindow() && len(win.Tabs.Peek()) == 0 {
+		m.closeBrowserWindow(win)
+	}
+	m.openBrowserWindow(newWin, pos)
+}
+
+// closeTab removes a tab from win. The main window replaces its last tab with
+// a fresh one inside Win.CloseTab; a detached window whose last tab closes is
+// closed here (its cleanup removes the model from the app).
+func (m *windowManager) closeTab(win *app.BrowserWindow, i int) {
+	if m == nil || win == nil {
+		return
+	}
+	win.CloseTab(i)
+	if win != m.a.MainWindow() && len(win.Tabs.Peek()) == 0 {
+		m.closeBrowserWindow(win)
+	}
+}
+
+// closeBrowserWindow closes one detached browser window and its tabs.
+func (m *windowManager) closeBrowserWindow(win *app.BrowserWindow) {
+	if m == nil || win == nil || win == m.a.MainWindow() {
+		return
+	}
+	m.mu.Lock()
+	native := m.browsers[win.ID]
+	delete(m.browsers, win.ID)
+	m.mu.Unlock()
+	if native != nil {
+		native.Close()
+		return
+	}
+	m.a.RemoveBrowserWindow(win)
+}
+
+// detachedBrowserClosed is the cleanup of a detached browser window root.
+func (m *windowManager) detachedBrowserClosed(win *app.BrowserWindow) {
+	if m == nil || win == nil || win == m.a.MainWindow() {
+		return
+	}
+	m.mu.Lock()
+	delete(m.browsers, win.ID)
+	m.mu.Unlock()
+	m.a.RemoveBrowserWindow(win)
+}
+
+// focusBrowserWindow brings an existing browser window to the front.
+func (m *windowManager) focusBrowserWindow(win *app.BrowserWindow) {
+	focusNative(m.browserNative(win))
+}
+
+// onViewerOpened is the app's viewer-opened hook. It opens a native window for
+// a new viewer or focuses the existing one for the same remote file.
+func (m *windowManager) onViewerOpened(v *app.Viewer, created bool) {
+	if m == nil || v == nil {
+		return
+	}
+	m.mu.Lock()
+	if !m.native {
+		m.mu.Unlock()
+		return
+	}
+	if existing := m.viewers[v.ID]; existing != nil {
+		m.mu.Unlock()
+		focusNative(existing)
+		return
+	}
+	if !created {
+		m.mu.Unlock()
+		return
+	}
+	kind := preview.Classify(v.Entry().Name)
+	width, height := 860, 700
+	switch kind {
+	case preview.KindVideo:
+		width, height = 960, 640
+	case preview.KindImage:
+		width, height = 900, 660
+	case preview.KindText:
+		width, height = 860, 700
+	}
+	bx, by := m.originLocked()
+	m.cascade++
+	off := 26 * ((m.cascade-1)%6 + 1)
+	m.mu.Unlock()
+
+	title := v.Entry().Name + " — Linux File Look"
+	vw := v
+	opts := mygo.WindowOptions{
+		Title:     title,
+		Width:     width,
+		Height:    height,
+		MinWidth:  460,
+		MinHeight: 340,
+		Position:  &mygo.Point{X: bx + off, Y: by + off},
+		Content:   mgo.View(viewerRootFor(m.a, vw, func() { m.forgetViewer(vw.ID) })),
+	}
+	nw := mygo.NewWindow(opts)
+	m.mu.Lock()
+	m.viewers[v.ID] = nw
+	m.mu.Unlock()
+}
+
+// forgetViewer removes a viewer's native window from the manager's table
+// without closing it. Called from the viewer root's own cleanup first.
+func (m *windowManager) forgetViewer(id string) {
+	m.mu.Lock()
+	delete(m.viewers, id)
+	m.mu.Unlock()
+}
+
+// onViewerClosed is the app's viewer-closed hook: the app closed a viewer
+// (disconnect, shutdown, or the user closing its window), so close the native
+// window if it is still open. A user-closed window has already forgotten its
+// entry in the root cleanup, making this a no-op.
+func (m *windowManager) onViewerClosed(v *app.Viewer) {
+	if m == nil || v == nil {
+		return
+	}
+	m.mu.Lock()
+	w := m.viewers[v.ID]
+	delete(m.viewers, v.ID)
+	m.mu.Unlock()
+	if w != nil {
+		w.Close()
+	}
+}
+
+// closeAllViewerWindows closes every native viewer window.
+func (m *windowManager) closeAllViewerWindows() {
+	m.mu.Lock()
+	wins := make([]*mygo.Window, 0, len(m.viewers))
+	for _, w := range m.viewers {
+		wins = append(wins, w)
+	}
+	m.viewers = make(map[string]*mygo.Window)
+	m.mu.Unlock()
+	for _, w := range wins {
+		w.Close()
+	}
+}
+
+// mainWindowClosed runs when the main browser window closes: every other
+// window belongs to it, so they are closed and the app shuts down (cancelling
+// work, revoking stream tokens and releasing the SFTP session).
+func (m *windowManager) mainWindowClosed() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	detached := make([]*mygo.Window, 0, len(m.browsers))
+	for id, w := range m.browsers {
+		if id == m.a.MainWindow().ID {
+			continue
+		}
+		detached = append(detached, w)
+	}
+	viewers := make([]*mygo.Window, 0, len(m.viewers))
+	for _, w := range m.viewers {
+		viewers = append(viewers, w)
+	}
+	m.browsers = make(map[string]*mygo.Window)
+	m.viewers = make(map[string]*mygo.Window)
+	m.mu.Unlock()
+
+	for _, w := range detached {
+		w.Close()
+	}
+	for _, w := range viewers {
+		w.Close()
+	}
+	m.a.Shutdown()
+	windowManagers.Delete(m.a)
+}

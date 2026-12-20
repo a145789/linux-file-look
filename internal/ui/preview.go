@@ -6,7 +6,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/egoist/mygo"
+	mygo "github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	mgo "github.com/egoist/mygo/ui"
 	mygovideo "github.com/egoist/mygo/ui/video"
@@ -31,24 +31,25 @@ const (
 	previewKeyGrace = 300 * time.Millisecond
 )
 
-// previewStartDownload opens the save dialog for the previewed file. It is the
-// shell's startDownloadDialog; the indirection exists so tests can observe the
-// button without opening a native dialog.
-var previewStartDownload = func(a *app.App) { startDownloadDialog(a) }
+// previewStartDownload opens the save dialog for the viewer's file. It is the
+// window's startDownloadDialog; the indirection exists so tests can observe
+// the button without opening a native dialog.
+var previewStartDownload = func(a *app.App, v *app.Viewer) { startDownloadDialogForViewer(a, v) }
 
-// previewController owns the one active video player of the preview pane.
+// previewController owns the video player of one viewer window.
 //
-// It lives as long as the root view. A Watch on App.Preview stops and closes
-// the current player on every model change and opens a new one only for a
-// ready video model. The player's Err watch reports playback failures back to
-// the app; it is created in the Preview Watch's apply, so it belongs to that
-// watch and is disposed before the next apply runs. The token and generation
-// checks make a late callback from an old player harmless even then.
+// It lives as long as the viewer window's root view. A Watch on the viewer's
+// Preview signal stops and closes the current player on every model change and
+// opens a new one only for a ready video model. The player's Err watch reports
+// playback failures back to the app; it is created in the Preview Watch's
+// apply, so it belongs to that watch and is disposed before the next apply
+// runs. The token and open-sequence checks make a late callback from an old
+// player harmless even then.
 type previewController struct {
-	a *app.App
+	v *app.Viewer
 
 	// Fullscreen mirrors whether the window was put in full screen for the
-	// preview. The shell shows the preview pane alone while it is true.
+	// video. Esc leaves it.
 	Fullscreen *mgo.Signal[bool]
 	// Player is the open player, or nil. The video controls bind to it.
 	Player *mgo.Signal[*mgo.VideoPlayer]
@@ -65,16 +66,17 @@ type previewController struct {
 	setFullScreen func(on bool)
 }
 
-// newPreviewController creates the controller and starts following App.Preview.
-// It must be called on the main thread while the root view is being made, as
-// the Watches and the cleanup belong to the component that is current there.
-func newPreviewController(a *app.App) *previewController {
+// newPreviewController creates the controller for one viewer window and starts
+// following that viewer's Preview signal. It must be called on the main thread
+// while the viewer root view is being made, as the Watches and the cleanup
+// belong to the component that is current there.
+func newPreviewController(v *app.Viewer) *previewController {
 	c := &previewController{
-		a:             a,
+		v:             v,
 		Fullscreen:    mgo.NewSignal(false),
 		Player:        mgo.NewSignal[*mgo.VideoPlayer](nil),
 		openURL:       mygovideo.OpenURL,
-		reportFailure: a.PreviewPlaybackFailed,
+		reportFailure: v.PlaybackFailed,
 		setFullScreen: func(on bool) {
 			// CurrentWindow is nil outside a live window (a Tester, or after
 			// the window is gone), where there is nothing to switch.
@@ -84,7 +86,7 @@ func newPreviewController(a *app.App) *previewController {
 		},
 	}
 	mgo.Watch(func() *app.PreviewModel {
-		return a.Preview.Get()
+		return v.Preview.Get()
 	}, func(cur, prev *app.PreviewModel) {
 		c.applyPreview(cur)
 	})
@@ -180,7 +182,7 @@ func (c *previewController) ownsPlayer(p *mgo.VideoPlayer, token string) bool {
 
 // Close stops and closes the current player, clears the current token and
 // leaves full screen. It is safe to call more than once, and is called from
-// the root cleanup registered in newPreviewController.
+// the viewer root cleanup.
 func (c *previewController) Close() {
 	if c == nil {
 		return
@@ -200,7 +202,7 @@ func (c *previewController) ToggleFullscreen() {
 		c.ExitFullscreen()
 		return
 	}
-	cur := c.a.Preview.Peek()
+	cur := c.v.Preview.Peek()
 	if cur == nil || cur.Phase != app.PreviewReady || cur.Kind != app.PreviewVideo || !c.ownsPlayer(c.player, cur.Token) {
 		return
 	}
@@ -323,18 +325,42 @@ func (g *seekGuard) markSeek(now time.Time) {
 	g.lastSeek = now
 }
 
-// previewPane is the Explorer-style reading pane: a compact file identity
-// header above a calm, read-only content surface.
-func previewPane(a *app.App, c *previewController) {
+// viewerRootFor returns the root view function for one independent preview
+// window. The manager wraps it to close the native window; onClosed (optional)
+// removes the manager's mapping before the viewer is closed.
+func viewerRootFor(a *app.App, v *app.Viewer, onClosed func()) func() {
+	return func() {
+		c := mgo.Current()
+		applyExplorerTheme(c)
+		ctrl := newPreviewController(v)
+		mgo.OnCleanup(func() {
+			if onClosed != nil {
+				onClosed()
+			}
+			ctrl.Close()
+			v.Close()
+		})
+		mgo.Shortcut(0, mgo.KeyEscape, func() {
+			if ctrl.Fullscreen.Peek() {
+				ctrl.ExitFullscreen()
+			}
+		})
+		previewPane(a, v, ctrl)
+	}
+}
+
+// previewPane is the viewer window: a compact file identity header above a
+// calm, read-only content surface. It fills the whole window.
+func previewPane(a *app.App, v *app.Viewer, c *previewController) {
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Height(s.Fill), s.Background(colPreviewBg),
 	).Children(func() {
-		previewHeader(a)
+		previewHeader(a, v)
 		mgo.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 			mgo.DynamicOn(func() *app.PreviewModel {
-				return a.Preview.Get()
+				return v.Preview.Get()
 			}, func(p *app.PreviewModel) {
-				previewContent(a, c, p)
+				previewContent(a, v, c, p)
 			})
 		})
 	})
@@ -345,11 +371,11 @@ type previewHeaderKey struct {
 	name     string
 }
 
-// previewHeader shows the file identity: a type icon, name, type/size line and
-// a quiet read-only badge. Bindings follow App.Preview.
-func previewHeader(a *app.App) {
+// previewHeader shows the file identity: a type icon, name, type/size line,
+// a download action for ready content and a quiet read-only badge.
+func previewHeader(a *app.App, v *app.Viewer) {
 	headerName := func() string {
-		if p := a.Preview.Get(); p != nil && p.HasEntry && p.Name != "" {
+		if p := v.Preview.Get(); p != nil && p.HasEntry && p.Name != "" {
 			return p.Name
 		}
 		return "预览"
@@ -360,7 +386,7 @@ func previewHeader(a *app.App) {
 		s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
 	).Children(func() {
 		mgo.DynamicOn(func() previewHeaderKey {
-			p := a.Preview.Get()
+			p := v.Preview.Get()
 			if p == nil || !p.HasEntry || p.Name == "" {
 				return previewHeaderKey{}
 			}
@@ -388,11 +414,11 @@ func previewHeader(a *app.App) {
 				s.Width(s.Fill), s.FontWeight(s.Semibold), s.SingleLine(true), s.NoWrap(true),
 			).Tooltip(headerName)
 			mgo.Show(func() bool {
-				p := a.Preview.Get()
+				p := v.Preview.Get()
 				return p != nil && p.HasEntry
 			}, func() {
 				mgo.Text(func() string {
-					p := a.Preview.Get()
+					p := v.Preview.Get()
 					if p == nil {
 						return ""
 					}
@@ -400,8 +426,26 @@ func previewHeader(a *app.App) {
 					if p.TypeLabel != "" {
 						sub = p.TypeLabel + " · " + sub
 					}
+					if p.Kind == app.PreviewImage && p.ImageWidth > 0 && p.ImageHeight > 0 {
+						sub += fmt.Sprintf(" · %d × %d", p.ImageWidth, p.ImageHeight)
+					}
 					return sub
 				}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill), s.SingleLine(true))
+			})
+		})
+		// Download is available from the header for ready content too; the
+		// unsupported and error states below carry their own button.
+		mgo.Show(func() bool {
+			p := v.Preview.Get()
+			return p != nil && p.HasEntry && p.CanDownload
+		}, func() {
+			mgo.Button("").Label("下载此文件").Tooltip("下载到本地…").
+				Disabled(func() bool {
+					return a.Phase.Get() != app.PhaseConnected || a.Download.Get() != nil
+				}).
+				OnClick(func() { previewStartDownload(a, v) }).
+				Style(styleGhostIconButton).Children(func() {
+				mgo.Icon(icoDownload).Style(s.FontSize(17), s.NoShrink(true))
 			})
 		})
 		mgo.Row().Style(
@@ -464,7 +508,7 @@ func previewStateView(icon *mgo.SVG, iconFg, iconBg s.Color, title, description 
 // previewContent builds the branch for one preview model. It runs inside a
 // DynamicOn, so it may use plain Go control flow, and must read p or Peek
 // signals only: the model pointer is the key that remakes it.
-func previewContent(a *app.App, c *previewController, p *app.PreviewModel) {
+func previewContent(a *app.App, v *app.Viewer, c *previewController, p *app.PreviewModel) {
 	if p == nil {
 		previewMessageView("选择一个文件以预览")
 		return
@@ -487,9 +531,9 @@ func previewContent(a *app.App, c *previewController, p *app.PreviewModel) {
 			mgo.Text("正在加载…").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 		})
 	case app.PreviewUnsupported:
-		previewUnsupportedView(a, p)
+		previewUnsupportedView(a, v, p)
 	case app.PreviewError:
-		previewErrorView(a, p)
+		previewErrorView(a, v, p)
 	case app.PreviewReady:
 		switch p.Kind {
 		case app.PreviewText:
@@ -525,19 +569,23 @@ func previewMessageView(msg string) {
 }
 
 // previewDownloadButton is the "download to local" action of unsupported and
-// error states. It stays disabled while the app cannot download the selection
-// (multi-selection, folder, busy download, disconnected).
-func previewDownloadButton(a *app.App) mgo.Element {
+// error states. It stays disabled while the app cannot download the file
+// (busy download, disconnected, or non-ordinary entry).
+func previewDownloadButton(a *app.App, v *app.Viewer) mgo.Element {
 	return mgo.Button("").Label("下载到本地…").Tooltip("下载当前文件到本地").
-		Disabled(func() bool { return !a.CanDownload() }).
-		OnClick(func() { previewStartDownload(a) }).
+		Disabled(func() bool {
+			p := v.Preview.Get()
+			return p == nil || !p.CanDownload ||
+				a.Phase.Get() != app.PhaseConnected || a.Download.Get() != nil
+		}).
+		OnClick(func() { previewStartDownload(a, v) }).
 		Style(styleCompactSecondary).Children(func() {
 		mgo.Icon(icoDownload).Style(s.FontSize(15), s.NoShrink(true))
 		mgo.Text("下载到本地…").Style(s.NoWrap(true), s.FontWeight(s.Medium))
 	})
 }
 
-func previewUnsupportedView(a *app.App, p *app.PreviewModel) {
+func previewUnsupportedView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 	msg := p.Message
 	if msg == "" {
 		msg = "不支持预览此类型"
@@ -545,12 +593,12 @@ func previewUnsupportedView(a *app.App, p *app.PreviewModel) {
 	description := "此文件类型无法在应用内预览，可下载到本地后使用其他应用打开。"
 	previewStateView(icoFileQuestion, s.Palette.Accent, colAccentSoft, msg, description, s.Color{}, func() {
 		if p.CanDownload {
-			previewDownloadButton(a)
+			previewDownloadButton(a, v)
 		}
 	})
 }
 
-func previewErrorView(a *app.App, p *app.PreviewModel) {
+func previewErrorView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 	msg := p.Message
 	if msg == "" {
 		msg = "预览失败"
@@ -562,10 +610,10 @@ func previewErrorView(a *app.App, p *app.PreviewModel) {
 	previewStateView(icoAlertCircle, s.Palette.Danger, colDangerSoft,
 		"无法预览此文件", msg, s.Palette.Danger, func() {
 			if canRetry {
-				compactPrimaryButton("重试", func() { a.RetryPreview() }).Tooltip("重试预览")
+				compactPrimaryButton("重试", func() { v.Retry() }).Tooltip("重试预览")
 			}
 			if p.CanDownload {
-				previewDownloadButton(a)
+				previewDownloadButton(a, v)
 			}
 		})
 }
@@ -651,7 +699,7 @@ func previewVideoView(c *previewController, m *app.PreviewModel) {
 }
 
 // previewVideoPlayer places the video on a dark rounded stage above a compact
-// media-control card that fits a ~420 DIP preview pane.
+// media-control card that fits the viewer window.
 func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer) {
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8), s.Padding(12), s.Background(colPreviewBg),

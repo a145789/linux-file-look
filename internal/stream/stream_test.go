@@ -588,132 +588,169 @@ func TestRevoke(t *testing.T) {
 	}
 }
 
-func TestActivateRotatesToken(t *testing.T) {
+func TestActivateKeepsPreviousToken(t *testing.T) {
 	fs1 := &fakeFS{size: 100}
 	env := newTestEnv(t, fs1, "/secret/location/private-movie.mp4")
 	errRec := &errorRecorder{}
 	env.svc.SetErrorHandler(errRec.handle)
 	oldTok := env.tok
 
-	resp, _ := doRequest(t, env.client, http.MethodGet, oldTok.URL, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("old token initial GET status = %d", resp.StatusCode)
-	}
-	waitFor(t, 2*time.Second, "old reader close", func() bool { _, closes, _ := fs1.counts(); return closes == 1 })
-
 	fs2 := &fakeFS{size: 50}
-	newTok, err := env.svc.Activate(fs2, "/second/clip.webm", 50)
-	if err != nil {
-		t.Fatalf("Activate second: %v", err)
-	}
+	newTok := env.activate(t, fs2, "/second/clip.webm")
 	if newTok.ID == oldTok.ID {
 		t.Fatalf("new token ID equals old token ID")
-	}
-	if newTok.URL != env.ts.URL+"/v/"+newTok.ID {
-		t.Fatalf("newTok.URL = %q, want %q", newTok.URL, env.ts.URL+"/v/"+newTok.ID)
 	}
 	if strings.Contains(newTok.URL, "second") || strings.Contains(newTok.URL, "webm") {
 		t.Fatalf("URL leaks remote path: %q", newTok.URL)
 	}
 
-	// The old token is dead immediately after rotation and opens nothing.
-	resp, _ = doRequest(t, env.client, http.MethodGet, oldTok.URL, nil)
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("old token after rotation: status = %d, want 404", resp.StatusCode)
-	}
-	if opens, closes, active := fs1.counts(); opens != 1 || closes != 1 || active != 0 {
-		t.Fatalf("old token request after rotation opened fs1: opens=%d closes=%d active=%d", opens, closes, active)
+	// Both the pre-existing token and the newly activated token serve their
+	// own FS and file with GET, HEAD, and Range.
+	check := func(t *testing.T, tok Token, fs *fakeFS, remotePath, wantType string) {
+		t.Helper()
+		resp, body := doRequest(t, env.client, http.MethodGet, tok.URL, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET: status = %d, want 200", resp.StatusCode)
+		}
+		if want := patternBytes(0, int(fs.size)); !bytes.Equal(body, want) {
+			t.Fatalf("GET body mismatch: got %d bytes, want %d", len(body), fs.size)
+		}
+		wantHeader(t, resp.Header, "Content-Type", wantType)
+		wantHeader(t, resp.Header, "Content-Length", strconv.FormatInt(fs.size, 10))
+		wantHeader(t, resp.Header, "Accept-Ranges", "bytes")
+
+		resp, body = doRequest(t, env.client, http.MethodHead, tok.URL, nil)
+		if resp.StatusCode != http.StatusOK || len(body) != 0 {
+			t.Fatalf("HEAD: status=%d body=%d, want 200/empty", resp.StatusCode, len(body))
+		}
+		wantHeader(t, resp.Header, "Content-Type", wantType)
+		wantHeader(t, resp.Header, "Content-Length", strconv.FormatInt(fs.size, 10))
+
+		resp, body = doRequest(t, env.client, http.MethodGet, tok.URL, map[string]string{"Range": "bytes=10-29"})
+		if resp.StatusCode != http.StatusPartialContent {
+			t.Fatalf("Range GET: status = %d, want 206", resp.StatusCode)
+		}
+		if want := patternBytes(10, 20); !bytes.Equal(body, want) {
+			t.Fatalf("Range GET body = %v, want %v", body, want)
+		}
+		wantHeader(t, resp.Header, "Content-Type", wantType)
+		wantHeader(t, resp.Header, "Content-Range", fmt.Sprintf("bytes 10-29/%d", fs.size))
+		wantHeader(t, resp.Header, "Content-Length", "20")
+
+		waitFor(t, 2*time.Second, "readers closed", func() bool {
+			opens, closes, active := fs.counts()
+			return opens == 3 && closes == 3 && active == 0
+		})
+		if got := openedPaths(fs); len(got) != 3 {
+			t.Fatalf("Open calls = %v, want 3 opens", got)
+		} else {
+			for i, p := range got {
+				if p != remotePath {
+					t.Fatalf("Open #%d path = %q, want %q", i, p, remotePath)
+				}
+			}
+		}
 	}
 
-	resp, body := doRequest(t, env.client, http.MethodGet, newTok.URL, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("new token status = %d, want 200", resp.StatusCode)
+	check(t, oldTok, fs1, "/secret/location/private-movie.mp4", "video/mp4")
+	check(t, newTok, fs2, "/second/clip.webm", "video/webm")
+	if errRec.count() != 0 {
+		t.Fatalf("error handler called: %+v", errRec.snapshot())
 	}
-	if want := patternBytes(0, 50); !bytes.Equal(body, want) {
-		t.Fatalf("new token body mismatch")
-	}
-	wantHeader(t, resp.Header, "Content-Type", "video/webm")
-	wantHeader(t, resp.Header, "Content-Length", "50")
-	waitFor(t, 2*time.Second, "new reader close", func() bool { _, closes, _ := fs2.counts(); return closes == 1 })
+}
 
-	// Revoking the stale old token ID does not affect the new token.
-	env.svc.Revoke(oldTok.ID)
-	resp, _ = doRequest(t, env.client, http.MethodGet, newTok.URL, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("stale Revoke affected new token: status = %d", resp.StatusCode)
+func TestActivateValidationPreservesTokens(t *testing.T) {
+	fsA := &fakeFS{size: 100}
+	env := newTestEnv(t, fsA, "/a.mp4")
+	svc := env.svc
+	errRec := &errorRecorder{}
+	svc.SetErrorHandler(errRec.handle)
+
+	fsB := &fakeFS{size: 80}
+	tokA := env.tok
+	tokB := env.activate(t, fsB, "/b.mp4")
+
+	checkAlive := func(t *testing.T, after string) {
+		t.Helper()
+		resp, body := doRequest(t, env.client, http.MethodGet, tokA.URL, nil)
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(body, patternBytes(0, 100)) {
+			t.Fatalf("token A after %s: status=%d len=%d, want 200/100 matching bytes", after, resp.StatusCode, len(body))
+		}
+		resp, body = doRequest(t, env.client, http.MethodGet, tokB.URL, nil)
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(body, patternBytes(0, 80)) {
+			t.Fatalf("token B after %s: status=%d len=%d, want 200/80 matching bytes", after, resp.StatusCode, len(body))
+		}
 	}
-	waitFor(t, 2*time.Second, "fs2 readers closed", func() bool {
-		opens, closes, _, _ := fs2.countsAll()
-		return opens == closes
-	})
-	if opens, closes, active := fs2.counts(); opens != 2 || closes != 2 || active != 0 {
-		t.Fatalf("fs2 opens=%d closes=%d active=%d, want 2/2/0", opens, closes, active)
+	checkAlive(t, "both activations")
+
+	invalid := []struct {
+		name string
+		fs   remote.FS
+		path string
+		size int64
+	}{
+		{"nil fs", nil, "/invalid-nil.mp4", 10},
+		{"nil fs zero size", nil, "/invalid-nil-zero.mp4", 0},
+		{"minus one", fsA, "/invalid-minus-one.mp4", -1},
+		{"minus one hundred", fsA, "/invalid-minus-100.mp4", -100},
+		{"minimum int64", fsA, "/invalid-min.mp4", math.MinInt64},
+		{"nil fs and negative size", nil, "/invalid-both.mp4", -1},
 	}
-	env.svc.Revoke(newTok.ID)
-	resp, _ = doRequest(t, env.client, http.MethodGet, newTok.URL, nil)
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("revoked new token status = %d, want 404", resp.StatusCode)
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			tok, err := svc.Activate(tc.fs, tc.path, tc.size)
+			if err == nil {
+				t.Fatalf("Activate(%s) succeeded, want error", tc.name)
+			}
+			if tok != (Token{}) {
+				t.Fatalf("Activate(%s) returned token %+v with error %v", tc.name, tok, err)
+			}
+			checkAlive(t, "failed Activate("+tc.name+")")
+		})
+	}
+
+	// Zero size stays valid and is added alongside, not in place of, old tokens.
+	zeroFS := &fakeFS{size: 0}
+	tokZero := env.activate(t, zeroFS, "/empty.mp4")
+	resp, body := doRequest(t, env.client, http.MethodGet, tokZero.URL, nil)
+	if resp.StatusCode != http.StatusOK || len(body) != 0 {
+		t.Fatalf("zero-size token: status=%d body=%d, want 200/empty", resp.StatusCode, len(body))
+	}
+	waitFor(t, 2*time.Second, "zero size reader closed", func() bool { _, closes, _ := zeroFS.counts(); return closes == 1 })
+	checkAlive(t, "zero-size activation")
+
+	for _, fs := range []*fakeFS{fsA, fsB} {
+		for _, p := range openedPaths(fs) {
+			if strings.HasPrefix(p, "/invalid-") {
+				t.Fatalf("rejected Activate opened %q", p)
+			}
+		}
+	}
+	svc.mu.RLock()
+	activeCount := len(svc.active)
+	_, hasA := svc.active[tokA.ID]
+	_, hasB := svc.active[tokB.ID]
+	_, hasZero := svc.active[tokZero.ID]
+	svc.mu.RUnlock()
+	if activeCount != 3 || !hasA || !hasB || !hasZero {
+		t.Fatalf("active tokens = %d (hasA=%v hasB=%v hasZero=%v), want 3 with all IDs registered", activeCount, hasA, hasB, hasZero)
+	}
+	for name, fs := range map[string]*fakeFS{"A": fsA, "B": fsB, "zero": zeroFS} {
+		waitFor(t, 2*time.Second, name+" readers closed", func() bool {
+			opens, closes, active := fs.counts()
+			return opens > 0 && opens == closes && active == 0
+		})
 	}
 	if errRec.count() != 0 {
 		t.Fatalf("error handler called: %+v", errRec.snapshot())
 	}
 }
 
-func TestActivateValidationRevokesOldToken(t *testing.T) {
-	fs := &fakeFS{size: 100}
-	env := newTestEnv(t, fs, "/videos/clip.mp4")
-	svc := env.svc
-
-	// nil FS revokes the previous token and fails.
-	if _, err := svc.Activate(nil, "/x.mp4", 10); err == nil {
-		t.Fatal("Activate(nil fs) succeeded, want error")
-	}
-	if resp, _ := doRequest(t, env.client, http.MethodGet, env.tok.URL, nil); resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("old token after failed Activate(nil): status = %d, want 404", resp.StatusCode)
-	}
-
-	// A fresh token works.
-	tokA, err := svc.Activate(fs, "/a.mp4", 100)
-	if err != nil {
-		t.Fatalf("Activate A: %v", err)
-	}
-	if resp, _ := doRequest(t, env.client, http.MethodGet, tokA.URL, nil); resp.StatusCode != http.StatusOK {
-		t.Fatalf("tokA status = %d, want 200", resp.StatusCode)
-	}
-	waitFor(t, 2*time.Second, "tokA reader closed", func() bool { opens, closes, _ := fs.counts(); return opens == 1 && closes == 1 })
-
-	// Negative sizes are rejected and revoke the old token (no active token).
-	for _, size := range []int64{-1, -100, math.MinInt64} {
-		if _, err := svc.Activate(fs, "/b.mp4", size); err == nil {
-			t.Fatalf("Activate(size=%d) succeeded, want error", size)
-		}
-		if resp, _ := doRequest(t, env.client, http.MethodGet, tokA.URL, nil); resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("tokA after Activate(size=%d): status = %d, want 404", size, resp.StatusCode)
-		}
-	}
-	if _, err := svc.Activate(nil, "/b.mp4", -1); err == nil {
-		t.Fatal("Activate(nil, -1) succeeded, want error")
-	}
-	if opens, closes, active := fs.counts(); opens != 1 || closes != 1 || active != 0 {
-		t.Fatalf("failed Activates opened the file: opens=%d closes=%d active=%d", opens, closes, active)
-	}
-
-	// Zero size is valid.
-	zeroFS := &fakeFS{size: 0}
-	tokZero, err := svc.Activate(zeroFS, "/empty.mp4", 0)
-	if err != nil {
-		t.Fatalf("Activate size 0: %v", err)
-	}
-	resp, body := doRequest(t, env.client, http.MethodGet, tokZero.URL, nil)
-	if resp.StatusCode != http.StatusOK || len(body) != 0 {
-		t.Fatalf("zero-size token: status=%d body=%d, want 200/empty", resp.StatusCode, len(body))
-	}
-	waitFor(t, 2*time.Second, "zero size reader closed", func() bool { _, closes, _ := zeroFS.counts(); return closes == 1 })
-}
-
 func TestTokenFormatAndUniqueness(t *testing.T) {
 	fs := &fakeFS{size: 16}
 	env := newTestEnv(t, fs, "/secret/location/private-movie.mp4")
+	errRec := &errorRecorder{}
+	env.svc.SetErrorHandler(errRec.handle)
 	tok := env.tok
 
 	if env.svc.BaseURL() != env.ts.URL {
@@ -748,95 +785,189 @@ func TestTokenFormatAndUniqueness(t *testing.T) {
 		}
 	}
 
-	// Rotate many times: every token ID must be fresh and old tokens die.
+	// Many sequential activations each mint a fresh ID, and every token stays
+	// registered and usable rather than replacing its predecessors.
 	seen := map[string]bool{tok.ID: true}
-	prev := tok
+	tokens := []Token{tok}
+	files := []*fakeFS{fs}
+	paths := []string{"/secret/location/private-movie.mp4"}
+	sizes := []int64{16}
 	for i := 0; i < 40; i++ {
-		fs.size = 32 + int64(i)
-		next, err := env.svc.Activate(fs, fmt.Sprintf("/dir/private-%d.mp4", i), fs.size)
-		if err != nil {
-			t.Fatalf("Activate #%d: %v", i, err)
-		}
+		size := int64(32 + i)
+		nextFS := &fakeFS{size: size}
+		remotePath := fmt.Sprintf("/dir/private-%d.mp4", i)
+		next := env.activate(t, nextFS, remotePath)
 		if len(next.ID) != 32 || seen[next.ID] {
 			t.Fatalf("Activate #%d produced duplicate or malformed token ID %q", i, next.ID)
 		}
 		seen[next.ID] = true
+		decoded, err := base64.RawURLEncoding.DecodeString(next.ID)
+		if err != nil || len(decoded) < 16 {
+			t.Fatalf("Activate #%d token ID %q is not >=16 bytes of raw URL-safe base64: decoded=%d err=%v", i, next.ID, len(decoded), err)
+		}
 		if next.URL != env.ts.URL+"/v/"+next.ID {
 			t.Fatalf("Activate #%d URL = %q", i, next.URL)
 		}
-		if strings.Contains(next.URL, fmt.Sprintf("private-%d", i)) || strings.Contains(next.URL, "mp4") {
+		if strings.Contains(next.URL, fmt.Sprintf("private-%d", i)) ||
+			strings.Contains(next.URL, "/dir/") || strings.Contains(next.URL, "mp4") {
 			t.Fatalf("Activate #%d URL leaks remote path: %q", i, next.URL)
 		}
-		resp, _ := doRequest(t, env.client, http.MethodHead, prev.URL, nil)
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("previous token still alive after Activate #%d: status = %d", i, resp.StatusCode)
+		tokens = append(tokens, next)
+		files = append(files, nextFS)
+		paths = append(paths, remotePath)
+		sizes = append(sizes, size)
+	}
+
+	env.svc.mu.RLock()
+	registered := len(env.svc.active)
+	for _, tok := range tokens {
+		if env.svc.active[tok.ID] == nil {
+			env.svc.mu.RUnlock()
+			t.Fatalf("token %q is not registered under its ID", tok.ID)
 		}
-		prev = next
 	}
-	resp, body := doRequest(t, env.client, http.MethodGet, prev.URL, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("last token status = %d, want 200", resp.StatusCode)
+	env.svc.mu.RUnlock()
+	if registered != len(tokens) {
+		t.Fatalf("registered tokens = %d, want %d", registered, len(tokens))
 	}
-	if want := patternBytes(0, int(fs.size)); !bytes.Equal(body, want) {
-		t.Fatalf("last token body mismatch")
+
+	// Every token still resolves to its own file, path, and size.
+	for i, tok := range tokens {
+		resp, body := doRequest(t, env.client, http.MethodHead, tok.URL, nil)
+		if resp.StatusCode != http.StatusOK || len(body) != 0 {
+			t.Fatalf("token #%d HEAD: status=%d body=%d, want 200/empty", i, resp.StatusCode, len(body))
+		}
+		wantHeader(t, resp.Header, "Content-Length", strconv.FormatInt(sizes[i], 10))
+		wantHeader(t, resp.Header, "Content-Type", "video/mp4")
+		waitFor(t, 2*time.Second, "HEAD reader closed", func() bool {
+			_, closes, active := files[i].counts()
+			return closes == 1 && active == 0
+		})
+		if got := openedPaths(files[i]); len(got) != 1 || got[0] != paths[i] {
+			t.Fatalf("token #%d opened paths = %v, want [%s]", i, got, paths[i])
+		}
 	}
-	waitFor(t, 2*time.Second, "last reader closed", func() bool {
-		opens, closes, _, _ := fs.countsAll()
-		return opens == closes && opens == 1
-	})
+
+	// Range reads on the oldest and newest tokens prove both ends of the
+	// activation history remain live and serve their own byte patterns.
+	for _, idx := range []int{0, len(tokens) - 1} {
+		resp, body := doRequest(t, env.client, http.MethodGet, tokens[idx].URL, map[string]string{"Range": "bytes=1-4"})
+		if resp.StatusCode != http.StatusPartialContent {
+			t.Fatalf("token #%d Range status = %d, want 206", idx, resp.StatusCode)
+		}
+		if want := patternBytes(1, 4); !bytes.Equal(body, want) {
+			t.Fatalf("token #%d Range body = %v, want %v", idx, body, want)
+		}
+		wantHeader(t, resp.Header, "Content-Range", fmt.Sprintf("bytes 1-4/%d", sizes[idx]))
+	}
+	if len(seen) != len(tokens) {
+		t.Fatalf("unique IDs = %d, tokens = %d", len(seen), len(tokens))
+	}
+	for _, f := range files {
+		waitFor(t, 2*time.Second, "all token readers closed", func() bool {
+			opens, closes, active := f.counts()
+			return opens > 0 && opens == closes && active == 0
+		})
+	}
+	if errRec.count() != 0 {
+		t.Fatalf("error handler called: %+v", errRec.snapshot())
+	}
 }
 
-func TestConcurrentActivateLeavesOneToken(t *testing.T) {
-	const n = 8
-	fs := &fakeFS{size: 64}
-	env := newTestEnv(t, fs, "/initial.mp4")
-	tokens := make([]Token, n)
+func TestConcurrentActivateKeepsAllTokens(t *testing.T) {
+	const n = 16
+	initialFS := &fakeFS{size: 64}
+	env := newTestEnv(t, initialFS, "/initial.mp4")
+	errRec := &errorRecorder{}
+	env.svc.SetErrorHandler(errRec.handle)
+
+	type activation struct {
+		tok  Token
+		fs   *fakeFS
+		path string
+		size int64
+	}
+	results := make([]activation, n)
 	errs := make([]error, n)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
+		size := int64(100 + i)
+		fs := &fakeFS{size: size}
+		results[i].fs = fs
+		results[i].path = fmt.Sprintf("/dir/f%d.mp4", i)
+		results[i].size = size
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			tokens[i], errs[i] = env.svc.Activate(fs, fmt.Sprintf("/f%d.mp4", i), 64)
+			results[i].tok, errs[i] = env.svc.Activate(results[i].fs, results[i].path, results[i].size)
 		}(i)
 	}
 	close(start)
 	wg.Wait()
 
-	seen := map[string]bool{}
-	working := 0
-	for i, tok := range tokens {
+	seen := map[string]bool{env.tok.ID: true}
+	for i := range results {
+		tok := results[i].tok
 		if errs[i] != nil {
 			t.Fatalf("Activate #%d: %v", i, errs[i])
+		}
+		if len(tok.ID) != 32 || strings.ContainsAny(tok.ID, "+/=") {
+			t.Fatalf("Activate #%d malformed token ID %q", i, tok.ID)
 		}
 		if seen[tok.ID] {
 			t.Fatalf("duplicate token ID %q from concurrent Activate", tok.ID)
 		}
 		seen[tok.ID] = true
-		resp, body := doRequest(t, env.client, http.MethodGet, tok.URL, nil)
-		switch resp.StatusCode {
-		case http.StatusOK:
-			working++
-			if want := patternBytes(0, 64); !bytes.Equal(body, want) {
-				t.Fatalf("working token body mismatch")
-			}
-		case http.StatusNotFound:
-			// expected for all but the last activation
-		default:
-			t.Fatalf("token #%d unexpected status %d", i, resp.StatusCode)
+		if tok.URL != env.ts.URL+"/v/"+tok.ID {
+			t.Fatalf("Activate #%d URL = %q, want %q", i, tok.URL, env.ts.URL+"/v/"+tok.ID)
 		}
 	}
-	if working != 1 {
-		t.Fatalf("tokens still working after concurrent Activate = %d, want exactly 1", working)
+	if len(seen) != n+1 {
+		t.Fatalf("unique token IDs = %d, want %d", len(seen), n+1)
 	}
-	waitFor(t, 2*time.Second, "winning reader closed", func() bool {
-		opens, closes, _ := fs.counts()
-		return opens == 1 && closes == 1
-	})
-	if opens, closes, active := fs.counts(); opens != 1 || closes != 1 || active != 0 {
-		t.Fatalf("opens=%d closes=%d active=%d, want 1/1/0", opens, closes, active)
+
+	env.svc.mu.RLock()
+	registered := len(env.svc.active)
+	_, hasInitial := env.svc.active[env.tok.ID]
+	for i := range results {
+		if env.svc.active[results[i].tok.ID] == nil {
+			env.svc.mu.RUnlock()
+			t.Fatalf("concurrent token #%d is not registered under its ID", i)
+		}
+	}
+	env.svc.mu.RUnlock()
+	if !hasInitial || registered != n+1 {
+		t.Fatalf("registered tokens = %d (initial=%v), want %d including initial", registered, hasInitial, n+1)
+	}
+
+	check := func(t *testing.T, tok Token, fs *fakeFS, path string, size int64) {
+		t.Helper()
+		resp, body := doRequest(t, env.client, http.MethodGet, tok.URL, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200", path, resp.StatusCode)
+		}
+		if want := patternBytes(0, int(size)); !bytes.Equal(body, want) {
+			t.Fatalf("GET %s: body mismatch (got %d bytes, want %d)", path, len(body), size)
+		}
+		wantHeader(t, resp.Header, "Content-Length", strconv.FormatInt(size, 10))
+		wantHeader(t, resp.Header, "Content-Type", "video/mp4")
+		waitFor(t, 2*time.Second, "reader closed", func() bool {
+			opens, closes, active := fs.counts()
+			return opens == 1 && closes == 1 && active == 0
+		})
+		if got := openedPaths(fs); len(got) != 1 || got[0] != path {
+			t.Fatalf("GET %s: opened paths = %v, want [%s]", path, got, path)
+		}
+	}
+	check(t, env.tok, initialFS, "/initial.mp4", initialFS.size)
+	for i := range results {
+		res := results[i]
+		check(t, res.tok, res.fs, res.path, res.size)
+	}
+	if errRec.count() != 0 {
+		t.Fatalf("error handler called: %+v", errRec.snapshot())
 	}
 }
 
@@ -1683,21 +1814,22 @@ func TestRevokeAfterOpenIgnoresReturnedReader(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Open was never entered")
 	}
-	newTok, err := env.svc.Activate(fs, "/videos/new.mp4", 100)
-	if err != nil {
-		t.Fatalf("Activate: %v", err)
-	}
+	// Activating another stream does not disturb the blocked request. Revoking
+	// only the original token is what invalidates it while Open still returns.
+	newFS := &fakeFS{size: 50}
+	newTok := env.activate(t, newFS, "/videos/new.webm")
+	env.svc.Revoke(env.tok.ID)
 	unblock()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("handler did not return after rotation")
+		t.Fatal("handler did not return after Revoke")
 	}
 	if recorder.Code != http.StatusNotFound {
-		t.Fatalf("rotation during Open: code = %d, want 404", recorder.Code)
+		t.Fatalf("revocation during Open: code = %d, want 404", recorder.Code)
 	}
-	if recorder.Body.Len() == 0 {
-		t.Fatalf("expected 404 body for revoked token")
+	if got := recorder.Body.String(); got != "not found\n" {
+		t.Fatalf("revocation during Open body = %q, want %q", got, "not found\n")
 	}
 	opens, closes, active := fs.counts()
 	if opens != 1 || closes != 1 || active != 0 {
@@ -1707,171 +1839,266 @@ func TestRevokeAfterOpenIgnoresReturnedReader(t *testing.T) {
 		t.Fatalf("reader returned after revocation was read: %+v", snaps[0])
 	}
 	if rec.count() != 0 {
-		t.Fatalf("error handler called for rotation: %+v", rec.snapshot())
+		t.Fatalf("error handler called for revocation: %+v", rec.snapshot())
 	}
 
-	// The new token works.
+	// The token activated during the old request's Open is still live.
 	resp, body := doRequest(t, env.client, http.MethodGet, newTok.URL, nil)
-	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, patternBytes(0, 100)) {
-		t.Fatalf("new token after rotation: status=%d len=%d", resp.StatusCode, len(body))
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, patternBytes(0, 50)) {
+		t.Fatalf("new token after old-token revocation: status=%d len=%d", resp.StatusCode, len(body))
 	}
-	waitFor(t, 2*time.Second, "new reader closed", func() bool { opens, closes, _ := fs.counts(); return opens == 2 && closes == 2 })
+	wantHeader(t, resp.Header, "Content-Type", "video/webm")
+	waitFor(t, 2*time.Second, "new reader closed", func() bool { opens, closes, _ := newFS.counts(); return opens == 1 && closes == 1 })
 }
 
-func TestActivateCancelsInFlightOldToken(t *testing.T) {
+func TestActivateDoesNotCancelInFlightToken(t *testing.T) {
 	const size = 1 << 20
 	fs1 := &fakeFS{size: size}
 	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	fs1.readHook = func(r *fakeReader, p []byte, off int64) (int, error) {
-		select {
-		case entered <- struct{}{}:
-		default:
+		if r.callCount() == 1 {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return fillPattern(fs1.size, off, p)
+			case <-r.closed:
+				return 0, net.ErrClosed
+			case <-r.ctx.Done():
+				return 0, r.ctx.Err()
+			}
 		}
-		<-r.closed
-		return 0, net.ErrClosed
+		return fillPattern(fs1.size, off, p)
 	}
 	env := newTestEnv(t, fs1, "/videos/old.mp4")
 	rec := &errorRecorder{}
 	env.svc.SetErrorHandler(rec.handle)
 	oldTok := env.tok
 
-	req, err := http.NewRequest(http.MethodGet, oldTok.URL, nil)
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
+	type outcome struct {
+		status int
+		body   []byte
+		err    error
 	}
-	done := make(chan error, 1)
+	done := make(chan outcome, 1)
 	go func() {
-		resp, err := env.client.Do(req)
+		req, err := http.NewRequest(http.MethodGet, oldTok.URL, nil)
 		if err != nil {
-			done <- err
+			done <- outcome{err: err}
 			return
 		}
-		_, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if readErr == nil {
-			readErr = errors.New("old stream completed cleanly")
+		resp, err := env.client.Do(req)
+		if err != nil {
+			done <- outcome{err: err}
+			return
 		}
-		done <- readErr
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		done <- outcome{status: resp.StatusCode, body: body, err: readErr}
 	}()
 
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("old stream ReadAt was never entered")
-	}
+	waitForSignal(t, entered, "old stream ReadAt entry")
+
+	// A new activation while the old request is blocked must neither revoke
+	// the old token nor interrupt its in-flight Open/Read.
 	fs2 := &fakeFS{size: 64}
-	newTok, err := env.svc.Activate(fs2, "/videos/new.mp4", 64)
-	if err != nil {
-		t.Fatalf("Activate: %v", err)
+	newTok := env.activate(t, fs2, "/videos/new.mp4")
+	resp, body := doRequest(t, env.client, http.MethodGet, newTok.URL, nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, patternBytes(0, 64)) {
+		t.Fatalf("new token GET while old request is blocked: status=%d len=%d", resp.StatusCode, len(body))
 	}
+	waitFor(t, 2*time.Second, "new token reader closed", func() bool { _, closes, _ := fs2.counts(); return closes == 1 })
+
+	// Revoking another token must not disturb the old token or its in-flight
+	// request either.
+	env.svc.Revoke(newTok.ID)
+	time.Sleep(20 * time.Millisecond)
 	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("old in-flight request unexpectedly succeeded after rotation")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("old in-flight request did not finish after rotation")
+	case out := <-done:
+		t.Fatalf("old in-flight request finished after activating/revoking another token: %+v", out)
+	default:
+	}
+	if opens, closes, active := fs1.counts(); opens != 1 || closes != 0 || active != 1 {
+		t.Fatalf("old request while still blocked: opens=%d closes=%d active=%d, want 1/0/1", opens, closes, active)
+	}
+	resp, _ = doRequest(t, env.client, http.MethodGet, newTok.URL, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("revoked other token: status = %d, want 404", resp.StatusCode)
+	}
+	if opens, closes, active := fs2.counts(); opens != 1 || closes != 1 || active != 0 {
+		t.Fatalf("new fs after revoking new token: opens=%d closes=%d active=%d, want 1/1/0", opens, closes, active)
+	}
+
+	// Releasing the original read lets it complete normally with the old
+	// token still active.
+	unblock()
+	out := receiveWithin(t, done, "old in-flight GET")
+	if out.err != nil {
+		t.Fatalf("old in-flight request failed after other token changes: %v", out.err)
+	}
+	if out.status != http.StatusOK {
+		t.Fatalf("old in-flight GET status = %d, want 200", out.status)
+	}
+	if want := patternBytes(0, size); !bytes.Equal(out.body, want) {
+		t.Fatalf("old in-flight body mismatch: got %d bytes, want %d", len(out.body), size)
 	}
 	waitFor(t, 2*time.Second, "old reader closed", func() bool {
 		_, closes, active := fs1.counts()
 		return closes == 1 && active == 0
 	})
-	if opens, _, _ := fs1.counts(); opens != 1 {
-		t.Fatalf("old fs opens=%d, want 1", opens)
-	}
 	if rec.count() != 0 {
-		t.Fatalf("error handler called on rotation: %+v", rec.snapshot())
+		t.Fatalf("error handler called: %+v", rec.snapshot())
 	}
 
-	resp, body := doRequest(t, env.client, http.MethodGet, newTok.URL, nil)
-	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, patternBytes(0, 64)) {
-		t.Fatalf("new token GET: status=%d len=%d", resp.StatusCode, len(body))
+	// The old token remains usable for later requests as well.
+	resp, body = doRequest(t, env.client, http.MethodHead, oldTok.URL, nil)
+	if resp.StatusCode != http.StatusOK || len(body) != 0 {
+		t.Fatalf("old token HEAD after other token changes: status=%d body=%d, want 200/empty", resp.StatusCode, len(body))
 	}
-	waitFor(t, 2*time.Second, "new reader closed", func() bool { _, closes, _ := fs2.counts(); return closes == 1 })
-	resp, _ = doRequest(t, env.client, http.MethodGet, oldTok.URL, nil)
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("old token after rotation: status = %d, want 404", resp.StatusCode)
-	}
-	if opens, _, _ := fs1.counts(); opens != 1 {
-		t.Fatalf("old token request after rotation opened fs1: opens=%d", opens)
-	}
+	wantHeader(t, resp.Header, "Content-Length", strconv.Itoa(size))
+	waitFor(t, 2*time.Second, "old HEAD reader closed", func() bool {
+		opens, closes, active := fs1.counts()
+		return opens == 2 && closes == 2 && active == 0
+	})
 }
 
 func TestCloseAbortsInFlightAndIsIdempotent(t *testing.T) {
 	const size = 1 << 20
-	fs := &fakeFS{size: size}
-	entered := make(chan struct{}, 1)
-	fs.readHook = func(r *fakeReader, p []byte, off int64) (int, error) {
+	fs1 := &fakeFS{size: size}
+	entered1 := make(chan struct{}, 1)
+	fs1.readHook = func(r *fakeReader, p []byte, off int64) (int, error) {
 		select {
-		case entered <- struct{}{}:
+		case entered1 <- struct{}{}:
 		default:
 		}
 		<-r.closed
 		return 0, net.ErrClosed
 	}
-	env := newTestEnv(t, fs, "/videos/slow.mp4")
+	env := newTestEnv(t, fs1, "/videos/slow1.mp4")
+	tok1 := env.tok
+
+	fs2 := &fakeFS{size: size}
+	entered2 := make(chan struct{}, 1)
+	fs2.readHook = func(r *fakeReader, p []byte, off int64) (int, error) {
+		select {
+		case entered2 <- struct{}{}:
+		default:
+		}
+		<-r.closed
+		return 0, net.ErrClosed
+	}
+	tok2 := env.activate(t, fs2, "/videos/slow2.mp4")
 	rec := &errorRecorder{}
 	env.svc.SetErrorHandler(rec.handle)
 
-	req, err := http.NewRequest(http.MethodGet, env.tok.URL, nil)
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
+	type outcome struct {
+		status int
+		err    error
 	}
-	done := make(chan error, 1)
-	go func() {
-		resp, err := env.client.Do(req)
-		if err != nil {
-			done <- err
-			return
+	start := func(tok Token) <-chan outcome {
+		done := make(chan outcome, 1)
+		go func() {
+			req, err := http.NewRequest(http.MethodGet, tok.URL, nil)
+			if err != nil {
+				done <- outcome{err: err}
+				return
+			}
+			resp, err := env.client.Do(req)
+			if err != nil {
+				done <- outcome{err: err}
+				return
+			}
+			_, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr == nil {
+				readErr = errors.New("in-flight stream completed cleanly")
+			}
+			done <- outcome{status: resp.StatusCode, err: readErr}
+		}()
+		return done
+	}
+	done1 := start(tok1)
+	done2 := start(tok2)
+	waitForSignal(t, entered1, "first token ReadAt entry")
+	waitForSignal(t, entered2, "second token ReadAt entry")
+	for name, fs := range map[string]*fakeFS{"first": fs1, "second": fs2} {
+		if opens, closes, active := fs.counts(); opens != 1 || closes != 0 || active != 1 {
+			t.Fatalf("%s token while blocked: opens=%d closes=%d active=%d, want 1/0/1", name, opens, closes, active)
 		}
-		_, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if readErr == nil {
-			readErr = errors.New("in-flight stream completed cleanly")
-		}
-		done <- readErr
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("ReadAt was never entered")
 	}
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- env.svc.Close() }()
-	select {
-	case err := <-closeDone:
-		if err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not return")
+	if err := receiveWithin(t, closeDone, "Close"); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("in-flight request succeeded cleanly after Close")
+	for i, done := range []<-chan outcome{done1, done2} {
+		out := receiveWithin(t, done, "in-flight request after Close")
+		if out.err == nil {
+			t.Fatalf("in-flight request #%d succeeded cleanly after Close (status %d)", i, out.status)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("in-flight request did not finish after Close")
 	}
-	waitFor(t, 2*time.Second, "reader closed by Close", func() bool {
-		_, closes, active := fs.counts()
-		return closes == 1 && active == 0
-	})
+	for name, fs := range map[string]*fakeFS{"first": fs1, "second": fs2} {
+		waitFor(t, 2*time.Second, name+" reader closed by Close", func() bool {
+			opens, closes, active := fs.counts()
+			return opens == 1 && closes == 1 && active == 0
+		})
+	}
 	if rec.count() != 0 {
 		t.Fatalf("error handler called on Close: %+v", rec.snapshot())
 	}
+
+	// Every token is gone from the handler after Close, for both GET and HEAD.
+	for i, tok := range []Token{tok1, tok2} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			recorder := httptest.NewRecorder()
+			env.svc.Handler().ServeHTTP(recorder, httptest.NewRequest(method, tok.URL, nil))
+			if recorder.Code != http.StatusNotFound {
+				t.Fatalf("token #%d %s after Close: code = %d, want 404", i, method, recorder.Code)
+			}
+			if method == http.MethodGet && recorder.Body.String() != "not found\n" {
+				t.Fatalf("token #%d GET after Close body = %q, want %q", i, recorder.Body.String(), "not found\n")
+			}
+			if method == http.MethodHead && recorder.Body.Len() != 0 {
+				t.Fatalf("token #%d HEAD after Close wrote %d body bytes", i, recorder.Body.Len())
+			}
+		}
+	}
+	for name, fs := range map[string]*fakeFS{"first": fs1, "second": fs2} {
+		if opens, closes, active := fs.counts(); opens != 1 || closes != 1 || active != 0 {
+			t.Fatalf("%s fs after post-Close 404s: opens=%d closes=%d active=%d, want 1/1/0", name, opens, closes, active)
+		}
+	}
+
 	// Idempotent Close returns the same nil result.
 	if err := env.svc.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
-	// Activate refuses to revive a closed service.
-	if _, err := env.svc.Activate(fs, "/x.mp4", 10); !errors.Is(err, ErrClosed) {
-		t.Fatalf("Activate after Close = %v, want ErrClosed", err)
+
+	// Activate refuses to revive a closed service, even with invalid arguments.
+	for _, tc := range []struct {
+		name string
+		fs   remote.FS
+		size int64
+	}{
+		{"valid", fs1, 10},
+		{"nil fs", nil, 10},
+		{"negative size", fs1, -1},
+		{"nil fs and negative size", nil, -1},
+	} {
+		if _, err := env.svc.Activate(tc.fs, "/x.mp4", tc.size); !errors.Is(err, ErrClosed) {
+			t.Fatalf("Activate(%s) after Close = %v, want ErrClosed", tc.name, err)
+		}
 	}
 	// Revoke/RevokeAll/SetErrorHandler remain safe.
 	env.svc.Revoke(env.tok.ID)
+	env.svc.Revoke(tok2.ID)
 	env.svc.RevokeAll()
 	env.svc.SetErrorHandler(nil)
 }
@@ -2454,5 +2681,747 @@ func TestHugeSizeOverflowHEAD(t *testing.T) {
 		if s.ReadCalls != 0 {
 			t.Fatalf("huge-size HEAD performed %d reads, want 0", s.ReadCalls)
 		}
+	}
+}
+
+func TestRevokeTargetsOnlyMatchingToken(t *testing.T) {
+	fsA := &fakeFS{size: 100}
+	fsB := &fakeFS{size: 150}
+	env := newTestEnv(t, fsA, "/videos/a.mp4")
+	tokA := env.tok
+	tokB := env.activate(t, fsB, "/videos/b.webm")
+	rec := &errorRecorder{}
+	env.svc.SetErrorHandler(rec.handle)
+
+	mutate := func(id string) string {
+		if id[0] == 'A' {
+			return "B" + id[1:]
+		}
+		return "A" + id[1:]
+	}
+	wrongIDs := []string{
+		"",
+		"bogus",
+		tokA.ID[:len(tokA.ID)-1],
+		tokA.ID + "x",
+		mutate(tokA.ID),
+		mutate(tokB.ID),
+	}
+	for _, id := range wrongIDs {
+		env.svc.Revoke(id)
+	}
+
+	// Non-matching revokes leave both independently active tokens untouched.
+	resp, body := doRequest(t, env.client, http.MethodHead, tokA.URL, nil)
+	if resp.StatusCode != http.StatusOK || len(body) != 0 {
+		t.Fatalf("token A HEAD after non-matching revokes: status=%d body=%d, want 200/empty", resp.StatusCode, len(body))
+	}
+	wantHeader(t, resp.Header, "Content-Length", "100")
+	wantHeader(t, resp.Header, "Content-Type", "video/mp4")
+	resp, body = doRequest(t, env.client, http.MethodHead, tokB.URL, nil)
+	if resp.StatusCode != http.StatusOK || len(body) != 0 {
+		t.Fatalf("token B HEAD after non-matching revokes: status=%d body=%d, want 200/empty", resp.StatusCode, len(body))
+	}
+	wantHeader(t, resp.Header, "Content-Length", "150")
+	wantHeader(t, resp.Header, "Content-Type", "video/webm")
+
+	env.svc.Revoke(tokA.ID)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		resp, body := doRequest(t, env.client, method, tokA.URL, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("revoked token A %s: status = %d, want 404", method, resp.StatusCode)
+		}
+		if method == http.MethodGet && string(body) != "not found\n" {
+			t.Fatalf("revoked token A GET body = %q, want %q", body, "not found\n")
+		}
+		if method == http.MethodHead && len(body) != 0 {
+			t.Fatalf("revoked token A HEAD wrote %d body bytes", len(body))
+		}
+	}
+	if opens, closes, active := fsA.counts(); opens != 1 || closes != 1 || active != 0 {
+		t.Fatalf("fsA after revoking A: opens=%d closes=%d active=%d, want 1/1/0", opens, closes, active)
+	}
+
+	// B still serves full, HEAD, and Range requests from its own file.
+	resp, body = doRequest(t, env.client, http.MethodGet, tokB.URL, nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, patternBytes(0, 150)) {
+		t.Fatalf("token B GET after revoking A: status=%d len=%d, want 200/150 matching bytes", resp.StatusCode, len(body))
+	}
+	wantHeader(t, resp.Header, "Content-Type", "video/webm")
+	wantHeader(t, resp.Header, "Content-Length", "150")
+	resp, body = doRequest(t, env.client, http.MethodHead, tokB.URL, nil)
+	if resp.StatusCode != http.StatusOK || len(body) != 0 {
+		t.Fatalf("token B HEAD after revoking A: status=%d body=%d, want 200/empty", resp.StatusCode, len(body))
+	}
+	wantHeader(t, resp.Header, "Content-Length", "150")
+	resp, body = doRequest(t, env.client, http.MethodGet, tokB.URL, map[string]string{"Range": "bytes=10-29"})
+	if resp.StatusCode != http.StatusPartialContent || !bytes.Equal(body, patternBytes(10, 20)) {
+		t.Fatalf("token B Range after revoking A: status=%d body=%v, want 206/pattern bytes", resp.StatusCode, body)
+	}
+	wantHeader(t, resp.Header, "Content-Range", "bytes 10-29/150")
+	waitFor(t, 2*time.Second, "token B readers closed", func() bool {
+		opens, closes, active := fsB.counts()
+		return opens == 4 && closes == 4 && active == 0
+	})
+	for _, p := range openedPaths(fsB) {
+		if p != "/videos/b.webm" {
+			t.Fatalf("token B opened %q, want only /videos/b.webm", p)
+		}
+	}
+
+	// Revoking A again is harmless; revoking B leaves both dead.
+	env.svc.Revoke(tokA.ID)
+	env.svc.Revoke(tokB.ID)
+	for _, tok := range []Token{tokA, tokB} {
+		resp, _ := doRequest(t, env.client, http.MethodGet, tok.URL, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("token %q after its revoke: status = %d, want 404", tok.ID, resp.StatusCode)
+		}
+	}
+	if opensA, closesA, activeA := fsA.counts(); opensA != 1 || closesA != 1 || activeA != 0 {
+		t.Fatalf("fsA after all revokes: opens=%d closes=%d active=%d, want 1/1/0", opensA, closesA, activeA)
+	}
+	if opensB, closesB, activeB := fsB.counts(); opensB != 4 || closesB != 4 || activeB != 0 {
+		t.Fatalf("fsB after all revokes: opens=%d closes=%d active=%d, want 4/4/0", opensB, closesB, activeB)
+	}
+	if rec.count() != 0 {
+		t.Fatalf("error handler called: %+v", rec.snapshot())
+	}
+}
+
+func TestRevokeCancelsOnlyItsInFlightRequests(t *testing.T) {
+	t.Run("blocked ReadAt", func(t *testing.T) {
+		const size = 1 << 20
+		fsA := &fakeFS{size: size}
+		fsB := &fakeFS{size: size}
+		enteredA := make(chan struct{}, 1)
+		enteredB := make(chan struct{}, 1)
+		releaseB := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockB := func() { releaseOnce.Do(func() { close(releaseB) }) }
+		defer unblockB()
+
+		fsA.readHook = func(r *fakeReader, p []byte, off int64) (int, error) {
+			if r.callCount() == 1 {
+				select {
+				case enteredA <- struct{}{}:
+				default:
+				}
+				<-r.closed
+				return 0, net.ErrClosed
+			}
+			return fillPattern(size, off, p)
+		}
+		fsB.readHook = func(r *fakeReader, p []byte, off int64) (int, error) {
+			if r.callCount() == 1 {
+				select {
+				case enteredB <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseB:
+					return fillPattern(size, off, p)
+				case <-r.closed:
+					return 0, net.ErrClosed
+				case <-r.ctx.Done():
+					return 0, r.ctx.Err()
+				}
+			}
+			return fillPattern(size, off, p)
+		}
+
+		env := newTestEnv(t, fsA, "/videos/a.mp4")
+		tokA := env.tok
+		tokB := env.activate(t, fsB, "/videos/b.mp4")
+		rec := &errorRecorder{}
+		env.svc.SetErrorHandler(rec.handle)
+
+		doneA := startStreamGET(env.client, tokA)
+		doneB := startStreamGET(env.client, tokB)
+		waitForSignal(t, enteredA, "A ReadAt entry")
+		waitForSignal(t, enteredB, "B ReadAt entry")
+		for name, fs := range map[string]*fakeFS{"A": fsA, "B": fsB} {
+			if opens, closes, active := fs.counts(); opens != 1 || closes != 0 || active != 1 {
+				t.Fatalf("%s while blocked: opens=%d closes=%d active=%d, want 1/0/1", name, opens, closes, active)
+			}
+		}
+
+		env.svc.Revoke(tokA.ID)
+		outA := receiveWithin(t, doneA, "A request after Revoke")
+		if outA.err == nil {
+			t.Fatalf("revoked A request completed cleanly (status %d, %d body bytes)", outA.status, len(outA.body))
+		}
+		waitFor(t, 2*time.Second, "A reader closed by Revoke", func() bool {
+			opens, closes, active := fsA.counts()
+			return opens == 1 && closes == 1 && active == 0
+		})
+		if rec.count() != 0 {
+			t.Fatalf("error handler called for revoked A: %+v", rec.snapshot())
+		}
+
+		// B's own in-flight request must remain blocked and open.
+		time.Sleep(20 * time.Millisecond)
+		select {
+		case out := <-doneB:
+			t.Fatalf("B in-flight request finished when only A was revoked: %+v", out)
+		default:
+		}
+		if opens, closes, active := fsB.counts(); opens != 1 || closes != 0 || active != 1 {
+			t.Fatalf("B in-flight after revoking A: opens=%d closes=%d active=%d, want 1/0/1", opens, closes, active)
+		}
+
+		// B also accepts an independent HEAD while its first request is stalled.
+		resp, body := doRequest(t, env.client, http.MethodHead, tokB.URL, nil)
+		if resp.StatusCode != http.StatusOK || len(body) != 0 {
+			t.Fatalf("B HEAD while B GET is blocked: status=%d body=%d, want 200/empty", resp.StatusCode, len(body))
+		}
+		wantHeader(t, resp.Header, "Content-Length", strconv.Itoa(size))
+		waitFor(t, 2*time.Second, "B HEAD reader closed", func() bool {
+			opens, closes, active := fsB.counts()
+			return opens == 2 && closes == 1 && active == 1
+		})
+
+		// A stays dead for new requests and opens nothing.
+		resp, _ = doRequest(t, env.client, http.MethodGet, tokA.URL, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("revoked A new GET: status = %d, want 404", resp.StatusCode)
+		}
+		if opens, closes, active := fsA.counts(); opens != 1 || closes != 1 || active != 0 {
+			t.Fatalf("fsA after new 404: opens=%d closes=%d active=%d, want 1/1/0", opens, closes, active)
+		}
+
+		// Let B's original response drain; it must complete with full content.
+		unblockB()
+		outB := receiveWithin(t, doneB, "B request after release")
+		if outB.err != nil {
+			t.Fatalf("B in-flight request failed after A was revoked: %v", outB.err)
+		}
+		if outB.status != http.StatusOK {
+			t.Fatalf("B in-flight status = %d, want 200", outB.status)
+		}
+		if want := patternBytes(0, size); !bytes.Equal(outB.body, want) {
+			t.Fatalf("B in-flight body mismatch: got %d bytes, want %d", len(outB.body), size)
+		}
+		waitFor(t, 2*time.Second, "B in-flight reader closed", func() bool {
+			opens, closes, active := fsB.counts()
+			return opens == 2 && closes == 2 && active == 0
+		})
+
+		// B remains usable after A's in-flight request was torn down.
+		resp, body = doRequest(t, env.client, http.MethodGet, tokB.URL, map[string]string{"Range": "bytes=123-456"})
+		if resp.StatusCode != http.StatusPartialContent || !bytes.Equal(body, patternBytes(123, 334)) {
+			t.Fatalf("B Range after revoking A: status=%d len=%d, want 206/334 matching bytes", resp.StatusCode, len(body))
+		}
+		wantHeader(t, resp.Header, "Content-Range", fmt.Sprintf("bytes 123-456/%d", size))
+		resp, body = doRequest(t, env.client, http.MethodGet, tokA.URL, nil)
+		if resp.StatusCode != http.StatusNotFound || len(body) == 0 {
+			t.Fatalf("A after all B traffic: status=%d body=%d, want 404 with body", resp.StatusCode, len(body))
+		}
+		waitFor(t, 2*time.Second, "B final reader closed", func() bool {
+			opens, closes, active := fsB.counts()
+			return opens == 3 && closes == 3 && active == 0
+		})
+		if opens, closes, active := fsA.counts(); opens != 1 || closes != 1 || active != 0 {
+			t.Fatalf("fsA final: opens=%d closes=%d active=%d, want 1/1/0", opens, closes, active)
+		}
+		if rec.count() != 0 {
+			t.Fatalf("error handler called: %+v", rec.snapshot())
+		}
+	})
+
+	t.Run("blocked Open", func(t *testing.T) {
+		fsA := &fakeFS{size: 100}
+		fsB := &fakeFS{size: 300}
+		enteredA := make(chan struct{}, 1)
+		enteredB := make(chan struct{}, 1)
+		releaseB := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockB := func() { releaseOnce.Do(func() { close(releaseB) }) }
+		defer unblockB()
+
+		fsA.openHook = func(ctx context.Context, call int, p string) error {
+			if call == 1 {
+				select {
+				case enteredA <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+		fsB.openHook = func(ctx context.Context, call int, p string) error {
+			if call == 1 {
+				select {
+				case enteredB <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseB:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+
+		env := newTestEnv(t, fsA, "/open/a.mp4")
+		tokA := env.tok
+		tokB := env.activate(t, fsB, "/open/b.mp4")
+		rec := &errorRecorder{}
+		env.svc.SetErrorHandler(rec.handle)
+		handler := env.svc.Handler()
+
+		type handlerOutcome struct {
+			code int
+			body []byte
+		}
+		start := func(tok Token) <-chan handlerOutcome {
+			done := make(chan handlerOutcome, 1)
+			go func() {
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, tok.URL, nil))
+				done <- handlerOutcome{code: recorder.Code, body: recorder.Body.Bytes()}
+			}()
+			return done
+		}
+		doneA := start(tokA)
+		doneB := start(tokB)
+		waitForSignal(t, enteredA, "A Open entry")
+		waitForSignal(t, enteredB, "B Open entry")
+		for name, fs := range map[string]*fakeFS{"A": fsA, "B": fsB} {
+			opens, closes, active := fs.counts()
+			if opens != 1 || closes != 0 || active != 0 || len(fs.readerSnaps()) != 0 {
+				t.Fatalf("%s while Open blocked: opens=%d closes=%d active=%d readers=%d, want 1/0/0/0", name, opens, closes, active, len(fs.readerSnaps()))
+			}
+		}
+
+		env.svc.Revoke(tokA.ID)
+		outA := receiveWithin(t, doneA, "A handler after Revoke")
+		if outA.code != http.StatusNotFound {
+			t.Fatalf("A revoked during Open: code = %d, want 404", outA.code)
+		}
+		if string(outA.body) != "not found\n" {
+			t.Fatalf("A revoked during Open body = %q, want %q", outA.body, "not found\n")
+		}
+		if opens, closes, active := fsA.counts(); opens != 1 || closes != 0 || active != 0 {
+			t.Fatalf("fsA after revoked Open: opens=%d closes=%d active=%d, want 1/0/0", opens, closes, active)
+		}
+		if rec.count() != 0 {
+			t.Fatalf("error handler called for revoked Open: %+v", rec.snapshot())
+		}
+
+		// B's Open remains pending until its own operation is released.
+		time.Sleep(20 * time.Millisecond)
+		select {
+		case out := <-doneB:
+			t.Fatalf("B handler finished when only A was revoked: %+v", out)
+		default:
+		}
+		if opens, closes, active := fsB.counts(); opens != 1 || closes != 0 || active != 0 {
+			t.Fatalf("fsB while B Open still blocked: opens=%d closes=%d active=%d, want 1/0/0", opens, closes, active)
+		}
+		unblockB()
+		outB := receiveWithin(t, doneB, "B handler after release")
+		if outB.code != http.StatusOK || !bytes.Equal(outB.body, patternBytes(0, 300)) {
+			t.Fatalf("B after releasing Open: code=%d len=%d, want 200/300 matching bytes", outB.code, len(outB.body))
+		}
+		waitFor(t, 2*time.Second, "B Open reader closed", func() bool {
+			opens, closes, active := fsB.counts()
+			return opens == 1 && closes == 1 && active == 0
+		})
+
+		// B is still live; A stays 404 and never opens again.
+		resp, body := doRequest(t, env.client, http.MethodHead, tokB.URL, nil)
+		if resp.StatusCode != http.StatusOK || len(body) != 0 {
+			t.Fatalf("B HEAD after revoking A: status=%d body=%d, want 200/empty", resp.StatusCode, len(body))
+		}
+		wantHeader(t, resp.Header, "Content-Length", "300")
+		waitFor(t, 2*time.Second, "B HEAD reader closed", func() bool {
+			opens, closes, active := fsB.counts()
+			return opens == 2 && closes == 2 && active == 0
+		})
+		resp, body = doRequest(t, env.client, http.MethodGet, tokA.URL, nil)
+		if resp.StatusCode != http.StatusNotFound || len(body) == 0 {
+			t.Fatalf("A after revoked Open: status=%d body=%d, want 404 with body", resp.StatusCode, len(body))
+		}
+		if opens, closes, active := fsA.counts(); opens != 1 || closes != 0 || active != 0 {
+			t.Fatalf("fsA final after Open isolation: opens=%d closes=%d active=%d, want 1/0/0", opens, closes, active)
+		}
+		if rec.count() != 0 {
+			t.Fatalf("error handler called: %+v", rec.snapshot())
+		}
+	})
+}
+
+func TestRevokeAllCancelsAllTokens(t *testing.T) {
+	const size = 1 << 20
+	fsA := &fakeFS{size: size}
+	enteredA := make(chan struct{}, 1)
+	fsA.readHook = func(r *fakeReader, p []byte, off int64) (int, error) {
+		if r.callCount() == 1 {
+			select {
+			case enteredA <- struct{}{}:
+			default:
+			}
+			<-r.closed
+			return 0, net.ErrClosed
+		}
+		return fillPattern(size, off, p)
+	}
+	env := newTestEnv(t, fsA, "/videos/a.mp4")
+	tokA := env.tok
+	fsB := &fakeFS{size: 200}
+	tokB := env.activate(t, fsB, "/videos/b.mp4")
+	fsC := &fakeFS{size: 0}
+	tokC := env.activate(t, fsC, "/empty.mp4")
+	rec := &errorRecorder{}
+	env.svc.SetErrorHandler(rec.handle)
+
+	doneA := startStreamGET(env.client, tokA)
+	waitForSignal(t, enteredA, "A ReadAt entry")
+	env.svc.RevokeAll()
+	outA := receiveWithin(t, doneA, "A request after RevokeAll")
+	if outA.err == nil {
+		t.Fatalf("A in-flight request completed cleanly after RevokeAll (status %d, %d bytes)", outA.status, len(outA.body))
+	}
+	waitFor(t, 2*time.Second, "A reader closed by RevokeAll", func() bool {
+		opens, closes, active := fsA.counts()
+		return opens == 1 && closes == 1 && active == 0
+	})
+	if rec.count() != 0 {
+		t.Fatalf("error handler called for RevokeAll: %+v", rec.snapshot())
+	}
+
+	all := []Token{tokA, tokB, tokC}
+	for i, tok := range all {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			resp, body := doRequest(t, env.client, method, tok.URL, nil)
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("token #%d %s after RevokeAll: status = %d, want 404", i, method, resp.StatusCode)
+			}
+			if method == http.MethodGet && string(body) != "not found\n" {
+				t.Fatalf("token #%d GET after RevokeAll body = %q, want %q", i, body, "not found\n")
+			}
+			if method == http.MethodHead && len(body) != 0 {
+				t.Fatalf("token #%d HEAD after RevokeAll wrote %d body bytes", i, len(body))
+			}
+		}
+	}
+	for name, fs := range map[string]*fakeFS{"A": fsA, "B": fsB, "C": fsC} {
+		opens, closes, active := fs.counts()
+		wantOpens := 0
+		if name == "A" {
+			wantOpens = 1
+		}
+		if opens != wantOpens || closes != wantOpens || active != 0 {
+			t.Fatalf("%s after RevokeAll 404s: opens=%d closes=%d active=%d, want %d/%d/0", name, opens, closes, active, wantOpens, wantOpens)
+		}
+	}
+	env.svc.mu.RLock()
+	registered := len(env.svc.active)
+	env.svc.mu.RUnlock()
+	if registered != 0 {
+		t.Fatalf("registered tokens after RevokeAll = %d, want 0", registered)
+	}
+
+	// RevokeAll is repeatable and does not close the service.
+	env.svc.RevokeAll()
+	env.svc.RevokeAll()
+	fsD := &fakeFS{size: 32}
+	tokD := env.activate(t, fsD, "/after-revoke-all.webm")
+	resp, body := doRequest(t, env.client, http.MethodGet, tokD.URL, nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, patternBytes(0, 32)) {
+		t.Fatalf("token activated after RevokeAll: status=%d len=%d, want 200/32 matching bytes", resp.StatusCode, len(body))
+	}
+	wantHeader(t, resp.Header, "Content-Type", "video/webm")
+	waitFor(t, 2*time.Second, "new token reader closed", func() bool {
+		opens, closes, active := fsD.counts()
+		return opens == 1 && closes == 1 && active == 0
+	})
+	env.svc.mu.RLock()
+	registered = len(env.svc.active)
+	_, hasD := env.svc.active[tokD.ID]
+	env.svc.mu.RUnlock()
+	if registered != 1 || !hasD {
+		t.Fatalf("registered tokens after new activation = %d (has new=%v), want 1", registered, hasD)
+	}
+	if rec.count() != 0 {
+		t.Fatalf("error handler called: %+v", rec.snapshot())
+	}
+}
+
+func TestRevokeAndCloseUnblockBlockedBodyWrites(t *testing.T) {
+	type handlerResult struct {
+		panicked any
+	}
+	runHandler := func(handler http.Handler, tok Token, w http.ResponseWriter) <-chan handlerResult {
+		done := make(chan handlerResult, 1)
+		go func() {
+			var p any
+			func() {
+				defer func() { p = recover() }()
+				handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tok.URL, nil))
+			}()
+			done <- handlerResult{panicked: p}
+		}()
+		return done
+	}
+
+	t.Run("Revoke only the revoked token's blocked write", func(t *testing.T) {
+		const sizeA = 1 << 20
+		const sizeB = 512
+		fsA := &fakeFS{size: sizeA}
+		env := newTestEnv(t, fsA, "/videos/a.mp4")
+		tokA := env.tok
+		fsB := &fakeFS{size: sizeB}
+		tokB := env.activate(t, fsB, "/videos/b.mp4")
+		rec := &errorRecorder{}
+		env.svc.SetErrorHandler(rec.handle)
+		handler := env.svc.Handler()
+
+		wa := newBlockingResponseWriter()
+		wb := newBlockingResponseWriter()
+		defer wa.expire()
+		defer wb.release()
+		doneA := runHandler(handler, tokA, wa)
+		doneB := runHandler(handler, tokB, wb)
+		waitForSignal(t, wa.started, "A blocked body write")
+		waitForSignal(t, wb.started, "B blocked body write")
+		for name, fs := range map[string]*fakeFS{"A": fsA, "B": fsB} {
+			if opens, closes, active := fs.counts(); opens != 1 || closes != 0 || active != 1 {
+				t.Fatalf("%s while body write blocked: opens=%d closes=%d active=%d, want 1/0/1", name, opens, closes, active)
+			}
+		}
+
+		env.svc.Revoke(tokA.ID)
+		outA := receiveWithin(t, doneA, "A handler after Revoke")
+		if outA.panicked != http.ErrAbortHandler {
+			t.Fatalf("A blocked body write after Revoke panicked with %v, want http.ErrAbortHandler", outA.panicked)
+		}
+		waitFor(t, 2*time.Second, "A reader closed after blocked write", func() bool {
+			opens, closes, active := fsA.counts()
+			return opens == 1 && closes == 1 && active == 0
+		})
+		if rec.count() != 0 {
+			t.Fatalf("error handler called for revoked blocked write: %+v", rec.snapshot())
+		}
+
+		// B's blocked body write is independent: neither canceled nor expired.
+		time.Sleep(20 * time.Millisecond)
+		select {
+		case out := <-doneB:
+			t.Fatalf("B blocked write finished when only A was revoked: %+v", out)
+		default:
+		}
+		select {
+		case <-wb.expired:
+			t.Fatal("revoking A expired B's write deadline")
+		default:
+		}
+		if opens, closes, active := fsB.counts(); opens != 1 || closes != 0 || active != 1 {
+			t.Fatalf("B while A was revoked: opens=%d closes=%d active=%d, want 1/0/1", opens, closes, active)
+		}
+
+		// Once B's blocked write is allowed to complete, the full response succeeds.
+		wb.release()
+		outB := receiveWithin(t, doneB, "B handler after write release")
+		if outB.panicked != nil {
+			t.Fatalf("B handler panicked after its write was released: %v", outB.panicked)
+		}
+		if status, written := wb.state(); status != http.StatusOK || written != sizeB {
+			t.Fatalf("B completed response: status=%d written=%d, want 200/%d", status, written, sizeB)
+		}
+		waitFor(t, 2*time.Second, "B reader closed after released write", func() bool {
+			opens, closes, active := fsB.counts()
+			return opens == 1 && closes == 1 && active == 0
+		})
+
+		// A stays dead; B serves normal traffic after A was revoked.
+		resp, _ := doRequest(t, env.client, http.MethodGet, tokA.URL, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("A after blocked-write revocation: status = %d, want 404", resp.StatusCode)
+		}
+		resp, body := doRequest(t, env.client, http.MethodGet, tokB.URL, nil)
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(body, patternBytes(0, sizeB)) {
+			t.Fatalf("B GET after A was revoked: status=%d len=%d, want 200/%d matching bytes", resp.StatusCode, len(body), sizeB)
+		}
+		wantHeader(t, resp.Header, "Content-Length", strconv.Itoa(sizeB))
+		waitFor(t, 2*time.Second, "B normal reader closed", func() bool {
+			opens, closes, active := fsB.counts()
+			return opens == 2 && closes == 2 && active == 0
+		})
+		if opens, closes, active := fsA.counts(); opens != 1 || closes != 1 || active != 0 {
+			t.Fatalf("fsA after 404: opens=%d closes=%d active=%d, want 1/1/0", opens, closes, active)
+		}
+		if rec.count() != 0 {
+			t.Fatalf("error handler called: %+v", rec.snapshot())
+		}
+	})
+
+	t.Run("Close cancels every blocked write", func(t *testing.T) {
+		const size = 1 << 20
+		fsA := &fakeFS{size: size}
+		env := newTestEnv(t, fsA, "/videos/a.mp4")
+		tokA := env.tok
+		fsB := &fakeFS{size: 512}
+		tokB := env.activate(t, fsB, "/videos/b.mp4")
+		rec := &errorRecorder{}
+		env.svc.SetErrorHandler(rec.handle)
+		handler := env.svc.Handler()
+
+		wa := newBlockingResponseWriter()
+		wb := newBlockingResponseWriter()
+		defer wa.expire()
+		defer wb.expire()
+		doneA := runHandler(handler, tokA, wa)
+		doneB := runHandler(handler, tokB, wb)
+		waitForSignal(t, wa.started, "A blocked body write")
+		waitForSignal(t, wb.started, "B blocked body write")
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- env.svc.Close() }()
+		if err := receiveWithin(t, closeDone, "Close with blocked body writes"); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		for i, done := range []<-chan handlerResult{doneA, doneB} {
+			out := receiveWithin(t, done, "blocked-write handler after Close")
+			if out.panicked != http.ErrAbortHandler {
+				t.Fatalf("blocked-write handler #%d after Close panicked with %v, want http.ErrAbortHandler", i, out.panicked)
+			}
+		}
+		for name, fs := range map[string]*fakeFS{"A": fsA, "B": fsB} {
+			waitFor(t, 2*time.Second, name+" reader closed by Close", func() bool {
+				opens, closes, active := fs.counts()
+				return opens == 1 && closes == 1 && active == 0
+			})
+		}
+		if rec.count() != 0 {
+			t.Fatalf("error handler called on Close: %+v", rec.snapshot())
+		}
+		for i, tok := range []Token{tokA, tokB} {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, tok.URL, nil))
+			if recorder.Code != http.StatusNotFound {
+				t.Fatalf("token #%d after Close: code = %d, want 404", i, recorder.Code)
+			}
+		}
+		if _, err := env.svc.Activate(fsA, "/x.mp4", 10); !errors.Is(err, ErrClosed) {
+			t.Fatalf("Activate after Close = %v, want ErrClosed", err)
+		}
+		if err := env.svc.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+	})
+}
+
+func TestRevokeUnblocksRealLoopbackBodyWrite(t *testing.T) {
+	const size = 1 << 30 // 1 GiB virtual file; the client never drains it.
+	fsA := &fakeFS{size: size}
+	svc, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ts := httptest.NewUnstartedServer(svc.Handler())
+	connClosed := make(chan struct{})
+	var closeOnce sync.Once
+	ts.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closeOnce.Do(func() { close(connClosed) })
+		}
+	}
+	ts.Start()
+	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		if err := svc.Close(); err != nil {
+			t.Errorf("svc.Close: %v", err)
+		}
+	})
+	svc.baseURL = ts.URL
+
+	tokA, err := svc.Activate(fsA, "/videos/a.mp4", size)
+	if err != nil {
+		t.Fatalf("Activate A: %v", err)
+	}
+	fsB := &fakeFS{size: 256}
+	tokB, err := svc.Activate(fsB, "/videos/b.mp4", fsB.size)
+	if err != nil {
+		t.Fatalf("Activate B: %v", err)
+	}
+	rec := &errorRecorder{}
+	svc.SetErrorHandler(rec.handle)
+
+	raw, err := net.DialTimeout("tcp4", ts.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial real loopback server: %v", err)
+	}
+	defer raw.Close()
+	host := ts.Listener.Addr().String()
+	request := fmt.Sprintf("GET /v/%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", tokA.ID, host)
+	if _, err := io.WriteString(raw, request); err != nil {
+		t.Fatalf("write raw GET: %v", err)
+	}
+
+	// Do not read from raw. Wait until ReadAt stops making progress, which
+	// means ServeContent has filled the loopback buffers and is blocked in
+	// ResponseWriter.Write.
+	deadline := time.Now().Add(5 * time.Second)
+	var lastRead int64
+	stableSince := time.Now()
+	for {
+		snaps := fsA.readerSnaps()
+		if len(snaps) == 1 {
+			if n := snaps[0].TotalRead; n != lastRead {
+				lastRead = n
+				stableSince = time.Now()
+			}
+		}
+		if lastRead > 0 && time.Since(stableSince) >= 100*time.Millisecond {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server did not reach a blocked body write (read %d of %d bytes, readers=%d)", lastRead, size, len(snaps))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if lastRead >= size {
+		t.Fatalf("server read the entire %d-byte file despite an unread loopback client", size)
+	}
+	select {
+	case <-connClosed:
+		t.Fatal("real loopback connection closed before Revoke; response was not blocked")
+	default:
+	}
+
+	svc.Revoke(tokA.ID)
+	select {
+	case <-connClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("real loopback connection stayed blocked after Revoke (server had read %d bytes)", lastRead)
+	}
+	waitFor(t, 2*time.Second, "A reader closed after real blocked write", func() bool {
+		opens, closes, active := fsA.counts()
+		return opens == 1 && closes == 1 && active == 0
+	})
+	if rec.count() != 0 {
+		t.Fatalf("error handler called for revoked blocked write: %+v", rec.snapshot())
+	}
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, _ := doRequest(t, client, http.MethodGet, tokA.URL, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("A after real blocked-write revocation: status = %d, want 404", resp.StatusCode)
+	}
+	resp, body := doRequest(t, client, http.MethodGet, tokB.URL, nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, patternBytes(0, 256)) {
+		t.Fatalf("B after revoking A's real blocked write: status=%d len=%d, want 200/256 matching bytes", resp.StatusCode, len(body))
+	}
+	waitFor(t, 2*time.Second, "B reader closed", func() bool {
+		opens, closes, active := fsB.counts()
+		return opens == 1 && closes == 1 && active == 0
+	})
+	if rec.count() != 0 {
+		t.Fatalf("error handler called: %+v", rec.snapshot())
 	}
 }

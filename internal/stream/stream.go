@@ -1,12 +1,13 @@
-// Package stream implements the local loopback HTTP server that exposes the
-// single video currently being previewed to the native media player.
+// Package stream implements the local loopback HTTP server that exposes
+// previewed video files to native media players.
 //
 // The service listens on 127.0.0.1 with an OS-assigned port only. Each
 // activation registers one unguessable URL-safe token that maps to a remote
-// file (never the remote path in the URL). Every HTTP request opens its own
-// independent read-only remote handle and serves bytes from it with HTTP
-// Range semantics, without buffering the whole file or writing temporary
-// copies to disk.
+// file (never the remote path in the URL). Multiple tokens may be active at
+// the same time and are revoked independently by token ID; RevokeAll and Close
+// revoke every registered token. Every HTTP request opens its own independent
+// read-only remote handle and serves bytes from it with HTTP Range semantics,
+// without buffering the whole file or writing temporary copies to disk.
 package stream
 
 import (
@@ -57,8 +58,8 @@ type Token struct {
 // token whose request failed so callers can ignore stale tokens.
 type ErrorHandler func(tokenID string, err error)
 
-// Service is a loopback-only HTTP Range server for one active token at a time.
-// It is safe for concurrent use.
+// Service is a loopback-only HTTP Range server for concurrently active,
+// independently revocable stream tokens. It is safe for concurrent use.
 type Service struct {
 	ln  net.Listener
 	srv *http.Server
@@ -74,7 +75,7 @@ type Service struct {
 	serveErr error
 
 	mu         sync.RWMutex
-	active     *activeToken
+	active     map[string]*activeToken // guarded by mu
 	errHandler ErrorHandler
 	closed     bool
 
@@ -102,6 +103,7 @@ func New() (*Service, error) {
 	s := &Service{
 		ln:     ln,
 		addr:   ln.Addr().String(),
+		active: make(map[string]*activeToken),
 		ctx:    ctx,
 		cancel: cancel,
 		done:   make(chan struct{}),
@@ -142,27 +144,21 @@ func (s *Service) SetErrorHandler(fn ErrorHandler) {
 	s.mu.Unlock()
 }
 
-// Activate revokes any previous token and registers fs/path/size as the one
-// active stream. The returned Token carries a fresh random URL-safe ID and its
+// Activate validates fs/path/size and registers fs/path/size as a new,
+// independently revocable stream. It does not affect any token that is already
+// active. The returned Token carries a fresh random URL-safe ID and its
 // loopback URL of the form http://127.0.0.1:<port>/v/<token>.
 //
-// The previous token is revoked even if validation of the new request fails.
-// Activate returns an error for a nil FS, a negative size, or after Close.
+// Invalid arguments (a nil FS or a negative size) are rejected without
+// revoking or changing existing tokens. A zero size is valid. After Close,
+// Activate returns ErrClosed and registers nothing.
 func (s *Service) Activate(fs remote.FS, remotePath string, size int64) (Token, error) {
-	// Revoke the previous token first so there is never more than one active
-	// token and a caller switching previews cannot keep the old stream alive.
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
 		return Token{}, ErrClosed
 	}
-	old := s.active
-	s.active = nil
-	s.mu.Unlock()
-	if old != nil {
-		old.cancel()
-	}
-
 	if size < 0 {
 		return Token{}, fmt.Errorf("stream: invalid file size %d", size)
 	}
@@ -170,77 +166,90 @@ func (s *Service) Activate(fs remote.FS, remotePath string, size int64) (Token, 
 		return Token{}, errors.New("stream: nil remote fs")
 	}
 
-	raw := make([]byte, tokenRandomBytes)
-	if _, err := rand.Read(raw); err != nil {
-		return Token{}, fmt.Errorf("stream: generate token: %w", err)
-	}
-	id := base64.RawURLEncoding.EncodeToString(raw)
+	for {
+		raw := make([]byte, tokenRandomBytes)
+		if _, err := rand.Read(raw); err != nil {
+			return Token{}, fmt.Errorf("stream: generate token: %w", err)
+		}
+		id := base64.RawURLEncoding.EncodeToString(raw)
 
-	s.mu.Lock()
-	if s.closed {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return Token{}, ErrClosed
+		}
+		if s.active == nil {
+			s.active = make(map[string]*activeToken)
+		}
+		if _, exists := s.active[id]; exists {
+			// Never overwrite a live stream if the random source repeats an ID.
+			s.mu.Unlock()
+			continue
+		}
+		tokCtx, cancel := context.WithCancel(s.ctx)
+		tok := &activeToken{
+			id:     id,
+			fs:     fs,
+			path:   remotePath,
+			size:   size,
+			ctx:    tokCtx,
+			cancel: cancel,
+		}
+		s.active[id] = tok
+		base := strings.TrimRight(s.baseURL, "/")
 		s.mu.Unlock()
-		return Token{}, ErrClosed
-	}
-	// Another concurrent Activate may have installed a token after we cleared
-	// the previous one; revoke it so only the token installed here remains.
-	if old := s.active; old != nil {
-		s.active = nil
-		old.cancel()
-	}
-	tokCtx, cancel := context.WithCancel(s.ctx)
-	tok := &activeToken{
-		id:     id,
-		fs:     fs,
-		path:   remotePath,
-		size:   size,
-		ctx:    tokCtx,
-		cancel: cancel,
-	}
-	s.active = tok
-	base := strings.TrimRight(s.baseURL, "/")
-	s.mu.Unlock()
 
-	return Token{ID: id, URL: base + routePrefix + id}, nil
+		return Token{ID: id, URL: base + routePrefix + id}, nil
+	}
 }
 
-// Revoke cancels and forgets the active token if tokenID matches it. A
-// non-matching (stale) token ID has no effect on the current token.
+// Revoke cancels and forgets the active token whose ID matches tokenID. Other
+// active tokens are unaffected, and a non-matching or already-revoked ID is a
+// no-op. Matching uses a constant-time comparison.
 func (s *Service) Revoke(tokenID string) {
 	s.mu.Lock()
-	var old *activeToken
-	if s.active != nil && sameToken(s.active.id, tokenID) {
-		old = s.active
-		s.active = nil
+	tok := s.active[tokenID]
+	if tok != nil && sameToken(tok.id, tokenID) {
+		delete(s.active, tok.id)
+	} else {
+		tok = nil
 	}
 	s.mu.Unlock()
-	if old != nil {
-		old.cancel()
+	if tok != nil {
+		tok.cancel()
 	}
 }
 
-// RevokeAll cancels and forgets the active token, if any.
+// RevokeAll cancels and forgets every active token. It is safe to call
+// repeatedly and concurrently with Activate.
 func (s *Service) RevokeAll() {
 	s.mu.Lock()
-	old := s.active
-	s.active = nil
+	old := make([]*activeToken, 0, len(s.active))
+	for id, tok := range s.active {
+		old = append(old, tok)
+		delete(s.active, id)
+	}
 	s.mu.Unlock()
-	if old != nil {
-		old.cancel()
+	for _, tok := range old {
+		tok.cancel()
 	}
 }
 
-// Close revokes the active token, cancels the token/service contexts, closes
-// the HTTP server and listener, and waits for Serve to exit. It is idempotent
-// and returns the same result on repeated calls.
+// Close revokes all active tokens, cancels the token and service contexts,
+// closes the HTTP server and listener, and waits for Serve to exit. It is
+// idempotent and returns the same result on repeated calls.
 func (s *Service) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
-		old := s.active
-		s.active = nil
+		old := make([]*activeToken, 0, len(s.active))
+		for id, tok := range s.active {
+			old = append(old, tok)
+			delete(s.active, id)
+		}
 		s.mu.Unlock()
-		if old != nil {
-			old.cancel()
+		for _, tok := range old {
+			tok.cancel()
 		}
 		s.cancel()
 
@@ -278,7 +287,7 @@ func (s *Service) notifyError(tokenID string, err error) {
 	}
 }
 
-// lookup resolves a strict "/v/<token>" request path to the active token.
+// lookup resolves a strict "/v/<token>" request path to its registered token.
 func (s *Service) lookup(requestPath string) (*activeToken, bool) {
 	if !strings.HasPrefix(requestPath, routePrefix) {
 		return nil, false
@@ -288,7 +297,7 @@ func (s *Service) lookup(requestPath string) (*activeToken, bool) {
 		return nil, false
 	}
 	s.mu.RLock()
-	tok := s.active
+	tok := s.active[id]
 	s.mu.RUnlock()
 	if tok == nil || !sameToken(tok.id, id) {
 		return nil, false
@@ -307,6 +316,10 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTextError(w, r, http.StatusNotFound, "not found")
 		return
 	}
+	if tok.ctx.Err() != nil {
+		writeTextError(w, r, http.StatusNotFound, "not found")
+		return
+	}
 
 	// net/http.ServeContent ignores Range on an empty representation and, for
 	// some suffix forms, would emit a zero-byte 206 with an invalid
@@ -319,8 +332,9 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Merge request cancellation (client gone) with token cancellation
-	// (revoked, rotated, or service closed). Open and every ReadAt see it.
+	// Merge request cancellation (client gone) with this token's cancellation
+	// (revoked or service closed). Open and every ReadAt only see this token's
+	// lifetime; other tokens have independent contexts.
 	ctx, cancel := mergeContext(r.Context(), tok.ctx)
 	defer cancel()
 
@@ -348,7 +362,7 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	stopClose := context.AfterFunc(ctx, closeReader)
 	defer stopClose()
 
-	// Open may have raced with a revocation or client disconnect.
+	// Open may have raced with this token's revocation or a client disconnect.
 	if r.Context().Err() != nil {
 		return
 	}
@@ -356,6 +370,14 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTextError(w, r, http.StatusNotFound, "not found")
 		return
 	}
+
+	// Now that bytes are about to be streamed, make a blocked response write
+	// abortable too. The deadline is armed only after Open succeeds so a token
+	// revoked during Open can still write its 404 response. Response writers
+	// that cannot set deadlines simply ignore this best-effort hook; the remote
+	// handle is still closed by stopClose above.
+	stopWriteWatch := watchWriteCancellation(w, ctx)
+	defer stopWriteWatch()
 
 	h := w.Header()
 	h.Set("Content-Type", ContentTypeFor(tok.path))
@@ -400,6 +422,24 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.notifyError(tok.id, fmt.Errorf("stream: read %q: %w", tok.path, readErr))
 	}
 	panic(http.ErrAbortHandler)
+}
+
+// watchWriteCancellation expires the response's write deadline when ctx is
+// canceled, unblocking a Write that is stalled on a slow client. stop waits for
+// an already-started callback so ResponseController is never used after the
+// handler returns.
+func watchWriteCancellation(w http.ResponseWriter, ctx context.Context) (stop func()) {
+	rc := http.NewResponseController(w)
+	done := make(chan struct{})
+	stopAsync := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = rc.SetWriteDeadline(time.Now())
+	})
+	return func() {
+		if !stopAsync() {
+			<-done
+		}
+	}
 }
 
 // trackedReadSeeker records the first non-EOF error from the remote reader and

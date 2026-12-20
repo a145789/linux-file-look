@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,7 +36,7 @@ func testPNG(t *testing.T, width, height int) []byte {
 	return buf.Bytes()
 }
 
-func TestPreviewTextVariants(t *testing.T) {
+func TestViewerTextVariants(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)
 	notePath := home + "/note.txt"
@@ -71,21 +72,30 @@ func TestPreviewTextVariants(t *testing.T) {
 	env.connectOK()
 
 	t.Run("utf8 text ready", func(t *testing.T) {
-		env.selectDebounced(notePath)
-		m := env.waitPreview("note preview", PreviewReady)
+		v := env.activateViewer(notePath)
+		if env.app.ViewerForPath(notePath) != v || len(env.app.Viewers()) != 1 {
+			t.Fatalf("viewer not registered for %q: %v", notePath, env.app.Viewers())
+		}
+		if got := v.Entry(); got.Path != notePath || got.Name != "note.txt" || !v.CanDownload() {
+			t.Fatalf("viewer entry=%+v CanDownload=%v", got, v.CanDownload())
+		}
+		m := env.waitViewer("note viewer", v, PreviewReady)
 		if m.Kind != PreviewText || !m.HasEntry || m.Name != "note.txt" || m.TypeLabel != "TXT" || m.Size != int64(len(noteData)) {
-			t.Fatalf("text preview metadata = %+v", m)
+			t.Fatalf("text viewer metadata = %+v", m)
 		}
 		if m.Text != string(noteData) || m.Truncated || m.Empty || m.Message != "" || !m.CanDownload || m.CanRetry || m.Image != nil || m.VideoURL != "" || m.Token != "" {
-			t.Fatalf("text preview content/flags = %+v", m)
+			t.Fatalf("text viewer content/flags = %+v", m)
 		}
 	})
 
 	t.Run("empty file", func(t *testing.T) {
-		env.selectDebounced(emptyPath)
-		m := env.waitPreview("empty preview", PreviewReady)
+		v := env.activateViewer(emptyPath)
+		if !v.CanDownload() {
+			t.Fatal("empty ordinary file viewer should allow download")
+		}
+		m := env.waitViewer("empty viewer", v, PreviewReady)
 		if m.Kind != PreviewText || m.Name != "empty.log" || m.TypeLabel != "LOG" || m.Size != 0 || !m.Empty || m.Message != "空文件" || m.Text != "" || m.Truncated || !m.CanDownload || m.CanRetry {
-			t.Fatalf("empty preview = %+v", m)
+			t.Fatalf("empty viewer = %+v", m)
 		}
 		if fsys.openCount(emptyPath) != 1 {
 			t.Fatalf("empty file Open count=%d, want 1", fsys.openCount(emptyPath))
@@ -93,10 +103,10 @@ func TestPreviewTextVariants(t *testing.T) {
 	})
 
 	t.Run("large text truncated at limit", func(t *testing.T) {
-		env.selectDebounced(hugePath)
-		m := env.waitPreview("huge text preview", PreviewReady)
+		v := env.activateViewer(hugePath)
+		m := env.waitViewer("huge text viewer", v, PreviewReady)
 		if m.Kind != PreviewText || !m.Truncated || m.Empty || !m.CanDownload || m.CanRetry {
-			t.Fatalf("large text preview flags = %+v", m)
+			t.Fatalf("large text viewer flags = %+v", m)
 		}
 		if len(m.Text) != preview.TextLimit || strings.Contains(m.Text, "TAIL") || m.Size != int64(len(hugeData)) {
 			t.Fatalf("large text len=%d size=%d tailPresent=%v, want capped at %d", len(m.Text), m.Size, strings.Contains(m.Text, "TAIL"), preview.TextLimit)
@@ -104,39 +114,51 @@ func TestPreviewTextVariants(t *testing.T) {
 	})
 
 	t.Run("unknown extension containing NUL is binary", func(t *testing.T) {
-		env.selectDebounced(nulPath)
-		m := env.waitPreview("NUL binary preview", PreviewUnsupported)
+		v := env.activateViewer(nulPath)
+		m := env.waitViewer("NUL binary viewer", v, PreviewUnsupported)
 		if m.Kind != PreviewOther || m.Message != "不支持预览此类型" || m.Name != "blob.dat" || m.TypeLabel != "DAT" || !m.CanDownload || m.CanRetry || m.Text != "" || !m.HasEntry {
-			t.Fatalf("NUL binary preview = %+v", m)
+			t.Fatalf("NUL binary viewer = %+v", m)
+		}
+		if !v.CanDownload() {
+			t.Fatal("binary ordinary file viewer should still allow download")
 		}
 	})
 
 	t.Run("known binary extension rejected without opening", func(t *testing.T) {
 		opensBefore := fsys.openCount(zipPath)
-		env.selectDebounced(zipPath)
-		m := env.waitPreview("known binary preview", PreviewUnsupported)
+		v := env.activateViewer(zipPath)
+		m := env.waitViewer("known binary viewer", v, PreviewUnsupported)
 		if m.Kind != PreviewOther || m.Message != "不支持预览此类型" || m.Name != "archive.zip" || m.TypeLabel != "ZIP" || !m.CanDownload || m.CanRetry {
-			t.Fatalf("known binary preview = %+v", m)
+			t.Fatalf("known binary viewer = %+v", m)
 		}
-		if fsys.openCount(zipPath) != opensBefore {
-			t.Fatalf("known binary was opened: count=%d", fsys.openCount(zipPath))
+		if !v.CanDownload() {
+			t.Fatal("zip ordinary file viewer should allow download")
+		}
+		if fsys.openCount(zipPath) != opensBefore || opensBefore != 0 {
+			t.Fatalf("known binary was opened: count=%d before=%d", fsys.openCount(zipPath), opensBefore)
 		}
 	})
 
 	t.Run("invalid UTF-8 replaced in text", func(t *testing.T) {
-		env.selectDebounced(legacyPath)
-		m := env.waitPreview("legacy invalid UTF-8 preview", PreviewReady)
+		v := env.activateViewer(legacyPath)
+		m := env.waitViewer("legacy invalid UTF-8 viewer", v, PreviewReady)
 		if m.Kind != PreviewText || m.Text != "01234567890123456789\uFFFDx" || m.Truncated || m.Empty || !m.CanDownload {
-			t.Fatalf("invalid UTF-8 preview = %+v", m)
+			t.Fatalf("invalid UTF-8 viewer = %+v", m)
 		}
 	})
 
+	if got := len(env.app.Viewers()); got != 6 {
+		t.Fatalf("open viewers = %d, want 6 (one per activated file)", got)
+	}
+	if env.app.ViewerForPath(".invalid") != nil {
+		t.Fatal("ViewerForPath found a viewer for an unrelated path")
+	}
 	if !fsys.allReadersClosed() {
-		t.Fatalf("preview readers left open: %v", fsys.readerSnapshot())
+		t.Fatalf("viewer readers left open: %v", fsys.readerSnapshot())
 	}
 }
 
-func TestPreviewImageVariants(t *testing.T) {
+func TestViewerImageVariants(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 10, 2, 8, 0, 0, 0, time.UTC)
 	validPath := home + "/pic.png"
@@ -164,44 +186,44 @@ func TestPreviewImageVariants(t *testing.T) {
 	env.connectOK()
 
 	t.Run("valid PNG becomes bitmap", func(t *testing.T) {
-		env.selectDebounced(validPath)
-		m := env.waitPreview("valid PNG preview", PreviewReady)
+		v := env.activateViewer(validPath)
+		m := env.waitViewer("valid PNG viewer", v, PreviewReady)
 		if m.Kind != PreviewImage || m.Name != "pic.png" || m.TypeLabel != "PNG" || m.Image == nil || m.ImageWidth != 3 || m.ImageHeight != 2 || m.Size != int64(len(validData)) {
-			t.Fatalf("valid image preview = %+v", m)
+			t.Fatalf("valid image viewer = %+v", m)
 		}
 		if w, h := m.Image.Size(); w != 3 || h != 2 {
 			t.Fatalf("bitmap size = %dx%d, want 3x2", w, h)
 		}
-		if !m.CanDownload || m.CanRetry || m.Text != "" || m.VideoURL != "" || m.Message != "" || !m.HasEntry {
-			t.Fatalf("valid image flags = %+v", m)
+		if !m.CanDownload || m.CanRetry || m.Text != "" || m.VideoURL != "" || m.Message != "" || !m.HasEntry || !v.CanDownload() {
+			t.Fatalf("valid image flags = %+v viewer.CanDownload=%v", m, v.CanDownload())
 		}
 	})
 
 	t.Run("corrupt image reports decode error without retry", func(t *testing.T) {
-		env.selectDebounced(corruptPath)
-		m := env.waitPreview("corrupt PNG preview", PreviewError)
+		v := env.activateViewer(corruptPath)
+		m := env.waitViewer("corrupt PNG viewer", v, PreviewError)
 		if m.Kind != PreviewImage || m.Name != "corrupt.png" || m.Image != nil || m.Message != "图片已损坏或无法解码" || m.CanRetry || !m.CanDownload || !m.HasEntry {
-			t.Fatalf("corrupt image preview = %+v", m)
+			t.Fatalf("corrupt image viewer = %+v", m)
 		}
 	})
 
 	t.Run("non-image bytes with image extension", func(t *testing.T) {
-		env.selectDebounced(fakePath)
-		m := env.waitPreview("fake PNG preview", PreviewError)
+		v := env.activateViewer(fakePath)
+		m := env.waitViewer("fake PNG viewer", v, PreviewError)
 		want := "图片格式不支持（仅支持 JPEG、PNG、GIF、WebP 和 BMP），无法预览"
 		if m.Kind != PreviewImage || m.Name != "fake.png" || m.Message != want || m.CanRetry || !m.CanDownload || m.Image != nil {
-			t.Fatalf("fake image preview = %+v, want message %q", m, want)
+			t.Fatalf("fake image viewer = %+v, want message %q", m, want)
 		}
 	})
 
 	t.Run("oversized metadata rejected before Open", func(t *testing.T) {
 		opensBefore := fsys.openCount(hugePath)
-		env.selectDebounced(hugePath)
-		m := env.waitPreview("oversized image preview", PreviewError)
+		v := env.activateViewer(hugePath)
+		m := env.waitViewer("oversized image viewer", v, PreviewError)
 		if m.Kind != PreviewImage || m.Name != "huge.jpg" || m.TypeLabel != "JPG" || m.Size != preview.ImageMaxBytes+1 || m.Image != nil {
-			t.Fatalf("oversized image preview = %+v", m)
+			t.Fatalf("oversized image viewer = %+v", m)
 		}
-		if m.Message != "图片文件过大（上限 64 MiB），无法预览。" || m.CanRetry || !m.CanDownload {
+		if m.Message != "图片文件过大（上限 64 MiB），无法预览。" || m.CanRetry || !m.CanDownload || !v.CanDownload() {
 			t.Fatalf("oversized image flags/message = %+v", m)
 		}
 		if fsys.openCount(hugePath) != opensBefore || opensBefore != 0 {
@@ -213,11 +235,15 @@ func TestPreviewImageVariants(t *testing.T) {
 		t.Fatalf("unexpected image open counts valid=%d corrupt=%d fake=%d huge=%d", fsys.openCount(validPath), fsys.openCount(corruptPath), fsys.openCount(fakePath), fsys.openCount(hugePath))
 	}
 	if !fsys.allReadersClosed() {
-		t.Fatalf("image preview readers left open: %v", fsys.readerSnapshot())
+		t.Fatalf("image viewer readers left open: %v", fsys.readerSnapshot())
 	}
 }
 
-func TestPreviewVideoURLTokensAndRevocation(t *testing.T) {
+// TestViewerVideoTokensAndIndependentRevocation keeps the URL/token shape
+// checks of the old single preview pane, but validates the new lifetime rule:
+// every video viewer owns an independent token. Opening a second video or
+// closing the first viewer never revokes the other viewer's stream.
+func TestViewerVideoTokensAndIndependentRevocation(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 10, 3, 8, 0, 0, 0, time.UTC)
 	clipPath := home + "/clip.mp4"
@@ -235,13 +261,16 @@ func TestPreviewVideoURLTokensAndRevocation(t *testing.T) {
 	a := env.app
 	env.connectOK()
 
-	env.selectDebounced(clipPath)
-	first := env.waitPreview("first video preview", PreviewReady)
+	v1 := env.activateViewer(clipPath)
+	first := env.waitViewer("first video viewer", v1, PreviewReady)
 	if first.Kind != PreviewVideo || !first.HasEntry || first.Name != "clip.mp4" || first.TypeLabel != "MP4" || first.Size != int64(len(clipData)) || !first.CanDownload || first.CanRetry || first.Image != nil || first.Text != "" {
-		t.Fatalf("first video preview = %+v", first)
+		t.Fatalf("first video viewer = %+v", first)
 	}
 	if first.Token == "" || len(first.Token) < 32 || first.VideoURL == "" {
 		t.Fatalf("video token/url = %q / %q, want random URL-safe token and URL", first.Token, first.VideoURL)
+	}
+	if v1.token != first.Token || !v1.CanDownload() {
+		t.Fatalf("viewer private token=%q preview token=%q CanDownload=%v", v1.token, first.Token, v1.CanDownload())
 	}
 	parsed, err := url.Parse(first.VideoURL)
 	if err != nil {
@@ -261,59 +290,78 @@ func TestPreviewVideoURLTokensAndRevocation(t *testing.T) {
 	}
 	env.pumpUntil("first stream reader closed", func() bool { return fsys.allReadersClosed() })
 
-	// Switching preview revokes the previous token immediately, before the new
-	// selection's debounce even fires.
-	a.SelectionChanged([]string{otherPath})
-	if a.Preview.Peek().Phase != PreviewIdle || a.previewToken != "" {
-		t.Fatalf("switching video did not clear/revoke immediately: preview=%#v token=%q", a.Preview.Peek(), a.previewToken)
-	}
-	if status, _ := httpGetOK(t, first.VideoURL); status != 404 {
-		t.Fatalf("old token after switch status=%d, want 404", status)
-	}
-	env.sched.advance(150 * time.Millisecond)
-	second := env.waitPreview("second video preview", PreviewReady)
+	// Opening a second video gives it a fresh token and leaves the first one
+	// serving its own bytes.
+	v2 := env.activateViewer(otherPath)
+	second := env.waitViewer("second video viewer", v2, PreviewReady)
 	if second.Kind != PreviewVideo || second.Name != "other.m4v" || second.Token == "" || second.Token == first.Token || second.VideoURL == first.VideoURL {
-		t.Fatalf("second video preview = %+v, want fresh token", second)
+		t.Fatalf("second video viewer = %+v, want fresh token distinct from %q", second, first.Token)
+	}
+	if strings.Contains(second.VideoURL, "other") || strings.Contains(second.VideoURL, "alice") || strings.Contains(second.VideoURL, "/home") {
+		t.Fatalf("second video URL leaks remote path/name: %q", second.VideoURL)
+	}
+	if status, body := httpGetOK(t, first.VideoURL); status != 200 || !reflect.DeepEqual(body, clipData) {
+		t.Fatalf("GET first video after opening second = (%d,%q), want 200 with clip bytes", status, body)
 	}
 	if status, body := httpGetOK(t, second.VideoURL); status != 200 || !reflect.DeepEqual(body, otherData) {
 		t.Fatalf("GET second video = (%d,%q), want 200 with other bytes", status, body)
 	}
+	env.pumpUntil("video stream readers closed after first GETs", func() bool { return fsys.allReadersClosed() })
+	if got := a.Viewers(); len(got) != 2 || got[0] != v1 || got[1] != v2 {
+		t.Fatalf("Viewers() = %v, want [v1 v2]", got)
+	}
+
+	// Closing one viewer revokes only its own token.
+	v1.Close()
+	if !v1.closed || v1.token != "" {
+		t.Fatalf("closed viewer state closed=%v token=%q", v1.closed, v1.token)
+	}
 	if status, _ := httpGetOK(t, first.VideoURL); status != 404 {
-		t.Fatalf("first token became valid again: status=%d", status)
+		t.Fatalf("closed viewer token status=%d, want 404", status)
 	}
-	env.pumpUntil("second stream reader closed", func() bool { return fsys.allReadersClosed() })
+	if status, body := httpGetOK(t, second.VideoURL); status != 200 || !reflect.DeepEqual(body, otherData) {
+		t.Fatalf("surviving viewer GET after sibling close = (%d,%q), want 200 with other bytes", status, body)
+	}
+	env.pumpUntil("surviving stream reader closed", func() bool { return fsys.allReadersClosed() })
+	if got := a.Viewers(); len(got) != 1 || got[0] != v2 {
+		t.Fatalf("Viewers() after closing v1 = %v, want [v2]", got)
+	}
+	if a.ViewerForPath(clipPath) != nil || a.ViewerForPath(otherPath) != v2 {
+		t.Fatalf("ViewerForPath after closing v1: clip=%v other=%v", a.ViewerForPath(clipPath), a.ViewerForPath(otherPath))
+	}
 
-	// Clearing the selection revokes the active token.
-	a.SelectionChanged(nil)
-	if a.Preview.Peek().Phase != PreviewIdle || a.previewToken != "" {
-		t.Fatalf("clearing selection did not clear/revoke video: preview=%#v token=%q", a.Preview.Peek(), a.previewToken)
+	// Retry on the surviving video replaces only its token; the old URL is
+	// revoked immediately and the new URL serves the same bytes.
+	oldSecondURL, oldSecondToken := second.VideoURL, second.Token
+	v2.Retry()
+	if p := v2.Preview.Peek(); p == nil || p.Phase != PreviewReady || p.Kind != PreviewVideo || p.Token == "" || p.Token == oldSecondToken || p.Token == first.Token || p.VideoURL == oldSecondURL {
+		t.Fatalf("retried video viewer = %+v, want a fresh token distinct from %q and %q", p, oldSecondToken, first.Token)
 	}
-	if status, _ := httpGetOK(t, second.VideoURL); status != 404 {
-		t.Fatalf("token after clearing selection status=%d, want 404", status)
+	reloaded := v2.Preview.Peek()
+	if status, _ := httpGetOK(t, oldSecondURL); status != 404 {
+		t.Fatalf("old video token after Retry status=%d, want 404", status)
+	}
+	if status, body := httpGetOK(t, reloaded.VideoURL); status != 200 || !reflect.DeepEqual(body, otherData) {
+		t.Fatalf("retried video GET = (%d,%q), want 200 with other bytes", status, body)
+	}
+	env.pumpUntil("retried stream reader closed", func() bool { return fsys.allReadersClosed() })
+	if status, _ := httpGetOK(t, first.VideoURL); status != 404 {
+		t.Fatalf("closed viewer token became valid again: status=%d", status)
 	}
 
-	env.selectDebounced(clipPath)
-	third := env.waitPreview("third video preview", PreviewReady)
-	if third.Kind != PreviewVideo || third.Token == "" || third.Token == first.Token || third.Token == second.Token {
-		t.Fatalf("third video preview = %+v, want new token", third)
+	v2.Close()
+	if status, _ := httpGetOK(t, reloaded.VideoURL); status != 404 {
+		t.Fatalf("closed second viewer token status=%d, want 404", status)
 	}
-	// Hiding the whole preview pane revokes the active token and persists.
-	a.SetPreviewVisible(false)
-	if a.PreviewVisible.Peek() || a.Preview.Peek().Phase != PreviewIdle || a.previewToken != "" {
-		t.Fatalf("hiding preview left active token: visible=%v preview=%#v token=%q", a.PreviewVisible.Peek(), a.Preview.Peek(), a.previewToken)
-	}
-	if status, _ := httpGetOK(t, third.VideoURL); status != 404 {
-		t.Fatalf("token after hiding preview status=%d, want 404", status)
-	}
-	if env.savedConfig().PreviewVisible {
-		t.Fatal("preview_visible=false was not saved when revoking stream")
+	if len(a.Viewers()) != 0 || a.ViewerForPath(otherPath) != nil {
+		t.Fatalf("viewers remain after closing all: %v", a.Viewers())
 	}
 	if !fsys.allReadersClosed() {
 		t.Fatalf("video stream readers left open: %v", fsys.readerSnapshot())
 	}
 }
 
-func TestPreviewPlaybackFailedHandlesOnlyCurrentVideoToken(t *testing.T) {
+func TestViewerPlaybackFailedHandlesOnlyCurrentVideoToken(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 10, 4, 8, 0, 0, 0, time.UTC)
 	clipPath := home + "/clip.mp4"
@@ -322,50 +370,69 @@ func TestPreviewPlaybackFailedHandlesOnlyCurrentVideoToken(t *testing.T) {
 	fsys.setFile(clipPath, clipData)
 	fsys.setDir(home, fileEntry(clipPath, clipData, mod))
 	env := newTestEnv(t, fsys)
-	a := env.app
 	env.connectOK()
-	env.selectDebounced(clipPath)
-	ready := env.waitPreview("video ready", PreviewReady)
+	v := env.activateViewer(clipPath)
+	ready := env.waitViewer("video ready", v, PreviewReady)
 	token, videoURL := ready.Token, ready.VideoURL
 	if token == "" || videoURL == "" {
 		t.Fatalf("ready video missing token/url: %+v", ready)
 	}
 
 	// A stale token error must be ignored and must not revoke the live token.
-	a.PreviewPlaybackFailed("stale-token", errors.New("late decoder error"))
-	if p := a.Preview.Peek(); p.Phase != PreviewReady || p.Token != token || p.VideoURL != videoURL {
-		t.Fatalf("stale playback error changed preview: %+v", p)
+	v.PlaybackFailed("stale-token", errors.New("late decoder error"))
+	if p := v.Preview.Peek(); p.Phase != PreviewReady || p.Token != token || p.VideoURL != videoURL || v.token != token {
+		t.Fatalf("stale playback error changed viewer: %+v token=%q", p, v.token)
 	}
 	if status, _ := httpGetOK(t, videoURL); status != 200 {
 		t.Fatalf("live stream revoked by stale error: status=%d", status)
 	}
 	env.pumpUntil("live stream reader closed", func() bool { return fsys.allReadersClosed() })
 
-	a.PreviewPlaybackFailed(token, errors.New("no system decoder"))
-	m := a.Preview.Peek()
+	// Empty tokens are ignored as well.
+	v.PlaybackFailed("", errors.New("empty token"))
+	if p := v.Preview.Peek(); p.Phase != PreviewReady || p.Token != token || v.token != token {
+		t.Fatalf("empty-token playback error changed viewer: %+v token=%q", p, v.token)
+	}
+
+	v.PlaybackFailed(token, errors.New("no system decoder"))
+	m := v.Preview.Peek()
 	if m == nil || m.Phase != PreviewError || m.Kind != PreviewVideo || m.Message != "无法播放此视频（可能缺少系统解码器）" {
-		t.Fatalf("playback failure preview = %+v", m)
+		t.Fatalf("playback failure viewer = %+v", m)
 	}
 	if m.Token != "" || m.VideoURL != "" || m.CanRetry || !m.CanDownload || !m.HasEntry || m.Name != "clip.mp4" || m.Size != int64(len(clipData)) || m.Kind != PreviewVideo {
 		t.Fatalf("playback failure fields = %+v", m)
 	}
-	if a.previewToken != "" {
-		t.Fatalf("previewToken=%q after playback failure, want empty", a.previewToken)
+	if v.token != "" || !v.CanDownload() {
+		t.Fatalf("viewer token=%q CanDownload=%v after playback failure", v.token, v.CanDownload())
 	}
 	if status, _ := httpGetOK(t, videoURL); status != 404 {
 		t.Fatalf("failed video token status=%d, want 404", status)
 	}
 
-	// Repeated and empty-token errors are harmless no-ops.
-	a.PreviewPlaybackFailed(token, errors.New("duplicate"))
-	a.PreviewPlaybackFailed("", errors.New("empty"))
-	after := a.Preview.Peek()
+	// Repeated errors are harmless no-ops.
+	v.PlaybackFailed(token, errors.New("duplicate"))
+	v.PlaybackFailed("", errors.New("empty"))
+	after := v.Preview.Peek()
 	if after == nil || after.Phase != PreviewError || after.Message != m.Message || after.Name != "clip.mp4" || after.Token != "" {
-		t.Fatalf("duplicate playback errors changed preview: %+v", after)
+		t.Fatalf("duplicate playback errors changed viewer: %+v", after)
 	}
+
+	// Retry after a playback failure issues a fresh token in the same viewer.
+	v.Retry()
+	retried := env.waitViewer("video ready after Retry", v, PreviewReady)
+	if retried.Kind != PreviewVideo || retried.Token == "" || retried.Token == token || retried.VideoURL == videoURL {
+		t.Fatalf("retried video viewer = %+v, want fresh token distinct from %q", retried, token)
+	}
+	if status, _ := httpGetOK(t, videoURL); status != 404 {
+		t.Fatalf("failed token became valid after Retry: status=%d", status)
+	}
+	if status, body := httpGetOK(t, retried.VideoURL); status != 200 || !reflect.DeepEqual(body, clipData) {
+		t.Fatalf("retried video GET = (%d,%q), want 200 and clip data", status, body)
+	}
+	env.pumpUntil("retried stream reader closed", func() bool { return fsys.allReadersClosed() })
 }
 
-func TestRetryPreviewRestartsFailedRead(t *testing.T) {
+func TestViewerRetryRestartsFailedRead(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 10, 5, 8, 0, 0, 0, time.UTC)
 	reportPath := home + "/report.txt"
@@ -378,29 +445,29 @@ func TestRetryPreviewRestartsFailedRead(t *testing.T) {
 	a := env.app
 	env.connectOK()
 
-	env.selectDebounced(reportPath)
-	failed := env.waitPreview("permission failure preview", PreviewError)
+	v := env.activateViewer(reportPath)
+	failed := env.waitViewer("permission failure viewer", v, PreviewError)
 	if failed.Kind != PreviewText || !failed.CanRetry || !failed.CanDownload || failed.Name != "report.txt" || failed.Message != "没有权限读取该文件。" || failed.HasEntry != true {
-		t.Fatalf("failed preview = %+v", failed)
+		t.Fatalf("failed viewer = %+v", failed)
 	}
-	if fsys.openCount(reportPath) != 1 || a.previewCancel != nil {
-		t.Fatalf("failed preview resources: opens=%d cancelNil=%v", fsys.openCount(reportPath), a.previewCancel == nil)
+	if fsys.openCount(reportPath) != 1 || v.cancel != nil || !v.CanDownload() {
+		t.Fatalf("failed viewer resources: opens=%d cancelNil=%v CanDownload=%v", fsys.openCount(reportPath), v.cancel == nil, v.CanDownload())
 	}
 
 	fsys.setOpenError(reportPath, nil)
-	a.RetryPreview()
-	if p := a.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "report.txt" || !p.CanDownload {
-		t.Fatalf("preview right after RetryPreview = %+v, want loading report.txt", p)
+	v.Retry()
+	if p := v.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "report.txt" || !p.CanDownload {
+		t.Fatalf("viewer right after Retry = %+v, want loading report.txt", p)
 	}
-	m := env.waitPreview("retry succeeded", PreviewReady)
+	m := env.waitViewer("retry succeeded", v, PreviewReady)
 	if m.Kind != PreviewText || m.Name != "report.txt" || m.Text != string(reportData) || m.CanRetry || m.Truncated || m.Empty || !m.CanDownload {
-		t.Fatalf("retried preview = %+v", m)
+		t.Fatalf("retried viewer = %+v", m)
 	}
 	if fsys.openCount(reportPath) != 2 {
 		t.Fatalf("open count after retry = %d, want 2", fsys.openCount(reportPath))
 	}
 	if !fsys.allReadersClosed() {
-		t.Fatalf("retry preview reader not closed: %v", fsys.readerSnapshot())
+		t.Fatalf("retry viewer reader not closed: %v", fsys.readerSnapshot())
 	}
 
 	// Missing-file errors use the same recoverable error path.
@@ -413,91 +480,91 @@ func TestRetryPreviewRestartsFailedRead(t *testing.T) {
 		return a.NavPhase.Peek() == NavReady && len(a.Entries.Peek()) == 2
 	})
 	fsys.setOpenError(missingPath, remote.Wrap(remote.KindNotExist, "open", fs.ErrNotExist))
-	env.selectDebounced(missingPath)
-	missing := env.waitPreview("missing file preview error", PreviewError)
-	if missing.Message != "文件不存在或已被移除。" || !missing.CanRetry || missing.Kind != PreviewText || !missing.CanDownload {
-		t.Fatalf("missing-file preview = %+v", missing)
+	mv := env.activateViewer(missingPath)
+	missing := env.waitViewer("missing file viewer error", mv, PreviewError)
+	if missing.Message != "文件不存在或已被移除。" || !missing.CanRetry || missing.Kind != PreviewText || !missing.CanDownload || !mv.CanDownload() {
+		t.Fatalf("missing-file viewer = %+v CanDownload=%v", missing, mv.CanDownload())
+	}
+	// The earlier viewer for report.txt is still open and unaffected.
+	if got := v.Preview.Peek(); got == nil || got.Phase != PreviewReady || got.Name != "report.txt" || got.Text != string(reportData) {
+		t.Fatalf("sibling viewer changed after opening missing file: %+v", got)
 	}
 }
 
-func TestRapidPreviewSwitchingDiscardsLateOldImage(t *testing.T) {
+// TestViewerRetryDiscardsLateSupersededAttempt verifies the per-viewer
+// request generation: an older read that was superseded by Retry must not
+// overwrite the newer attempt's result when its callback finally arrives.
+func TestViewerRetryDiscardsLateSupersededAttempt(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 10, 6, 8, 0, 0, 0, time.UTC)
-	slowPath := home + "/slow.png"
-	middlePath := home + "/middle.txt"
-	finalPath := home + "/final.txt"
-	slowData := testPNG(t, 4, 3)
-	middleData := []byte("middle text")
-	finalData := []byte("final text")
+	slowPath := home + "/slow.txt"
+	oldData := []byte("OLD OLD OLD OLD OLD ")
+	newData := []byte("NEW NEW NEW NEW NEW ")
+	if len(oldData) != len(newData) {
+		t.Fatal("fixture bug: attempt payloads must have equal length")
+	}
 	fsys := newFakeFS(home)
-	fsys.setFile(slowPath, slowData)
-	fsys.setFile(middlePath, middleData)
-	fsys.setFile(finalPath, finalData)
-	fsys.setDir(home,
-		fileEntry(slowPath, slowData, mod),
-		fileEntry(middlePath, middleData, mod),
-		fileEntry(finalPath, finalData, mod),
-	)
+	fsys.setFile(slowPath, oldData)
+	fsys.setDir(home, fileEntry(slowPath, oldData, mod))
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var enterOnce, releaseOnce sync.Once
+	var reads atomic.Int32
 	defer closeChannelOnce(release, &releaseOnce)
 	fsys.setReaderHook(slowPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
-		closeChannelOnce(entered, &enterOnce)
-		<-release // ignore cancellation to force a genuinely late successful decode
-		return readAtBytes(r.data, p, off)
+		if reads.Add(1) == 1 {
+			closeChannelOnce(entered, &enterOnce)
+			<-release // ignore cancellation to force a genuinely late successful read
+			return readAtBytes(oldData, p, off)
+		}
+		return readAtBytes(newData, p, off)
 	})
 	env := newTestEnv(t, fsys)
 	a := env.app
 	env.connectOK()
 
-	env.selectDebounced(slowPath)
-	waitClosed(t, entered, "slow image read entered")
-	if p := a.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "slow.png" || p.Kind != PreviewImage {
-		t.Fatalf("slow preview while blocked = %+v", p)
+	v := env.activateViewer(slowPath)
+	waitClosed(t, entered, "first viewer read entered")
+	if p := v.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "slow.txt" || p.Kind != PreviewText {
+		t.Fatalf("slow viewer while blocked = %+v", p)
 	}
 
-	a.SelectionChanged([]string{middlePath})
-	if a.Preview.Peek().Phase != PreviewIdle {
-		t.Fatalf("switching to middle text left preview %v", a.Preview.Peek().Phase)
+	v.Retry()
+	if p := v.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "slow.txt" {
+		t.Fatalf("viewer right after Retry = %+v, want loading slow.txt", p)
 	}
-	env.sched.advance(150 * time.Millisecond)
-	middle := env.waitPreview("middle text ready", PreviewReady)
-	if middle.Kind != PreviewText || middle.Name != "middle.txt" || middle.Text != "middle text" {
-		t.Fatalf("middle preview = %+v", middle)
+	second := env.waitViewer("second attempt ready", v, PreviewReady)
+	if second.Kind != PreviewText || second.Name != "slow.txt" || second.Text != string(newData) || second.Truncated || second.Empty {
+		t.Fatalf("second attempt viewer = %+v", second)
 	}
-
-	a.SelectionChanged([]string{finalPath})
-	if a.Preview.Peek().Phase != PreviewIdle {
-		t.Fatalf("switching to final text left preview %v", a.Preview.Peek().Phase)
-	}
-	env.sched.advance(150 * time.Millisecond)
-	final := env.waitPreview("final text ready", PreviewReady)
-	if final.Kind != PreviewText || final.Name != "final.txt" || final.Text != "final text" {
-		t.Fatalf("final preview = %+v", final)
+	if fsys.openCount(slowPath) != 2 {
+		t.Fatalf("open count after superseding read = %d, want 2", fsys.openCount(slowPath))
 	}
 
 	postedBefore := env.sched.postedCount()
 	closeChannelOnce(release, &releaseOnce)
-	env.waitDrain("late slow image callback", postedBefore+1)
+	env.waitDrain("late superseded attempt callback", postedBefore+1)
 
-	after := a.Preview.Peek()
-	if after == nil || after.Phase != PreviewReady || after.Kind != PreviewText || after.Name != "final.txt" || after.Text != "final text" || after.Image != nil {
-		t.Fatalf("late slow image overwrote final preview: %+v", after)
+	after := v.Preview.Peek()
+	if after == nil || after.Phase != PreviewReady || after.Kind != PreviewText || after.Name != "slow.txt" || after.Text != string(newData) {
+		t.Fatalf("late superseded attempt overwrote newer result: %+v", after)
 	}
-	if fsys.openCount(slowPath) != 1 || fsys.openCount(middlePath) != 1 || fsys.openCount(finalPath) != 1 {
-		t.Fatalf("unexpected opens slow=%d middle=%d final=%d", fsys.openCount(slowPath), fsys.openCount(middlePath), fsys.openCount(finalPath))
+	if fsys.openCount(slowPath) != 2 {
+		t.Fatalf("late attempt reopened file: count=%d", fsys.openCount(slowPath))
 	}
 	if !fsys.allReadersClosed() {
-		t.Fatalf("rapid-switch readers left open: %v", fsys.readerSnapshot())
+		t.Fatalf("superseded readers left open: %v", fsys.readerSnapshot())
 	}
 	if a.Banner.Peek() != nil {
-		t.Fatalf("rapid switching raised banner: %#v", a.Banner.Peek())
+		t.Fatalf("superseded attempt raised banner: %#v", a.Banner.Peek())
+	}
+	if got := a.Viewers(); len(got) != 1 || got[0] != v {
+		t.Fatalf("Viewers() = %v, want only the original viewer", got)
 	}
 }
 
-func TestReconnectDoesNotAdmitOldPreviewResult(t *testing.T) {
+func TestReconnectDoesNotAdmitOldViewerResult(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 10, 7, 8, 0, 0, 0, time.UTC)
 	slowPath := home + "/slow.txt"
@@ -518,63 +585,74 @@ func TestReconnectDoesNotAdmitOldPreviewResult(t *testing.T) {
 	defer closeChannelOnce(release, &releaseOnce)
 	fsys.setReaderHook(slowPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
 		closeChannelOnce(entered, &enterOnce)
-		<-release // survive cancellation so only generation guards can reject it
+		<-release // survive cancellation so only generation/closed guards can reject it
 		return readAtBytes(r.data, p, off)
 	})
 	env := newTestEnv(t, fsys)
 	a := env.app
 	env.connectOK()
 
-	env.selectDebounced(slowPath)
-	waitClosed(t, entered, "old-generation preview read entered")
+	old := env.activateViewer(slowPath)
+	waitClosed(t, entered, "old-generation viewer read entered")
+	if p := old.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "slow.txt" {
+		t.Fatalf("old viewer while blocked = %+v", p)
+	}
 
 	fsys.setListError(home, remote.Wrap(remote.KindDisconnected, "list", errors.New("link dropped")))
 	a.Refresh()
-	env.pumpUntil("disconnect while old preview still blocked", func() bool {
+	env.pumpUntil("disconnect while old viewer still blocked", func() bool {
 		return a.Phase.Peek() == PhaseDisconnected && a.RetryAvailable.Peek()
 	})
-	if p := a.Preview.Peek(); p == nil || p.Phase != PreviewIdle || a.previewToken != "" {
-		t.Fatalf("disconnect did not clear preview: %#v", p)
+	if got := a.Viewers(); len(got) != 0 {
+		t.Fatalf("disconnect left viewers open: %v", got)
+	}
+	if a.ViewerForPath(slowPath) != nil || !old.closed || old.token != "" {
+		t.Fatalf("disconnect did not close old viewer: closed=%v token=%q", old.closed, old.token)
 	}
 	if env.closer.count() != 1 {
 		t.Fatalf("transport disconnect closer count=%d, want 1", env.closer.count())
 	}
 
-	// Reconnect while the old preview goroutine is still alive: this verifies
-	// that a new connection generation can proceed without the stale result
-	// leaking into it.
+	// Reconnect while the old viewer goroutine is still alive: the new
+	// connection generation must not revive viewers or admit the stale result.
 	fsys.setListError(home, nil)
 	if err := a.Reconnect(); err != nil {
 		t.Fatalf("Reconnect: %v", err)
 	}
-	env.waitConnected("reconnected while old preview blocked")
-	if p := a.Preview.Peek(); p.Phase != PreviewIdle {
-		t.Fatalf("reconnect restored transient preview: %#v", p)
+	env.waitConnected("reconnected while old viewer blocked")
+	if got := a.Viewers(); len(got) != 0 || a.ViewerForPath(slowPath) != nil {
+		t.Fatalf("reconnect restored transient viewers: %v", got)
 	}
-	env.selectDebounced(freshPath)
-	fresh := env.waitPreview("fresh preview after reconnect", PreviewReady)
-	if fresh.Name != "fresh.txt" || fresh.Text != "fresh result" || fresh.Kind != PreviewText {
-		t.Fatalf("fresh preview = %+v", fresh)
+	fresh := env.activateViewer(freshPath)
+	fm := env.waitViewer("fresh viewer after reconnect", fresh, PreviewReady)
+	if fm.Name != "fresh.txt" || fm.Text != "fresh result" || fm.Kind != PreviewText {
+		t.Fatalf("fresh viewer = %+v", fm)
 	}
 
 	postedBefore := env.sched.postedCount()
 	closeChannelOnce(release, &releaseOnce)
-	env.waitDrain("late preview result from lost generation", postedBefore+1)
-	after := a.Preview.Peek()
+	env.waitDrain("late viewer result from lost generation", postedBefore+1)
+	after := fresh.Preview.Peek()
 	if after == nil || after.Phase != PreviewReady || after.Name != "fresh.txt" || after.Text != "fresh result" || after.Kind != PreviewText {
-		t.Fatalf("old-generation preview polluted reconnected state: %+v", after)
+		t.Fatalf("old-generation viewer result polluted reconnected state: %+v", after)
+	}
+	if stale := old.Preview.Peek(); stale != nil && stale.Phase == PreviewReady {
+		t.Fatalf("closed viewer accepted a stale result: %+v", stale)
 	}
 	if a.Phase.Peek() != PhaseConnected || a.CurrentPath.Peek() != home || a.NavPhase.Peek() != NavReady {
-		t.Fatalf("stale preview changed connection/nav: phase=%v path=%q nav=%v", a.Phase.Peek(), a.CurrentPath.Peek(), a.NavPhase.Peek())
+		t.Fatalf("stale viewer changed connection/nav: phase=%v path=%q nav=%v", a.Phase.Peek(), a.CurrentPath.Peek(), a.NavPhase.Peek())
 	}
 	if a.Banner.Peek() != nil {
 		t.Fatalf("late old result raised a banner: %#v", a.Banner.Peek())
 	}
-	if fsys.openCount(slowPath) != 1 {
-		t.Fatalf("old slow file reopened: count=%d", fsys.openCount(slowPath))
+	if fsys.openCount(slowPath) != 1 || fsys.openCount(freshPath) != 1 {
+		t.Fatalf("unexpected opens slow=%d fresh=%d", fsys.openCount(slowPath), fsys.openCount(freshPath))
+	}
+	if got := a.Viewers(); len(got) != 1 || got[0] != fresh {
+		t.Fatalf("Viewers() after stale callback = %v, want only fresh viewer", got)
 	}
 	if !fsys.allReadersClosed() {
-		t.Fatalf("old-generation preview reader not closed after release: %v", fsys.readerSnapshot())
+		t.Fatalf("old-generation viewer reader not closed after release: %v", fsys.readerSnapshot())
 	}
 }
 
@@ -591,13 +669,13 @@ func TestStreamOpenErrorMovesActiveVideoToPlaybackError(t *testing.T) {
 	a := env.app
 	env.connectOK()
 
-	env.selectDebounced(clipPath)
-	ready := env.waitPreview("video ready before stream error", PreviewReady)
+	v := env.activateViewer(clipPath)
+	ready := env.waitViewer("video ready before stream error", v, PreviewReady)
 	if ready.Kind != PreviewVideo || ready.VideoURL == "" || ready.Token == "" {
-		t.Fatalf("video preview = %+v", ready)
+		t.Fatalf("video viewer = %+v", ready)
 	}
 	if fsys.openCount(clipPath) != 0 {
-		t.Fatal("video preview opened file before an HTTP request")
+		t.Fatal("video viewer opened file before an HTTP request")
 	}
 	status, _, err := httpGetResult(ready.VideoURL)
 	if err != nil {
@@ -606,12 +684,12 @@ func TestStreamOpenErrorMovesActiveVideoToPlaybackError(t *testing.T) {
 	if status != 502 {
 		t.Fatalf("GET video with denied remote open status=%d, want 502", status)
 	}
-	m := env.waitPreview("playback error from stream callback", PreviewError)
+	m := env.waitViewer("playback error from stream callback", v, PreviewError)
 	if m.Kind != PreviewVideo || m.Name != "clip.mp4" || m.Message != "无法播放此视频（可能缺少系统解码器）" || m.Token != "" || m.VideoURL != "" || m.CanRetry || !m.CanDownload {
-		t.Fatalf("video preview after stream error = %+v", m)
+		t.Fatalf("video viewer after stream error = %+v", m)
 	}
-	if a.previewToken != "" {
-		t.Fatalf("previewToken=%q after stream error, want revoked", a.previewToken)
+	if v.token != "" {
+		t.Fatalf("viewer token=%q after stream error, want revoked", v.token)
 	}
 	if status, _ := httpGetOK(t, ready.VideoURL); status != 404 {
 		t.Fatalf("errored video token status=%d, want 404", status)
@@ -621,6 +699,9 @@ func TestStreamOpenErrorMovesActiveVideoToPlaybackError(t *testing.T) {
 	}
 	if fsys.openCount(clipPath) != 1 {
 		t.Fatalf("remote Open count after one failed HTTP request = %d, want 1", fsys.openCount(clipPath))
+	}
+	if got := a.Viewers(); len(got) != 1 || got[0] != v {
+		t.Fatalf("stream error removed the viewer: %v", got)
 	}
 }
 

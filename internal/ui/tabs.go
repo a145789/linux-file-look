@@ -1,0 +1,164 @@
+package ui
+
+import (
+	"path"
+
+	s "github.com/egoist/mygo/style"
+	mgo "github.com/egoist/mygo/ui"
+
+	"linux-file-look/internal/app"
+)
+
+var (
+	styleTabStrip = s.Of(
+		s.Width(s.Fill), s.Height(36), s.Padding(0, 6), s.Gap(4), s.NoShrink(true),
+		s.Align(s.Center), s.Background(colNavPane),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+	)
+	styleTab = s.Of(
+		s.Height(30), s.Padding(0, 5, 0, 9), s.Gap(6), s.NoShrink(true),
+		s.Align(s.Center), s.Justify(s.Start), s.Radius(7),
+		s.Background(s.Transparent), s.BorderWidth(0),
+		s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
+	)
+	styleNewTabButton = s.Of(
+		s.Width(28), s.Height(28), s.Padding(0), s.Gap(0), s.Shrink(0),
+		s.Align(s.Center), s.Justify(s.Center), s.Radius(6),
+		s.Background(s.Transparent), s.BorderWidth(0),
+		s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
+	)
+	styleTabCloseButton = s.Of(
+		s.Width(18), s.Height(18), s.Padding(0), s.Gap(0), s.Shrink(0),
+		s.Align(s.Center), s.Justify(s.Center), s.Radius(4),
+		s.Background(s.Transparent),
+		s.Hover(s.Background(colNavPressed)),
+	)
+)
+
+// tabTitle returns the short title of a tab: the base name of its current
+// remote directory, or a neutral label before it has navigated.
+func tabTitle(t *app.BrowserTab) string {
+	if t == nil {
+		return "新标签页"
+	}
+	p := t.CurrentPath.Get()
+	return tabTitleForPath(p)
+}
+
+func tabTitleForPath(p string) string {
+	if p == "" {
+		return "新标签页"
+	}
+	if p == "/" {
+		return "/"
+	}
+	base := path.Base(p)
+	if base == "" || base == "." || base == "/" {
+		return p
+	}
+	return base
+}
+
+// tabPathTooltip returns the full remote path as the tab's tooltip.
+func tabPathTooltip(t *app.BrowserTab) string {
+	if t == nil {
+		return ""
+	}
+	p := t.CurrentPath.Get()
+	if p == "" {
+		return "新标签页"
+	}
+	return p
+}
+
+// browserWindowTitle is the native window title derived from the active tab.
+func browserWindowTitle(win *app.BrowserWindow) string {
+	t := win.ActiveTab()
+	if t == nil {
+		return "Linux File Look"
+	}
+	p := t.CurrentPath.Get()
+	if p == "" {
+		return "Linux File Look"
+	}
+	return tabTitleForPath(p) + " — Linux File Look"
+}
+
+// browserTabBar is the Explorer-style tab strip: one tab per browser tab,
+// a close button on each tab, a "+" button for a new tab, drag to reorder
+// within the strip and drag a tab out of the window to open it in a new
+// browser window.
+func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
+	mgo.Row().Style(styleTabStrip).Children(func() {
+		// TabsBase adds its List to the current parent, so it must be made
+		// inside this row (not before it).
+		tabs := mgo.TabsBase(win.Active)
+		tabs.Reorder(func(from, to int) {
+			win.MoveTab(from, to)
+		})
+		tabs.OnClose(func(i int) {
+			mgr.closeTab(win, i)
+		})
+		tabs.List.Label("标签页").Style(
+			s.Grow(1), s.MinWidth(0), s.Height(s.Fill),
+			s.Direction(s.Horizontal), s.Gap(2), s.Align(s.Center),
+			s.Overflow(s.ScrollX),
+		).Children(func() {
+			mgo.For(win.Tabs, func(t *app.BrowserTab) string { return t.ID }, func(t *app.BrowserTab) {
+				tab := t
+				tabEl := tabs.Tab().
+					Label(func() string { return tabTitle(tab) }).
+					Tooltip(func() string { return tabPathTooltip(tab) }).
+					Style(styleTab, s.Dynamic(func() s.Attr {
+						if win.ActiveTab() == tab {
+							return s.Of(
+								s.Background(colTabActive), s.TextColor(s.Palette.Text),
+								s.FontWeight(s.Medium),
+								s.Hover(s.Background(colTabActive)),
+							)
+						}
+						return s.Of(s.TextColor(s.Palette.TextMuted))
+					})).
+					OnDragMissed(func(at mgo.Point) {
+						mgr.detachTab(win, tab, at)
+					}).
+					Children(func() {
+						mgo.Icon(icoFolderOutline).Style(
+							s.FontSize(15), s.NoShrink(true), s.TextColor(s.Palette.Accent),
+						)
+						mgo.Text(func() string { return tabTitle(tab) }).Style(
+							s.Grow(1), s.MinWidth(30), s.MaxWidth(170),
+							s.NoWrap(true), s.SingleLine(true), s.FontSize(13),
+						)
+						tabs.CloseButton().
+							Tooltip("关闭标签页").
+							Style(styleTabCloseButton).
+							Children(func() {
+								mgo.Icon(icoClose).Style(s.FontSize(11), s.NoShrink(true))
+							})
+					})
+				_ = tabEl
+			})
+		})
+
+		mgo.Button("").Label("新建标签页").Tooltip("新建标签页（Ctrl+T）").
+			OnClick(func() { win.AddTab() }).
+			Style(styleNewTabButton).Children(func() {
+			mgo.Icon(icoPlus).Style(s.FontSize(15), s.NoShrink(true))
+		})
+	})
+}
+
+// browserShortcuts installs the window-local tab shortcuts of one browser
+// window. Ctrl+T adds a tab; Ctrl+W closes the active tab.
+func browserShortcuts(win *app.BrowserWindow, mgr *windowManager) {
+	mgo.Shortcut(mgo.Ctrl, mgo.KeyT, func() {
+		win.AddTab()
+	})
+	mgo.Shortcut(mgo.Ctrl, mgo.KeyW, func() {
+		i := win.Active.Peek()
+		if i >= 0 && i < len(win.Tabs.Peek()) {
+			mgr.closeTab(win, i)
+		}
+	})
+}

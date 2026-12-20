@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
-	"time"
+	"sort"
 
 	"github.com/egoist/mygo/ui"
 
@@ -53,61 +53,197 @@ func kindName(kind preview.Kind) string {
 	}
 }
 
-// clearPreview cancels any pending or running preview, revokes the stream token
-// and resets the pane to its neutral state. Safe to call repeatedly.
-func (a *App) clearPreview() {
-	a.previewReq++
-	if a.debounceCancel != nil {
-		a.debounceCancel()
-		a.debounceCancel = nil
-	}
-	if a.previewCancel != nil {
-		a.previewCancel()
-		a.previewCancel = nil
-	}
-	if a.previewToken != "" {
-		a.stream.Revoke(a.previewToken)
-		a.previewToken = ""
-	}
-	a.previewEntry = nil
-	a.previewOrdinary = false
-	a.Preview.Set(idlePreview())
+// Viewer is one independent preview window's model. Every viewer owns its own
+// preview state, cancellation, stream token and decoded content, so several
+// files (including several videos) can be inspected side by side. Viewers are
+// keyed by remote path so activating the same file again focuses the existing
+// window instead of opening a duplicate.
+type Viewer struct {
+	app      *App
+	ID       string
+	order    int
+	entry    remote.Entry
+	ordinary bool
+	Preview  *ui.Signal[*PreviewModel]
+
+	gen    uint64
+	req    uint64
+	cancel context.CancelFunc
+	token  string
+	closed bool
 }
 
-// schedulePreview starts the 150 ms debounce for an ordinary file. The caller
-// has already cleared the previous preview, and Preview is currently idle.
-func (a *App) schedulePreview(entry remote.Entry) {
-	if a.debounceCancel != nil {
-		a.debounceCancel()
-		a.debounceCancel = nil
-	}
-	gen := a.gen
-	req := a.previewReq
-	target := entry
-	a.debounceCancel = a.scheduleAfter(150*time.Millisecond, func() {
-		if a.closed || gen != a.gen || req != a.previewReq || a.Phase.Peek() != PhaseConnected || a.NavPhase.Peek() != NavReady {
-			return
-		}
-		if !a.PreviewVisible.Peek() {
-			return
-		}
-		a.debounceCancel = nil
-		a.beginPreview(gen, req, target)
-	})
+// Entry returns the remote file this viewer shows. For a symlink target the
+// path and displayed name are the link's.
+func (v *Viewer) Entry() remote.Entry { return v.entry }
+
+// CanDownload reports whether this viewer may download its file.
+func (v *Viewer) CanDownload() bool { return v.ordinary }
+
+// SetViewerHooks installs the UI layer's callbacks for opening and closing
+// viewer windows. opened is called with created=false when an already open
+// viewer is activated again (the UI focuses its window). Hooks must be set on
+// the UI thread. A nil hook disables the notification.
+func (a *App) SetViewerHooks(opened func(v *Viewer, created bool), closed func(v *Viewer)) {
+	a.viewerOpened = opened
+	a.viewerClosed = closed
 }
 
-func (a *App) beginPreview(gen uint64, req uint64, entry remote.Entry) {
-	if a.closed || gen != a.gen || req != a.previewReq || a.Phase.Peek() != PhaseConnected || !a.PreviewVisible.Peek() {
+// OpenViewer opens (or focuses, when already open) the viewer for entry. It
+// returns nil while disconnected. Binary types open a viewer showing the
+// unsupported state with a download action.
+func (a *App) OpenViewer(entry remote.Entry) *Viewer {
+	return a.openViewer(entry, isOrdinaryFile(entry))
+}
+
+func (a *App) openViewer(entry remote.Entry, ordinary bool) *Viewer {
+	if a.closed || a.Phase.Peek() != PhaseConnected || entry.Path == "" {
+		return nil
+	}
+	if existing := a.viewerByPath[entry.Path]; existing != nil && !existing.closed {
+		a.logf("viewer focus existing id=%s path=%q", existing.ID, entry.Path)
+		if hook := a.viewerOpened; hook != nil {
+			hook(existing, false)
+		}
+		return existing
+	}
+	a.viewerSeq++
+	v := &Viewer{
+		app:      a,
+		ID:       a.makeID("viewer"),
+		order:    a.viewerSeq,
+		entry:    entry,
+		ordinary: ordinary,
+		Preview:  ui.NewSignal(idlePreview()),
+	}
+	a.viewers[v.ID] = v
+	a.viewerByPath[entry.Path] = v
+	v.reload(false)
+	if hook := a.viewerOpened; hook != nil {
+		hook(v, true)
+	}
+	return v
+}
+
+// ViewerForPath returns the open viewer for a remote path, if any.
+func (a *App) ViewerForPath(path string) *Viewer {
+	return a.viewerByPath[path]
+}
+
+// Viewers returns a snapshot of the currently open viewers in creation order.
+func (a *App) Viewers() []*Viewer {
+	out := make([]*Viewer, 0, len(a.viewers))
+	for _, v := range a.viewers {
+		out = append(out, v)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].order < out[j].order })
+	return out
+}
+
+func (a *App) viewerByToken(token string) *Viewer {
+	if token == "" {
+		return nil
+	}
+	for _, v := range a.viewers {
+		if v != nil && !v.closed && v.token == token {
+			return v
+		}
+	}
+	return nil
+}
+
+func (a *App) closeAllViewers() {
+	if len(a.viewers) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(a.viewers))
+	for id := range a.viewers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if v := a.viewers[id]; v != nil {
+			v.Close()
+		}
+	}
+}
+
+// Close stops this viewer: cancels a running read, revokes its video stream
+// token and removes it from the app. It is idempotent and called when the
+// native window closes.
+func (v *Viewer) Close() {
+	if v == nil || v.closed {
+		return
+	}
+	a := v.app
+	v.closed = true
+	v.req++
+	if v.cancel != nil {
+		v.cancel()
+		v.cancel = nil
+	}
+	if v.token != "" {
+		a.stream.Revoke(v.token)
+		v.token = ""
+	}
+	delete(a.viewers, v.ID)
+	if a.viewerByPath[v.entry.Path] == v {
+		delete(a.viewerByPath, v.entry.Path)
+	}
+	a.logf("viewer closed id=%s path=%q", v.ID, v.entry.Path)
+	if hook := a.viewerClosed; hook != nil {
+		hook(v)
+	}
+}
+
+// Retry restarts this viewer's preview, for example after a remote read error
+// or permission failure was fixed.
+func (v *Viewer) Retry() {
+	if v == nil || v.closed {
+		return
+	}
+	a := v.app
+	if a.closed || a.Phase.Peek() != PhaseConnected {
+		return
+	}
+	a.logf("viewer retry id=%s path=%q", v.ID, v.entry.Path)
+	v.reload(true)
+}
+
+// reload cancels any in-flight read, revokes the current video token and
+// starts the preview for the viewer's entry. When announce is false and the
+// viewer is still in its initial idle state, callers get the loading state
+// before any window is opened.
+func (v *Viewer) reload(announce bool) {
+	a := v.app
+	if a.closed || v.closed {
 		return
 	}
 	fs := a.sessionFS
-	if fs == nil {
-		a.handleTransportError(gen, remote.Wrap(remote.KindDisconnected, "preview", errors.New("no session")))
+	if a.Phase.Peek() != PhaseConnected || fs == nil {
+		if announce {
+			m := previewBase(v.entry, v.ordinary)
+			m.Phase = PreviewError
+			m.Kind = previewKindOf(preview.Classify(v.entry.Name))
+			m.Message = "当前未连接，无法预览。"
+			m.CanRetry = true
+			v.Preview.Set(&m)
+		}
 		return
 	}
-	ordinary := isOrdinaryFile(entry)
-	a.previewEntry = &entry
-	a.previewOrdinary = ordinary
+	v.req++
+	req := v.req
+	if v.cancel != nil {
+		v.cancel()
+		v.cancel = nil
+	}
+	if v.token != "" {
+		a.stream.Revoke(v.token)
+		v.token = ""
+	}
+	gen := a.gen
+	entry := v.entry
+	ordinary := v.ordinary
 	base := previewBase(entry, ordinary)
 	kind := preview.Classify(entry.Name)
 
@@ -120,18 +256,18 @@ func (a *App) beginPreview(gen uint64, req uint64, entry remote.Entry) {
 			m.Kind = PreviewVideo
 			m.Message = "无法开始播放此视频。"
 			m.CanRetry = true
-			a.Preview.Set(&m)
-			a.logf("preview video activate failed path=%q err=%v", entry.Path, err)
+			v.Preview.Set(&m)
+			a.logf("viewer video activate failed id=%s path=%q err=%v", v.ID, entry.Path, err)
 			return
 		}
-		a.previewToken = token.ID
+		v.token = token.ID
 		m := base
 		m.Phase = PreviewReady
 		m.Kind = PreviewVideo
 		m.VideoURL = token.URL
 		m.Token = token.ID
-		a.Preview.Set(&m)
-		a.logf("preview video path=%q size=%d", entry.Path, entry.Size)
+		v.Preview.Set(&m)
+		a.logf("viewer video ready id=%s path=%q size=%d", v.ID, entry.Path, entry.Size)
 		return
 
 	case preview.KindOther:
@@ -139,8 +275,8 @@ func (a *App) beginPreview(gen uint64, req uint64, entry remote.Entry) {
 		m.Phase = PreviewUnsupported
 		m.Kind = PreviewOther
 		m.Message = "不支持预览此类型"
-		a.Preview.Set(&m)
-		a.logf("preview unsupported path=%q", entry.Path)
+		v.Preview.Set(&m)
+		a.logf("viewer unsupported id=%s path=%q", v.ID, entry.Path)
 		return
 	}
 
@@ -152,26 +288,26 @@ func (a *App) beginPreview(gen uint64, req uint64, entry remote.Entry) {
 		m.Phase = PreviewError
 		m.Message = "图片文件过大（上限 64 MiB），无法预览。"
 		m.CanRetry = false
-		a.Preview.Set(&m)
-		a.logf("preview image rejected (too large) path=%q size=%d", entry.Path, entry.Size)
+		v.Preview.Set(&m)
+		a.logf("viewer image rejected (too large) id=%s path=%q size=%d", v.ID, entry.Path, entry.Size)
 		return
 	}
-	a.Preview.Set(&m)
+	v.Preview.Set(&m)
 
 	ctx, cancel := context.WithCancel(a.connCtx)
-	a.previewCancel = cancel
-	a.logf("preview start path=%q kind=%s size=%d", entry.Path, kindName(kind), entry.Size)
+	v.cancel = cancel
+	a.logf("viewer start id=%s path=%q kind=%s size=%d", v.ID, entry.Path, kindName(kind), entry.Size)
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
 		result, err := runPreviewTask(ctx, fs, entry, kind)
 		cancel()
 		a.dispatch(func() {
-			if a.closed || gen != a.gen || req != a.previewReq || a.Phase.Peek() != PhaseConnected {
+			if a.closed || v.closed || gen != a.gen || req != v.req || a.Phase.Peek() != PhaseConnected {
 				return
 			}
-			a.previewCancel = nil
-			a.finishPreview(entry, ordinary, kind, result, err)
+			v.cancel = nil
+			v.finish(kind, result, err)
 		})
 	}()
 }
@@ -250,7 +386,10 @@ func previewReadMessage(err error) string {
 	}
 }
 
-func (a *App) finishPreview(entry remote.Entry, ordinary bool, kind preview.Kind, result *previewTaskResult, err error) {
+func (v *Viewer) finish(kind preview.Kind, result *previewTaskResult, err error) {
+	a := v.app
+	entry := v.entry
+	ordinary := v.ordinary
 	if err != nil {
 		if errors.Is(err, context.Canceled) || remote.IsCanceled(err) {
 			return
@@ -266,16 +405,16 @@ func (a *App) finishPreview(entry remote.Entry, ordinary bool, kind preview.Kind
 			m.Kind = PreviewImage
 			m.Message = preview.ImageFriendlyError(err)
 			m.CanRetry = false
-			a.Preview.Set(&m)
+			v.Preview.Set(&m)
 		} else {
 			m := base
 			m.Phase = PreviewError
 			m.Kind = previewKindOf(kind)
 			m.Message = previewReadMessage(err)
 			m.CanRetry = true
-			a.Preview.Set(&m)
+			v.Preview.Set(&m)
 		}
-		a.logf("preview failed path=%q kind=%s err=%v", entry.Path, kindName(kind), err)
+		a.logf("viewer failed id=%s path=%q kind=%s err=%v", v.ID, entry.Path, kindName(kind), err)
 		return
 	}
 	if result == nil {
@@ -288,7 +427,7 @@ func (a *App) finishPreview(entry remote.Entry, ordinary bool, kind preview.Kind
 			m.Phase = PreviewError
 			m.Kind = PreviewImage
 			m.Message = preview.ImageFriendlyError(preview.ErrInvalidImage)
-			a.Preview.Set(&m)
+			v.Preview.Set(&m)
 			return
 		}
 		bitmap := ui.NewBitmap(result.image.Image)
@@ -298,8 +437,8 @@ func (a *App) finishPreview(entry remote.Entry, ordinary bool, kind preview.Kind
 		m.Image = bitmap
 		m.ImageWidth = result.image.Width
 		m.ImageHeight = result.image.Height
-		a.Preview.Set(&m)
-		a.logf("preview ready path=%q kind=image %dx%d", entry.Path, result.image.Width, result.image.Height)
+		v.Preview.Set(&m)
+		a.logf("viewer ready id=%s path=%q kind=image %dx%d", v.ID, entry.Path, result.image.Width, result.image.Height)
 		return
 	}
 
@@ -309,8 +448,8 @@ func (a *App) finishPreview(entry remote.Entry, ordinary bool, kind preview.Kind
 		m.Phase = PreviewUnsupported
 		m.Kind = PreviewOther
 		m.Message = "不支持预览此类型"
-		a.Preview.Set(&m)
-		a.logf("preview binary path=%q", entry.Path)
+		v.Preview.Set(&m)
+		a.logf("viewer binary id=%s path=%q", v.ID, entry.Path)
 		return
 	}
 	if text.Empty {
@@ -319,8 +458,8 @@ func (a *App) finishPreview(entry remote.Entry, ordinary bool, kind preview.Kind
 		m.Kind = PreviewText
 		m.Empty = true
 		m.Message = "空文件"
-		a.Preview.Set(&m)
-		a.logf("preview empty path=%q", entry.Path)
+		v.Preview.Set(&m)
+		a.logf("viewer empty id=%s path=%q", v.ID, entry.Path)
 		return
 	}
 	m := base
@@ -328,58 +467,33 @@ func (a *App) finishPreview(entry remote.Entry, ordinary bool, kind preview.Kind
 	m.Kind = PreviewText
 	m.Text = text.Text
 	m.Truncated = text.Truncated
-	a.Preview.Set(&m)
-	a.logf("preview ready path=%q kind=text bytes=%d truncated=%t", entry.Path, len(text.Text), text.Truncated)
+	v.Preview.Set(&m)
+	a.logf("viewer ready id=%s path=%q kind=text bytes=%d truncated=%t", v.ID, entry.Path, len(text.Text), text.Truncated)
 }
 
-// RetryPreview restarts the failed preview for the current target.
-func (a *App) RetryPreview() {
-	if a.closed || a.Phase.Peek() != PhaseConnected || !a.PreviewVisible.Peek() {
+// PlaybackFailed is called when the system video player reports an error for
+// this viewer's current stream token. A stale or foreign token is ignored.
+func (v *Viewer) PlaybackFailed(token string, err error) {
+	if v == nil || v.closed {
 		return
 	}
-	var entry remote.Entry
-	found := false
-	if len(a.lastSelection) == 1 {
-		if e, ok := findEntry(a.Entries.Peek(), a.lastSelection[0]); ok && isOrdinaryFile(e) {
-			entry, found = e, true
-		}
-	}
-	if !found && a.previewEntry != nil {
-		entry, found = *a.previewEntry, true
-	}
-	if !found {
+	a := v.app
+	if a.closed || token == "" || token != v.token || a.Phase.Peek() != PhaseConnected {
 		return
 	}
-	a.cancelActivation()
-	a.clearPreview()
-	a.beginPreview(a.gen, a.previewReq, entry)
-}
-
-// PreviewPlaybackFailed is called by the UI when the system video player
-// reports an error for the current stream token. It moves the preview to its
-// recoverable error state and revokes the token.
-func (a *App) PreviewPlaybackFailed(token string, err error) {
-	if a.closed || token == "" || token != a.previewToken || a.Phase.Peek() != PhaseConnected {
-		return
-	}
-	current := a.Preview.Peek()
+	current := v.Preview.Peek()
 	if current == nil || current.Kind != PreviewVideo {
 		return
 	}
-	a.previewReq++
+	v.req++
 	a.stream.Revoke(token)
-	a.previewToken = ""
-	entry := remote.Entry{}
-	if a.previewEntry != nil {
-		entry = *a.previewEntry
-	}
-	ordinary := a.previewOrdinary
-	m := previewBase(entry, ordinary)
+	v.token = ""
+	m := previewBase(v.entry, v.ordinary)
 	m.Phase = PreviewError
 	m.Kind = PreviewVideo
 	m.Message = "无法播放此视频（可能缺少系统解码器）"
 	m.CanRetry = false
-	m.CanDownload = ordinary
-	a.Preview.Set(&m)
-	a.logf("video playback failed path=%q err=%v", entry.Path, err)
+	m.CanDownload = v.ordinary
+	v.Preview.Set(&m)
+	a.logf("video playback failed viewer=%s path=%q err=%v", v.ID, v.entry.Path, err)
 }

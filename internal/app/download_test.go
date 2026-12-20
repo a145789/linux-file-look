@@ -301,19 +301,26 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 		t.Fatalf("rejected second start disturbed active state: %#v", d)
 	}
 
-	// The UI stays usable: preview another file, then navigate, all while the
-	// first download remains blocked mid-stream.
+	// The UI stays usable: open a viewer for another file, then navigate, all
+	// while the first download remains blocked mid-stream.
 	otherEntry, ok := findEntry(a.Entries.Peek(), otherPath)
 	if !ok {
 		t.Fatal("other.txt entry missing")
 	}
 	a.ActivateEntry(otherEntry)
-	m := env.waitPreview("preview during active download", PreviewReady)
+	otherViewer := a.ViewerForPath(otherPath)
+	if otherViewer == nil {
+		t.Fatal("ActivateEntry(other.txt) did not open a viewer")
+	}
+	m := env.waitViewer("viewer during active download", otherViewer, PreviewReady)
 	if m.Name != "other.txt" || m.Text != string(otherData) || m.Kind != PreviewText {
-		t.Fatalf("preview during download = %+v", m)
+		t.Fatalf("viewer during download = %+v", m)
+	}
+	if !otherViewer.CanDownload() {
+		t.Fatal("other.txt viewer should allow downloading its ordinary file")
 	}
 	if d := a.Download.Peek(); d == nil || d.Dest != dest || d.Written != 64<<10 || d.Canceling {
-		t.Fatalf("preview disturbed active download: %#v", d)
+		t.Fatalf("opening a viewer disturbed active download: %#v", d)
 	}
 
 	if err := a.OpenAddress(docs); err != nil {
@@ -350,8 +357,8 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 	if a.Phase.Peek() != PhaseConnected || a.CurrentPath.Peek() != docs || a.NavPhase.Peek() != NavReady {
 		t.Fatalf("cancel changed session/navigation: phase=%v path=%q nav=%v", a.Phase.Peek(), a.CurrentPath.Peek(), a.NavPhase.Peek())
 	}
-	if a.Preview.Peek().Phase != PreviewIdle || a.Download.Peek() != nil {
-		t.Fatalf("post-cancel state preview=%v download=%#v", a.Preview.Peek().Phase, a.Download.Peek())
+	if got := otherViewer.Preview.Peek(); got == nil || got.Phase != PreviewReady || got.Text != string(otherData) || a.Download.Peek() != nil {
+		t.Fatalf("post-cancel state viewer=%#v download=%#v", got, a.Download.Peek())
 	}
 
 	// Calling cancel again after completion is harmless.
@@ -690,8 +697,8 @@ func TestDownloadTransportReadErrorDisconnectsAndCanReconnect(t *testing.T) {
 	if b.Message != "连接已断开" || b.Action != ActionReconnect || !a.RetryAvailable.Peek() || !a.Dropped.Peek() || a.ActiveProfile.Peek() != nil {
 		t.Fatalf("download drop state banner=%#v retry=%v dropped=%v active=%#v", b, a.RetryAvailable.Peek(), a.Dropped.Peek(), a.ActiveProfile.Peek())
 	}
-	if a.CurrentPath.Peek() != "" || a.HomePath.Peek() != "" || len(a.Entries.Peek()) != 0 || a.Selected.PeekLen() != 0 || a.Preview.Peek().Phase != PreviewIdle {
-		t.Fatalf("download drop left directory state: path=%q home=%q entries=%d selected=%d preview=%v", a.CurrentPath.Peek(), a.HomePath.Peek(), len(a.Entries.Peek()), a.Selected.PeekLen(), a.Preview.Peek().Phase)
+	if a.CurrentPath.Peek() != "" || a.HomePath.Peek() != "" || len(a.Entries.Peek()) != 0 || a.Selected.PeekLen() != 0 || len(a.Viewers()) != 0 {
+		t.Fatalf("download drop left directory state: path=%q home=%q entries=%d selected=%d viewers=%v", a.CurrentPath.Peek(), a.HomePath.Peek(), len(a.Entries.Peek()), a.Selected.PeekLen(), a.Viewers())
 	}
 	if pathExists(part) {
 		t.Fatal(".part remains after download-triggered disconnect")
@@ -839,9 +846,13 @@ func TestShutdownCancelsDownloadReleasesStreamAndRemovesPartial(t *testing.T) {
 		t.Fatal("clip entry missing")
 	}
 	a.ActivateEntry(clipEntry)
-	m := env.waitPreview("video ready before shutdown", PreviewReady)
+	clipViewer := a.ViewerForPath(clipPath)
+	if clipViewer == nil {
+		t.Fatal("ActivateEntry(clip.mp4) did not open a viewer")
+	}
+	m := env.waitViewer("video ready before shutdown", clipViewer, PreviewReady)
 	if m.Kind != PreviewVideo || m.VideoURL == "" || m.Token == "" {
-		t.Fatalf("video preview before shutdown = %+v", m)
+		t.Fatalf("video viewer before shutdown = %+v", m)
 	}
 	videoURL := m.VideoURL
 	if status, body := httpGetOK(t, videoURL); status != 200 || !bytes.Equal(body, clipData) {
@@ -851,13 +862,16 @@ func TestShutdownCancelsDownloadReleasesStreamAndRemovesPartial(t *testing.T) {
 	if !strings.HasPrefix(addr, "127.0.0.1:") {
 		t.Fatalf("stream address = %q, want IPv4 loopback", addr)
 	}
-	if !pathExists(part) || a.Download.Peek() == nil || a.Preview.Peek().Phase != PreviewReady {
-		t.Fatalf("pre-shutdown active work missing: part=%v download=%#v preview=%v", pathExists(part), a.Download.Peek(), a.Preview.Peek().Phase)
+	if !pathExists(part) || a.Download.Peek() == nil || a.ViewerForPath(clipPath) != clipViewer || clipViewer.Preview.Peek().Phase != PreviewReady || clipViewer.token == "" {
+		t.Fatalf("pre-shutdown active work missing: part=%v download=%#v viewer=%v token=%q", pathExists(part), a.Download.Peek(), a.ViewerForPath(clipPath), clipViewer.token)
 	}
 
 	a.Shutdown()
 	if !a.closed {
 		t.Fatal("Shutdown did not mark app closed")
+	}
+	if got := a.Viewers(); len(got) != 0 || a.ViewerForPath(clipPath) != nil || !clipViewer.closed || clipViewer.token != "" {
+		t.Fatalf("Shutdown left viewers open: viewers=%v closed=%v token=%q", got, clipViewer.closed, clipViewer.token)
 	}
 	if pathExists(part) {
 		t.Fatal(".part remains after Shutdown")

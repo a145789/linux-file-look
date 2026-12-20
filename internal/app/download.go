@@ -11,37 +11,56 @@ import (
 	"linux-file-look/internal/remote"
 )
 
-// CanDownload reports whether exactly one ordinary file is selected, a
-// connection is active and no download is already running. It is intended to
-// be used inside bindings (it reads signals reactively).
-func (a *App) CanDownload() bool {
+// CanDownload reports whether this tab has exactly one ordinary file
+// selected, a connection is active and no download is already running. It is
+// intended to be used inside bindings (it reads signals reactively).
+func (t *BrowserTab) CanDownload() bool {
+	a := t.app
 	if a.Phase.Get() != PhaseConnected || a.Download.Get() != nil {
 		return false
 	}
-	keys := a.Selected.Keys()
+	keys := t.Selected.Keys()
 	if len(keys) != 1 {
 		return false
 	}
-	entries := a.Entries.Get()
+	entries := t.Entries.Get()
 	entry, ok := findEntry(entries, keys[0])
 	return ok && isOrdinaryFile(entry)
 }
 
-// DownloadCandidate returns the single selected ordinary file, if any. It is
-// non-reactive and intended for handlers and dialogs.
-func (a *App) DownloadCandidate() (remote.Entry, bool) {
+// DownloadCandidate returns the single selected ordinary file in this tab,
+// if any. It is non-reactive and intended for handlers and dialogs.
+func (t *BrowserTab) DownloadCandidate() (remote.Entry, bool) {
+	a := t.app
 	if a.Phase.Peek() != PhaseConnected || a.Download.Peek() != nil {
 		return remote.Entry{}, false
 	}
-	keys := sortedKeys(a.Selected.PeekKeys())
+	keys := sortedKeys(t.Selected.PeekKeys())
 	if len(keys) != 1 {
 		return remote.Entry{}, false
 	}
-	entry, ok := findEntry(a.Entries.Peek(), keys[0])
+	entry, ok := findEntry(t.Entries.Peek(), keys[0])
 	if !ok || !isOrdinaryFile(entry) {
 		return remote.Entry{}, false
 	}
 	return entry, true
+}
+
+// CanDownload reports whether the legacy primary tab can download its
+// single selected ordinary file.
+func (a *App) CanDownload() bool {
+	if t := a.primaryTab(); t != nil {
+		return t.CanDownload()
+	}
+	return false
+}
+
+// DownloadCandidate returns the primary tab's single selected ordinary file.
+func (a *App) DownloadCandidate() (remote.Entry, bool) {
+	if t := a.primaryTab(); t != nil {
+		return t.DownloadCandidate()
+	}
+	return remote.Entry{}, false
 }
 
 func downloadFailureMessage(err error) string {
@@ -82,16 +101,51 @@ func (a *App) StartDownload(dest string) error {
 		a.setBanner(BannerError, "保存路径无效。", ActionNone)
 		return errors.New("保存路径无效")
 	}
-	keys := sortedKeys(a.Selected.PeekKeys())
+	t := a.primaryTab()
+	if t == nil {
+		a.setBanner(BannerError, "当前未连接，无法下载。", ActionNone)
+		return errors.New("当前未连接")
+	}
+	keys := sortedKeys(t.Selected.PeekKeys())
 	if len(keys) != 1 {
 		a.setBanner(BannerError, "请只选择一个普通文件再下载。", ActionNone)
 		return errors.New("请只选择一个普通文件")
 	}
-	entry, ok := findEntry(a.Entries.Peek(), keys[0])
+	entry, ok := findEntry(t.Entries.Peek(), keys[0])
 	if !ok || !isOrdinaryFile(entry) {
 		a.setBanner(BannerError, "只能下载单个普通文件。", ActionNone)
 		return errors.New("只能下载单个普通文件")
 	}
+	return a.beginDownloadEntry(entry, dest)
+}
+
+// StartDownloadEntry downloads an explicitly given remote ordinary file to
+// dest. It is used by independent viewer windows, whose file is not
+// necessarily selected in a browser tab.
+func (a *App) StartDownloadEntry(entry remote.Entry, dest string) error {
+	if a.closed {
+		return errors.New("应用正在退出")
+	}
+	if a.Phase.Peek() != PhaseConnected {
+		a.setBanner(BannerError, "当前未连接，无法下载。", ActionNone)
+		return errors.New("当前未连接")
+	}
+	if a.Download.Peek() != nil {
+		a.setBanner(BannerError, "已有下载任务正在进行。", ActionNone)
+		return errors.New("已有下载任务正在进行")
+	}
+	if dest == "" {
+		a.setBanner(BannerError, "保存路径无效。", ActionNone)
+		return errors.New("保存路径无效")
+	}
+	if !isOrdinaryFile(entry) {
+		a.setBanner(BannerError, "只能下载单个普通文件。", ActionNone)
+		return errors.New("只能下载单个普通文件")
+	}
+	return a.beginDownloadEntry(entry, dest)
+}
+
+func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 	fs := a.sessionFS
 	if fs == nil {
 		a.handleTransportError(a.gen, remote.Wrap(remote.KindDisconnected, "download", errors.New("no session")))

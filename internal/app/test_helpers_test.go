@@ -930,21 +930,67 @@ func (e *testEnv) connectOK() {
 	e.waitConnected("initial connection and directory listing")
 }
 
-// selectDebounced mirrors a table selection followed by the debounce timer
-// firing. The caller is responsible for waiting for any started preview.
-func (e *testEnv) selectDebounced(p string) {
+// entryAt returns the listed entry for p in the legacy primary tab.
+func (e *testEnv) entryAt(p string) remote.Entry {
 	e.t.Helper()
-	e.app.SelectionChanged([]string{p})
-	e.sched.advance(150 * time.Millisecond)
+	entry, ok := findEntry(e.app.Entries.Peek(), p)
+	if !ok {
+		e.t.Fatalf("entry %q missing from listing %v", p, entryNames(e.app.Entries.Peek()))
+	}
+	return entry
 }
 
-func (e *testEnv) waitPreview(desc string, phase PreviewPhase) *PreviewModel {
+// selectedPaths returns the legacy tab's selected remote paths in
+// deterministic order (the old App.SelectedPaths helper).
+func selectedPaths(a *App) []string {
+	return sortedKeys(a.Selected.PeekKeys())
+}
+
+// activateViewer activates the listed file p in the legacy primary tab and
+// returns the viewer window that activation opened (or focused).
+func (e *testEnv) activateViewer(p string) *Viewer {
 	e.t.Helper()
+	entry := e.entryAt(p)
+	e.app.ActivateEntry(entry)
+	v := e.app.ViewerForPath(p)
+	if v == nil {
+		e.t.Fatalf("ActivateEntry(%q) did not open a viewer", p)
+	}
+	return v
+}
+
+// waitViewer drains posted UI closures until v's own preview reaches phase.
+func (e *testEnv) waitViewer(desc string, v *Viewer, phase PreviewPhase) *PreviewModel {
+	e.t.Helper()
+	if v == nil {
+		e.t.Fatalf("waitViewer(%s): nil viewer", desc)
+	}
 	e.pumpUntil(desc, func() bool {
-		m := e.app.Preview.Peek()
+		m := v.Preview.Peek()
 		return m != nil && m.Phase == phase
 	})
-	return e.app.Preview.Peek()
+	return v.Preview.Peek()
+}
+
+// waitTabReady drains posted UI closures until t has loaded wantPath.
+func (e *testEnv) waitTabReady(desc string, t *BrowserTab, wantPath string) {
+	e.t.Helper()
+	if t == nil {
+		e.t.Fatalf("waitTabReady(%s): nil tab", desc)
+	}
+	e.pumpUntil(desc, func() bool {
+		return t.CurrentPath.Peek() == wantPath && t.NavPhase.Peek() == NavReady
+	})
+}
+
+// readyVideoURL returns the video URL of a viewer whose preview is ready.
+func readyVideoURL(t *testing.T, v *Viewer) string {
+	t.Helper()
+	m := v.Preview.Peek()
+	if m == nil || m.Phase != PreviewReady || m.Kind != PreviewVideo || m.Token == "" || m.VideoURL == "" {
+		t.Fatalf("viewer %s is not a ready video: %+v", v.ID, m)
+	}
+	return m.VideoURL
 }
 
 func (e *testEnv) savedConfig() config.Config {

@@ -367,10 +367,6 @@ func (a *App) resolveInitial(ctx context.Context, gen uint64, fs remote.FS, prof
 		}
 		a.Phase.Set(PhaseConnected)
 		a.HomePath.Set(home)
-		a.CurrentPath.Set(target)
-		a.back = nil
-		a.forward = nil
-		a.updateHistorySignals()
 		connected := profile
 		a.activeProfile = &connected
 		a.activeCreds = creds
@@ -381,7 +377,11 @@ func (a *App) resolveInitial(ctx context.Context, gen uint64, fs remote.FS, prof
 			a.Banner.Set(nil)
 		}
 		a.logf("connected host=%s port=%d user=%s start=%q", profile.Host, profile.Port, profile.Username, target)
-		a.startLoad(gen, target, false)
+		for _, w := range append([]*BrowserWindow(nil), a.windows...) {
+			for _, t := range append([]*BrowserTab(nil), w.Tabs.Peek()...) {
+				t.beginConnected(gen, target)
+			}
+		}
 	})
 }
 
@@ -539,7 +539,10 @@ func (a *App) handleTransportError(gen uint64, err error) {
 	if a.closed || gen != a.gen || a.Phase.Peek() != PhaseConnected {
 		return
 	}
-	resume := a.CurrentPath.Peek()
+	resume := ""
+	if t := a.primaryTab(); t != nil {
+		resume = t.CurrentPath.Peek()
+	}
 	if resume == "" {
 		resume = a.HomePath.Peek()
 	}
@@ -593,17 +596,12 @@ func (a *App) closeSession() {
 // stopActiveWork cancels and invalidates every foreground task. It does not
 // close the session itself. It must run on the UI thread.
 func (a *App) stopActiveWork() {
-	if a.navCancel != nil {
-		a.navCancel()
-		a.navCancel = nil
+	for _, w := range a.windows {
+		for _, t := range w.Tabs.Peek() {
+			t.cancelWork()
+		}
 	}
-	a.navReq++
-	if a.activateCancel != nil {
-		a.activateCancel()
-		a.activateCancel = nil
-	}
-	a.activateSeq++
-	a.clearPreview()
+	a.closeAllViewers()
 	if a.downloadCancel != nil {
 		a.downloadCancel()
 		a.downloadCancel = nil
@@ -613,20 +611,10 @@ func (a *App) stopActiveWork() {
 }
 
 func (a *App) clearDirectoryState() {
-	a.allEntries = nil
-	a.Entries.Set([]remote.Entry{})
-	a.Selected.Clear()
-	a.lastSelection = nil
-	a.CurrentPath.Set("")
+	for _, w := range a.windows {
+		for _, t := range w.Tabs.Peek() {
+			t.resetForDisconnect()
+		}
+	}
 	a.HomePath.Set("")
-	a.NavPhase.Set(NavIdle)
-	a.NavError.Set("")
-	a.back = nil
-	a.forward = nil
-	a.updateHistorySignals()
-}
-
-func (a *App) updateHistorySignals() {
-	a.CanBack.Set(len(a.back) > 0)
-	a.CanForward.Set(len(a.forward) > 0)
 }

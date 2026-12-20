@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/egoist/mygo"
+	mygo "github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	mgo "github.com/egoist/mygo/ui"
 
@@ -15,112 +15,98 @@ import (
 	"linux-file-look/internal/remote"
 )
 
-// Root returns the view function for Linux File Look's main window.
+// Root returns the view function for Linux File Look's main browser window.
+// Each browser window (main or detached) has its own tab strip; all windows
+// share the App's single connection and viewer registry.
 //
-// The view runs once as the window opens and builds the whole shell from
-// MyGo's default controls. What changes afterwards is driven by bindings,
-// mgo.Show / mgo.For / mgo.DynamicOn and watches; every command goes through
-// the app model, never to SFTP directly.
+// The view runs once as the window opens and builds the shell from MyGo's
+// default controls. What changes afterwards is driven by bindings, mgo.Show /
+// mgo.For / mgo.DynamicOn and watches; every command goes through the app
+// model, never to SFTP directly.
 func Root(a *app.App) func() {
+	return browserRoot(a, a.MainWindow(), true)
+}
+
+func browserRoot(a *app.App, win *app.BrowserWindow, isMain bool) func() {
 	return func() {
 		c := mgo.Current()
 		applyExplorerTheme(c)
-		a.Attach(c.Post, c.After)
+		if isMain {
+			a.Attach(c.Post, c.After)
+		}
+		mgr := managerFor(a)
+		native := mygo.CurrentWindow()
+		if native != nil {
+			mgr.attachBrowser(win, native)
+		}
 
-		ctrl := newPreviewController(a)
 		connUI := newConnectionUI(a)
-		mgo.OnCleanup(func() {
-			ctrl.Close()
-			a.Shutdown()
-		})
 		connUI.Dialogs()
 
-		// Mirror the table's selection into the app. The app's Selected set is
-		// the single source of truth; the watch only reports changes.
-		var lastSelection []string
-		mgo.WatchFunc(func() []string {
-			keys := a.Selected.Keys()
-			slices.Sort(keys)
-			return keys
-		}, func(keys, _ []string) {
-			if lastSelection != nil && slices.Equal(keys, lastSelection) {
-				return
-			}
-			lastSelection = slices.Clone(keys)
-			a.SelectionChanged(keys)
-		}, slices.Equal)
+		if isMain {
+			mgo.OnCleanup(func() { mgr.mainWindowClosed() })
+			// Persist the table's column order and widths as the user changes
+			// them. Only the main window owns this preference; the first run
+			// only observes the layout loaded from config.
+			layoutLoaded := false
+			mgo.WatchFunc(func() mgo.TableLayout {
+				return a.TableLayout.Get()
+			}, func(layout, _ mgo.TableLayout) {
+				if !layoutLoaded {
+					layoutLoaded = true
+					return
+				}
+				a.SaveTableLayout(layout)
+			}, mgo.TableLayout.Equal)
+		} else {
+			mgo.OnCleanup(func() { mgr.detachedBrowserClosed(win) })
+		}
+		browserShortcuts(win, mgr)
 
-		// Persist the table's column order and widths as the user changes
-		// them. The first run only observes the layout loaded from config;
-		// saving then would rewrite config.json without a user change.
-		layoutLoaded := false
-		mgo.WatchFunc(func() mgo.TableLayout {
-			return a.TableLayout.Get()
-		}, func(layout, _ mgo.TableLayout) {
-			if !layoutLoaded {
-				layoutLoaded = true
-				return
-			}
-			a.SaveTableLayout(layout)
-		}, mgo.TableLayout.Equal)
+		if native != nil {
+			mgo.Watch(func() string { return browserWindowTitle(win) }, func(title, _ string) {
+				if title != "" {
+					native.SetTitle(title)
+				}
+			})
+		}
 
-		// Window-wide shortcuts. Text fields take Enter and Escape themselves;
-		// MyGo holds shortcuts outside an open modal dialog.
-		mgo.Shortcut(mgo.Alt, mgo.KeyLeft, a.Back)
-		mgo.Shortcut(mgo.Alt, mgo.KeyRight, a.Forward)
-		mgo.Shortcut(mgo.Alt, mgo.KeyUp, a.Up)
-		mgo.Shortcut(0, mgo.KeyF5, a.Refresh)
-		mgo.Shortcut(0, mgo.KeyEscape, func() {
-			if ctrl.Fullscreen.Peek() {
-				ctrl.ExitFullscreen()
-			}
-		})
-
-		// Width of the preview pane (the split's measured second pane). Kept
-		// outside the Show branches so entering and leaving full screen keeps
-		// the width the user dragged.
-		splitWidth := mgo.NewSignal[float32](380)
-
-		mgo.Show(ctrl.Fullscreen, func() {
-			// Full screen shows only the preview pane; its own controls
-			// (including leave full screen) live in previewPane, and Escape
-			// is handled by the shortcut above.
-			previewPane(a, ctrl)
-		}, func() {
-			mgo.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-				shellBanner(a)
-				shellToolbar(a, connUI)
-				mgo.Row().Style(
-					s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch),
-				).Children(func() {
-					shellSidebar(a, connUI)
-					mgo.Split(splitWidth, func() {
-						shellListPane(a, connUI)
-					}, func() {
-						previewPane(a, ctrl)
-					}).
-						Second().
-						Collapsed(func() bool { return !a.PreviewVisible.Get() }).
-						Reset(380).
-						Limits(mgo.SplitLimits{FirstMin: 160, SecondMin: 260, SecondMax: 560}).
-						Style(s.Grow(1), s.Height(s.Fill))
+		mgo.Column().Style(
+			s.Width(s.Fill), s.Height(s.Fill), s.Background(colPreviewBg),
+		).Children(func() {
+			browserTabBar(a, win, mgr)
+			shellBanner(a)
+			mgo.DynamicOn(func() *app.BrowserTab {
+				return win.ActiveTab()
+			}, func(tab *app.BrowserTab) {
+				if tab == nil {
+					mgo.Box().Style(s.Width(s.Fill), s.Grow(1), s.Background(s.Palette.Surface))
+					return
+				}
+				mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+					shellToolbar(a, tab, connUI)
+					mgo.Row().Style(
+						s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch),
+					).Children(func() {
+						shellSidebar(a, tab, connUI)
+						mgo.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+							shellListPane(a, tab, connUI)
+						})
+					})
+					shellStatusBar(a, tab)
 				})
-				shellStatusBar(a)
 			})
 		})
 	}
 }
 
-// startDownloadDialog asks for a local destination with the native Save dialog
-// and then starts downloading the single selected ordinary file.
+// startDownloadDialogForEntry asks for a local destination with the native
+// Save dialog and starts downloading entry to it.
 //
 // The native dialog blocks until the user answers, so it runs on its own
-// goroutine; the result returns to the UI thread through the window context.
-func startDownloadDialog(a *app.App) {
-	entry, ok := a.DownloadCandidate()
-	if !ok {
-		return
-	}
+// goroutine; the result returns to the window that opened it through that
+// window's context.
+func startDownloadDialogForEntry(a *app.App, entry remote.Entry) {
 	ctx := mgo.Current()
 	win := mygo.CurrentWindow()
 	defaultPath := entry.Name
@@ -141,17 +127,48 @@ func startDownloadDialog(a *app.App) {
 			if path == "" {
 				return // canceled: nothing changes
 			}
-			// StartDownload re-checks the connection, selection and running
+			// StartDownloadEntry re-checks the connection and running
 			// download; failures are reported through the app's banner.
-			_ = a.StartDownload(path)
+			_ = a.StartDownloadEntry(entry, path)
 		})
 	}()
 }
 
-// copySelectedPaths writes the selected remote absolute paths to the system
-// clipboard, one per line, and shows a short toast.
-func copySelectedPaths(a *app.App) {
-	paths := a.SelectedPaths()
+// startDownloadDialogForTab starts the download dialog for the single selected
+// ordinary file of tab.
+func startDownloadDialogForTab(a *app.App, tab *app.BrowserTab) {
+	if tab == nil {
+		return
+	}
+	entry, ok := tab.DownloadCandidate()
+	if !ok {
+		return
+	}
+	startDownloadDialogForEntry(a, entry)
+}
+
+// startDownloadDialog starts the dialog for the legacy primary tab.
+func startDownloadDialog(a *app.App) {
+	if t := a.MainWindow().ActiveTabPeek(); t != nil {
+		startDownloadDialogForTab(a, t)
+	}
+}
+
+// startDownloadDialogForViewer starts the dialog for a viewer's own file.
+func startDownloadDialogForViewer(a *app.App, v *app.Viewer) {
+	if v == nil || !v.CanDownload() {
+		return
+	}
+	startDownloadDialogForEntry(a, v.Entry())
+}
+
+// copySelectedPaths writes the selected remote absolute paths of tab to the
+// system clipboard, one per line, and shows a short toast.
+func copySelectedPaths(tab *app.BrowserTab) {
+	if tab == nil {
+		return
+	}
+	paths := sortedStringKeys(tab.Selected.PeekKeys())
 	if len(paths) == 0 {
 		return
 	}
@@ -159,8 +176,15 @@ func copySelectedPaths(a *app.App) {
 	mgo.Current().Toast("已复制远程路径")
 }
 
+// sortedStringKeys returns a sorted copy of keys.
+func sortedStringKeys(keys []string) []string {
+	out := append([]string(nil), keys...)
+	slices.Sort(out)
+	return out
+}
+
 // shellBanner shows the app's current message as a Fluent-style info bar above
-// the command bar. It takes no room when the banner is nil, so it never covers
+// the content. It takes no room when the banner is nil, so it never covers
 // the controls below.
 func shellBanner(a *app.App) {
 	mgo.DynamicOn(func() *app.Banner { return a.Banner.Get() }, func(b *app.Banner) {
@@ -234,15 +258,16 @@ type shellCrumbKey struct {
 }
 
 // shellToolbar builds the navigation toolbar, the editable address area and
-// the error line under it. Address editing state is local to this component.
-func shellToolbar(a *app.App, connUI *connectionUI) {
+// the error line under it for one tab. Address editing state is local to this
+// component.
+func shellToolbar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 	editing := mgo.NewSignal(false)
 	draft := mgo.NewSignal("")
 	editErr := mgo.NewSignal("")
 	var addressInput *mgo.TextInputElement
 
 	submit := func() {
-		if err := a.OpenAddress(draft.Peek()); err != nil {
+		if err := tab.OpenAddress(draft.Peek()); err != nil {
 			// Keep the typed text and editing mode so the user can fix it.
 			editErr.Set(err.Error())
 			return
@@ -256,7 +281,7 @@ func shellToolbar(a *app.App, connUI *connectionUI) {
 			return
 		}
 		editing.Set(true)
-		draft.Set(a.CurrentPath.Peek())
+		draft.Set(tab.CurrentPath.Peek())
 		editErr.Set("")
 		mgo.Flush()
 		if addressInput != nil {
@@ -275,8 +300,8 @@ func shellToolbar(a *app.App, connUI *connectionUI) {
 		editErr.Set("")
 	})
 
-	// Ctrl+L works from anywhere in the normal (non-full-screen) shell,
-	// including while a text field has focus.
+	// Ctrl+L works from anywhere in the window, including while a text field
+	// has focus.
 	mgo.Shortcut(mgo.Ctrl, mgo.KeyL, startEdit)
 
 	mgo.Column().Style(s.Width(s.Fill), s.Background(colNavPane)).Children(func() {
@@ -285,24 +310,24 @@ func shellToolbar(a *app.App, connUI *connectionUI) {
 			s.Background(colNavPane),
 			s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
 		).Children(func() {
-			// Navigation cluster: compact icon controls in the Explorer style.
+			// Navigation cluster: compact icon controls.
 			mgo.Row().Style(s.Gap(2), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 				ghostIconButton(icoBack, "后退", "后退（Alt+←）", func() bool {
-					return a.Phase.Get() != app.PhaseConnected || !a.CanBack.Get()
-				}, a.Back)
+					return a.Phase.Get() != app.PhaseConnected || !tab.CanBack.Get()
+				}, func() { tab.Back() })
 				ghostIconButton(icoForward, "前进", "前进（Alt+→）", func() bool {
-					return a.Phase.Get() != app.PhaseConnected || !a.CanForward.Get()
-				}, a.Forward)
+					return a.Phase.Get() != app.PhaseConnected || !tab.CanForward.Get()
+				}, func() { tab.Forward() })
 				ghostIconButton(icoUp, "上一级", "上一级（Alt+↑）", func() bool {
 					if a.Phase.Get() != app.PhaseConnected {
 						return true
 					}
-					p := a.CurrentPath.Get()
+					p := tab.CurrentPath.Get()
 					return p == "" || p == "/"
-				}, a.Up)
+				}, func() { tab.Up() })
 				ghostIconButton(icoRefresh, "刷新", "刷新当前目录（F5）", func() bool {
-					return a.Phase.Get() != app.PhaseConnected || a.CurrentPath.Get() == ""
-				}, a.Refresh)
+					return a.Phase.Get() != app.PhaseConnected || tab.CurrentPath.Get() == ""
+				}, func() { tab.Refresh() })
 			})
 
 			// Address bar: a rounded surface with breadcrumb buttons. Clicking
@@ -343,7 +368,7 @@ func shellToolbar(a *app.App, connUI *connectionUI) {
 						mgo.DynamicOn(func() shellCrumbKey {
 							return shellCrumbKey{
 								connected: a.Phase.Get() == app.PhaseConnected,
-								path:      a.CurrentPath.Get(),
+								path:      tab.CurrentPath.Get(),
 							}
 						}, func(k shellCrumbKey) {
 							if !k.connected {
@@ -366,7 +391,7 @@ func shellToolbar(a *app.App, connUI *connectionUI) {
 								label := crumb.Label
 								isCurrent := i == len(crumbs)-1
 								btn := mgo.Button(label).Label(label).Tooltip(target).
-									OnClick(func() { a.NavigateTo(target) }).
+									OnClick(func() { tab.NavigateTo(target) }).
 									Style(styleCrumbButton)
 								if isCurrent {
 									btn.Style(s.FontWeight(s.Semibold))
@@ -380,10 +405,8 @@ func shellToolbar(a *app.App, connUI *connectionUI) {
 			toolbarToggleButton(icoEye, "隐藏文件", "显示或隐藏以 . 开头的文件",
 				func() bool { return a.ShowHidden.Get() },
 				func() { a.SetShowHidden(!a.ShowHidden.Peek()) })
-			toolbarToggleButton(icoPanelRight, "预览", "显示或隐藏预览窗格",
-				func() bool { return a.PreviewVisible.Get() }, a.TogglePreviewVisible)
 			toolbarCommandButton(icoDownload, "下载", "下载当前选中的单个文件到本地",
-				func() bool { return !a.CanDownload() }, func() { startDownloadDialog(a) })
+				func() bool { return !tab.CanDownload() }, func() { startDownloadDialogForTab(a, tab) })
 
 			connectText := func() string {
 				switch a.Phase.Get() {
@@ -466,8 +489,9 @@ func shellToolbar(a *app.App, connUI *connectionUI) {
 }
 
 // shellSidebar is the compact navigation pane: places first, then saved
-// connections, with connection management anchored at the bottom.
-func shellSidebar(a *app.App, connUI *connectionUI) {
+// connections, with connection management anchored at the bottom. Navigation
+// commands act on the active tab.
+func shellSidebar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 	mgo.Column().Style(
 		s.Width(200), s.Shrink(0), s.Height(s.Fill),
 		s.Background(colNavPane),
@@ -482,8 +506,8 @@ func shellSidebar(a *app.App, connUI *connectionUI) {
 		}
 		sectionLabel("位置")
 		connectedDisabled := func() bool { return a.Phase.Get() != app.PhaseConnected }
-		navRowButton(icoHome, "家目录", "前往远程家目录", connectedDisabled, a.GoHome)
-		navRowButton(icoDrive, "根目录 /", "前往远程根目录 /", connectedDisabled, a.GoRoot)
+		navRowButton(icoHome, "家目录", "前往远程家目录", connectedDisabled, func() { tab.GoHome() })
+		navRowButton(icoDrive, "根目录 /", "前往远程根目录 /", connectedDisabled, func() { tab.GoRoot() })
 
 		mgo.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(colDivider), s.Margin(6, 8))
 		sectionLabel("已保存的连接")
@@ -499,8 +523,8 @@ func shellSidebar(a *app.App, connUI *connectionUI) {
 				name := config.DisplayName(profile)
 				summary := fmt.Sprintf("%s@%s:%d", profile.Username, profile.Host, profile.Port)
 				active := func() bool {
-					a := a.ActiveProfile.Get()
-					return a != nil && a.ID == profile.ID
+					ap := a.ActiveProfile.Get()
+					return ap != nil && ap.ID == profile.ID
 				}
 				mgo.Button("").Label(name).Tooltip(summary).Checked(active).
 					OnClick(func() { connUI.loadProfile(profile) }).
@@ -555,24 +579,32 @@ type shellListState struct {
 	retry bool
 }
 
-// shellListPane is the middle pane: one state driven by the connection phase,
-// the navigation phase and whether the folder is empty. The context menu on
-// the pane covers its blank areas; the table's cells have the same menu.
-func shellListPane(a *app.App, connUI *connectionUI) {
-	// Sort order lives beside the list pane, not inside the table: refreshing a
-	// folder or leaving and returning through loading keeps the chosen order.
-	order := mgo.NewSignal(app.DefaultSortOrder())
+// shellListPane is the middle pane for one tab: one state driven by the
+// connection phase, the tab's navigation phase and whether the folder is
+// empty. The context menu on the pane covers its blank areas; the table's
+// cells have the same menu.
+func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
+	// Mirror the table's selection into the tab. The tab's Selected set is
+	// the source of truth; SyncSelection ignores the redundant notifications.
+	mgo.WatchFunc(func() []string {
+		keys := tab.Selected.Keys()
+		slices.Sort(keys)
+		return keys
+	}, func(keys, _ []string) {
+		tab.SyncSelection(keys)
+	}, slices.Equal)
+
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Height(s.Fill),
 		s.Background(s.Palette.Surface),
-	).ContextMenu(shellMenuBuilder(a, connUI, nil)).Children(func() {
+	).ContextMenu(shellMenuBuilder(a, tab, connUI, nil)).Children(func() {
 		mgo.DynamicOn(func() shellListState {
 			st := shellListState{phase: a.Phase.Get()}
 			switch st.phase {
 			case app.PhaseConnected:
-				st.nav = a.NavPhase.Get()
+				st.nav = tab.NavPhase.Get()
 				if st.nav == app.NavReady {
-					st.empty = len(a.Entries.Get()) == 0
+					st.empty = len(tab.Entries.Get()) == 0
 				}
 			case app.PhaseDisconnected:
 				st.retry = a.RetryAvailable.Get() || a.Dropped.Get()
@@ -587,12 +619,12 @@ func shellListPane(a *app.App, connUI *connectionUI) {
 			case app.PhaseConnected:
 				switch st.nav {
 				case app.NavError:
-					shellNavErrorPane(a)
+					shellNavErrorPane(a, tab)
 				case app.NavReady:
 					if st.empty {
 						shellEmptyFolderPane()
 					} else {
-						shellFileTable(a, connUI, order)
+						shellFileTable(a, tab, connUI)
 					}
 				default:
 					// Idle and Loading: never keep the old folder's rows.
@@ -675,17 +707,17 @@ func shellDisconnectedPane(a *app.App, connUI *connectionUI, retry bool) {
 		})
 }
 
-func shellNavErrorPane(a *app.App) {
+func shellNavErrorPane(a *app.App, tab *app.BrowserTab) {
 	shellStatePanel(icoAlertTriangle, s.Palette.Danger, colDangerSoft,
-		"无法加载此文件夹", a.NavError.Get, func() {
-			compactPrimaryButton("重试", a.Refresh).Tooltip("重新加载当前目录")
+		"无法加载此文件夹", tab.NavError.Get, func() {
+			compactPrimaryButton("重试", func() { tab.Refresh() }).Tooltip("重新加载当前目录")
 		})
 }
 
-// shellFileTable is the virtualized details table for the current folder.
-func shellFileTable(a *app.App, connUI *connectionUI, order *mgo.Signal[mgo.SortOrder]) {
+// shellFileTable is the virtualized details table for the active tab's folder.
+func shellFileTable(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 	sorted := mgo.NewMemoFunc(func() []remote.Entry {
-		return app.SortEntries(a.Entries.Get(), order.Get())
+		return app.SortEntries(tab.Entries.Get(), tab.SortOrder.Get())
 	}, slices.Equal)
 
 	cols := []mgo.TableColumn{
@@ -717,34 +749,57 @@ func shellFileTable(a *app.App, connUI *connectionUI, order *mgo.Signal[mgo.Sort
 		s.Background(s.Palette.Surface),
 	).Children(func() {
 		tb := mgo.Table(sorted, func(e remote.Entry) string { return e.Path }, cols, cell).
-			Sort(order).
-			SelectMany(a.Selected).
+			Sort(tab.SortOrder).
+			SelectMany(tab.Selected).
 			Columns(a.TableLayout).
 			RoundRows().
 			RowHeight(38).
 			RowLabel(func(e remote.Entry) string { return e.Name }).
 			Label("文件列表").
-			OnActivate(a.ActivateEntry).
+			OnActivate(tab.ActivateEntry).
 			CellMenu(func(m *mgo.Menu, e remote.Entry, col int) {
 				entry := e
-				shellMenuBuilder(a, connUI, &entry)(m)
+				shellMenuBuilder(a, tab, connUI, &entry)(m)
 			}).
 			HeaderMenu(func(m *mgo.Menu, col int) {
-				shellMenuBuilder(a, connUI, nil)(m)
+				shellMenuBuilder(a, tab, connUI, nil)(m)
 			}).
 			Style(s.Width(s.Fill), s.Height(s.Fill))
 		tb.Rows.SelectionColor(colRowSelected).SelectionTextColor(colRowSelectedText)
 	})
 }
 
+// selectedPreviewableEntries returns the selected ordinary files of tab that
+// have a previewer (text candidates, images or videos), in listing order.
+func selectedPreviewableEntries(tab *app.BrowserTab) []remote.Entry {
+	keys := tab.Selected.PeekKeys()
+	if len(keys) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		set[k] = struct{}{}
+	}
+	var out []remote.Entry
+	for _, e := range tab.Entries.Peek() {
+		if _, ok := set[e.Path]; !ok {
+			continue
+		}
+		if app.IsPreviewableEntry(e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // shellMenuBuilder returns the context-menu builder shared by table cells and
-// blank areas of the list pane. target is the entry under the pointer for a
-// cell menu, or nil for the pane itself. State is read with Peek when the menu
-// opens, as menus do not follow signals while they show.
-func shellMenuBuilder(a *app.App, connUI *connectionUI, target *remote.Entry) func(m *mgo.Menu) {
+// blank areas of a tab's list pane. target is the entry under the pointer for
+// a cell menu, or nil for the pane itself. State is read with Peek when the
+// menu opens, as menus do not follow signals while they show.
+func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, target *remote.Entry) func(m *mgo.Menu) {
 	return func(m *mgo.Menu) {
 		phase := a.Phase.Peek()
-		nav := a.NavPhase.Peek()
+		nav := tab.NavPhase.Peek()
 		connected := phase == app.PhaseConnected
 
 		entry := remote.Entry{}
@@ -752,9 +807,9 @@ func shellMenuBuilder(a *app.App, connUI *connectionUI, target *remote.Entry) fu
 		if target != nil {
 			entry, hasTarget = *target, true
 		} else if connected && nav == app.NavReady {
-			keys := a.Selected.PeekKeys()
+			keys := tab.Selected.PeekKeys()
 			if len(keys) == 1 {
-				for _, e := range a.Entries.Peek() {
+				for _, e := range tab.Entries.Peek() {
 					if e.Path == keys[0] {
 						entry, hasTarget = e, true
 						break
@@ -775,32 +830,32 @@ func shellMenuBuilder(a *app.App, connUI *connectionUI, target *remote.Entry) fu
 			Disabled(!hasTarget || !connected || nav != app.NavReady).
 			OnClick(func() {
 				if hasTarget {
-					a.ActivateEntry(entry)
+					tab.ActivateEntry(entry)
 				}
 			})
 
+		if connected && nav == app.NavReady {
+			if entries := selectedPreviewableEntries(tab); len(entries) > 1 {
+				m.Item(fmt.Sprintf("在新窗口预览所选（%d 个）", len(entries))).
+					OnClick(func() { a.OpenPreviewEntries(entries) })
+			}
+		}
+
 		m.Item("下载到本地…").
-			Disabled(!a.CanDownload()).
-			OnClick(func() { startDownloadDialog(a) })
+			Disabled(!tab.CanDownload()).
+			OnClick(func() { startDownloadDialogForTab(a, tab) })
 
 		m.Item("复制远程路径").
-			Disabled(!connected || len(a.Selected.PeekKeys()) == 0).
-			OnClick(func() { copySelectedPaths(a) })
+			Disabled(!connected || len(tab.Selected.PeekKeys()) == 0).
+			OnClick(func() { copySelectedPaths(tab) })
 
 		m.Item("刷新").
 			Disabled(!connected).
-			OnClick(a.Refresh)
+			OnClick(func() { tab.Refresh() })
 
 		m.Item("隐藏文件").
 			Checked(a.ShowHidden.Peek()).
 			OnClick(func() { a.SetShowHidden(!a.ShowHidden.Peek()) })
-
-		previewVisible := a.PreviewVisible.Peek()
-		previewLabel := "显示预览窗"
-		if previewVisible {
-			previewLabel = "隐藏预览窗"
-		}
-		m.Item(previewLabel).Checked(previewVisible).OnClick(a.TogglePreviewVisible)
 
 		switch phase {
 		case app.PhaseDisconnected:
@@ -817,7 +872,7 @@ func shellMenuBuilder(a *app.App, connUI *connectionUI, target *remote.Entry) fu
 // shellStatusBar is the quiet footer: a status dot and connection text at the
 // start, item and selection counts beside it, and the active download in a
 // compact progress card at the end.
-func shellStatusBar(a *app.App) {
+func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 	mgo.Row().Style(
 		s.Width(s.Fill), s.Height(30), s.NoShrink(true), s.Padding(0, 12), s.Gap(8), s.Align(s.Center),
 		s.Background(colNavPane),
@@ -844,7 +899,7 @@ func shellStatusBar(a *app.App) {
 			Tooltip(func() string { return shellConnectionStatusText(a) }).
 			Style(s.NoWrap(true), s.SingleLine(true), s.MaxWidth(260), s.TextColor(s.Palette.TextMuted))
 		mgo.Box().Style(s.Width(1), s.Height(12), s.NoShrink(true), s.Background(colDivider)).AccessHidden(true)
-		mgo.Text(func() string { return shellCountsText(a) }).
+		mgo.Text(func() string { return shellCountsText(a, tab) }).
 			Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
 		mgo.Row().Style(s.Grow(1), s.Justify(s.End), s.Align(s.Center), s.Gap(8)).Children(func() {
 			mgo.Show(func() bool { return a.Download.Get() != nil }, func() {
@@ -925,17 +980,17 @@ func shellConnectionStatusText(a *app.App) string {
 	}
 }
 
-func shellCountsText(a *app.App) string {
+func shellCountsText(a *app.App, tab *app.BrowserTab) string {
 	if a.Phase.Get() != app.PhaseConnected {
 		return ""
 	}
-	switch a.NavPhase.Get() {
+	switch tab.NavPhase.Get() {
 	case app.NavReady, app.NavLoading:
 	default:
 		return ""
 	}
-	s := fmt.Sprintf("%d 项", len(a.Entries.Get()))
-	if n := len(a.Selected.Keys()); n > 0 {
+	s := fmt.Sprintf("%d 项", len(tab.Entries.Get()))
+	if n := len(tab.Selected.Keys()); n > 0 {
 		s += fmt.Sprintf(" · 已选 %d 项", n)
 	}
 	return s

@@ -332,3 +332,135 @@ func doRequest(t *testing.T, client *http.Client, method, rawURL string, header 
 	}
 	return resp, body
 }
+
+// activate registers fs through env's service and checks that the returned URL
+// points at the httptest server rather than the service's unused listener.
+func (e *testEnv) activate(t *testing.T, fs *fakeFS, remotePath string) Token {
+	t.Helper()
+	tok, err := e.svc.Activate(fs, remotePath, fs.size)
+	if err != nil {
+		t.Fatalf("Activate(%q): %v", remotePath, err)
+	}
+	if tok.URL != e.ts.URL+"/v/"+tok.ID {
+		t.Fatalf("Activate(%q) URL = %q, want %q", remotePath, tok.URL, e.ts.URL+"/v/"+tok.ID)
+	}
+	return tok
+}
+
+func waitForSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func receiveWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
+type streamResult struct {
+	status int
+	body   []byte
+	err    error
+}
+
+// startStreamGET begins a GET without failing the test from its goroutine.
+func startStreamGET(client *http.Client, tok Token) <-chan streamResult {
+	done := make(chan streamResult, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodGet, tok.URL, nil)
+		if err != nil {
+			done <- streamResult{err: err}
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			done <- streamResult{err: err}
+			return
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		done <- streamResult{status: resp.StatusCode, body: body, err: readErr}
+	}()
+	return done
+}
+
+// blockingResponseWriter is a minimal ResponseWriter whose body writes block
+// until either a write deadline is set in the past or the test releases them.
+// It lets cancellation tests deterministically stall an HTTP body write.
+type blockingResponseWriter struct {
+	header      http.Header
+	started     chan struct{}
+	expired     chan struct{}
+	released    chan struct{}
+	startOnce   sync.Once
+	expireOnce  sync.Once
+	releaseOnce sync.Once
+
+	mu      sync.Mutex
+	status  int
+	written int64
+}
+
+func newBlockingResponseWriter() *blockingResponseWriter {
+	return &blockingResponseWriter{
+		header:   make(http.Header),
+		started:  make(chan struct{}),
+		expired:  make(chan struct{}),
+		released: make(chan struct{}),
+	}
+}
+
+func (w *blockingResponseWriter) Header() http.Header { return w.header }
+
+func (w *blockingResponseWriter) WriteHeader(status int) {
+	w.mu.Lock()
+	if w.status == 0 {
+		w.status = status
+	}
+	w.mu.Unlock()
+}
+
+func (w *blockingResponseWriter) Write(p []byte) (int, error) {
+	w.startOnce.Do(func() { close(w.started) })
+	select {
+	case <-w.expired:
+		return 0, context.DeadlineExceeded
+	case <-w.released:
+		w.mu.Lock()
+		w.written += int64(len(p))
+		w.mu.Unlock()
+		return len(p), nil
+	}
+}
+
+func (w *blockingResponseWriter) SetWriteDeadline(deadline time.Time) error {
+	if !deadline.IsZero() && !deadline.After(time.Now()) {
+		w.expire()
+	}
+	return nil
+}
+
+func (w *blockingResponseWriter) expire() {
+	w.expireOnce.Do(func() { close(w.expired) })
+}
+
+func (w *blockingResponseWriter) release() {
+	w.releaseOnce.Do(func() { close(w.released) })
+}
+
+func (w *blockingResponseWriter) state() (status int, written int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.status, w.written
+}

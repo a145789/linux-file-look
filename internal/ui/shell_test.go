@@ -418,6 +418,10 @@ func shellTestCheckDiagnostics(t *testing.T, tt *mgo.Tester) {
 	}
 }
 
+func shellTestOverlaps(a, b mgo.Rect) bool {
+	return a.X < b.X+b.W && b.X < a.X+a.W && a.Y < b.Y+b.H && b.Y < a.Y+a.H
+}
+
 func shellTestMenuItems(tt *mgo.Tester) map[string]bool {
 	menu := tt.SystemMenu()
 	out := map[string]bool{}
@@ -481,14 +485,41 @@ func TestShellRootDisconnectedState(t *testing.T) {
 	if !tt.HasExactText("还没有保存的连接") {
 		t.Errorf("missing empty profiles hint; texts: %q", tt.Texts())
 	}
-	if !tt.Checked("预览") {
-		t.Errorf("预览 toggle should start checked (preview visible by default)")
-	}
 	if tt.Checked("隐藏文件") {
 		t.Errorf("隐藏文件 toggle should start unchecked")
 	}
-	if !tt.HasExactText("隐藏文件") || !tt.HasExactText("下载") || !tt.HasExactText("预览") || !tt.HasExactText("连接") {
+	if !tt.HasExactText("隐藏文件") || !tt.HasExactText("下载") || !tt.HasExactText("连接") {
 		t.Errorf("toolbar labels missing; texts: %q", tt.Texts())
+	}
+	if tt.HasExactText("预览") {
+		t.Errorf("the legacy in-window 预览 toggle must be gone; texts: %q", tt.Texts())
+	}
+
+	// The browser window starts with a tab strip: a tab list holding the
+	// fresh, not-yet-navigated tab, and the "+" new-tab button.
+	tabList, ok := tt.AccessByRole(mgo.RoleTabList, "标签页")
+	if !ok {
+		t.Fatalf("tab strip (tab list 标签页) missing; access: %s", shellTestAccessSummary(tt))
+	}
+	shellTestCheckInside(t, tabList.Bounds, 900, 560, "tab strip")
+	newTab := shellTestButton(t, tt, "新建标签页")
+	if newTab.Disabled {
+		t.Errorf("新建标签页 button should be enabled while disconnected")
+	}
+	shellTestCheckInside(t, newTab.Bounds, 900, 560, "新建标签页 button")
+	if tab, ok := tt.AccessByRole(mgo.RoleTab, "新标签页"); !ok {
+		t.Errorf("fresh tab should be titled 新标签页; access: %s", shellTestAccessSummary(tt))
+	} else {
+		shellTestCheckInside(t, tab.Bounds, 900, 560, "new tab")
+		if !tab.Selected {
+			t.Errorf("the fresh tab should be the selected tab")
+		}
+		if tab.Bounds.X < tabList.Bounds.X-0.5 || tab.Bounds.X+tab.Bounds.W > tabList.Bounds.X+tabList.Bounds.W+0.5 {
+			t.Errorf("tab %+v is outside its tab list %+v", tab.Bounds, tabList.Bounds)
+		}
+		if newTab.Bounds.X < tab.Bounds.X+tab.Bounds.W-0.5 {
+			t.Errorf("新建标签页 %+v overlaps the tab %+v", newTab.Bounds, tab.Bounds)
+		}
 	}
 
 	for _, tc := range []struct {
@@ -496,11 +527,11 @@ func TestShellRootDisconnectedState(t *testing.T) {
 		disabled bool
 	}{
 		{"后退", true}, {"前进", true}, {"上一级", true}, {"刷新", true},
-		{"隐藏文件", false}, {"预览", false}, {"下载", true}, {"连接", false},
+		{"隐藏文件", false}, {"下载", true}, {"连接", false},
 		{"家目录", true}, {"根目录 /", true}, {"管理连接…", false}, {"新建连接", false},
 	} {
-		if tc.name == "隐藏文件" || tc.name == "预览" {
-			// These two are found by their visible text; they have no Label.
+		if tc.name == "隐藏文件" {
+			// Found by its visible text; it has no Label.
 			continue
 		}
 		info := shellTestButton(t, tt, tc.name)
@@ -510,12 +541,12 @@ func TestShellRootDisconnectedState(t *testing.T) {
 		shellTestCheckInside(t, info.Bounds, 900, 560, "button "+tc.name)
 	}
 
-	// The two toggles take their accessible name from their visible text.
+	// The hidden-files toggle takes its accessible name from its visible text.
 	for _, tc := range []struct {
 		name     string
 		disabled bool
 	}{
-		{"隐藏文件", false}, {"预览", false},
+		{"隐藏文件", false},
 	} {
 		info := shellTestButton(t, tt, tc.name)
 		if info.Disabled != tc.disabled {
@@ -525,11 +556,19 @@ func TestShellRootDisconnectedState(t *testing.T) {
 	}
 
 	// Key controls sit inside the minimum window and do not overlap each other.
-	names := []string{"后退", "前进", "上一级", "刷新", "隐藏文件", "预览", "下载", "连接"}
+	names := []string{"后退", "前进", "上一级", "刷新", "隐藏文件", "下载", "连接"}
 	boxes := make([]mgo.Rect, len(names))
 	for i, name := range names {
 		boxes[i] = shellTestButton(t, tt, name).Bounds
 		shellTestCheckInside(t, boxes[i], 900, 560, "toolbar "+name)
+	}
+	for i, b := range boxes {
+		if tabList.Bounds.Y+tabList.Bounds.H > b.Y+0.5 {
+			t.Errorf("tab strip %+v overlaps toolbar button %q %+v", tabList.Bounds, names[i], b)
+		}
+		if newTab.Bounds.Y+newTab.Bounds.H > b.Y+0.5 {
+			t.Errorf("新建标签页 %+v overlaps toolbar button %q %+v", newTab.Bounds, names[i], b)
+		}
 	}
 	for i := 0; i < len(boxes); i++ {
 		for j := i + 1; j < len(boxes); j++ {
@@ -565,7 +604,7 @@ func TestShellRootDisconnectedState(t *testing.T) {
 	// No-op command guards: with nothing selected/available these return
 	// without touching the native dialog or clipboard.
 	startDownloadDialog(h.a)
-	copySelectedPaths(h.a)
+	copySelectedPaths(h.a.MainWindow().ActiveTabPeek())
 
 	shellTestCheckDiagnostics(t, tt)
 }
@@ -634,8 +673,11 @@ func TestShellSidebarProfiles(t *testing.T) {
 	if tt.Checked("alpha") || tt.Checked("beta") {
 		t.Errorf("no profile should be active before connecting")
 	}
-	if !tt.Checked("预览") || tt.Checked("隐藏文件") {
+	if tt.Checked("隐藏文件") {
 		t.Errorf("preferences from config not reflected")
+	}
+	if tt.HasExactText("预览") {
+		t.Errorf("the legacy 预览 toggle must not be rendered; texts: %q", tt.Texts())
 	}
 
 	// Active connection gets the filled marker. This is a pure binding test of
@@ -661,6 +703,9 @@ func TestShellConfigPreferencesApplied(t *testing.T) {
 	fs := shellTestNewFS()
 	cfg := config.Default()
 	cfg.ShowHidden = true
+	// PreviewVisible is a leftover of the old single-pane layout. The new
+	// layout has no preview pane to hide, so the stored value must not remove
+	// anything from the browser window.
 	cfg.PreviewVisible = false
 	h := shellTestMount(t, fs, cfg, 900, 560)
 	tt := h.tt
@@ -668,17 +713,28 @@ func TestShellConfigPreferencesApplied(t *testing.T) {
 	if !tt.Checked("隐藏文件") {
 		t.Errorf("隐藏文件 toggle should follow config ShowHidden=true")
 	}
-	if tt.Checked("预览") {
-		t.Errorf("预览 toggle should follow config PreviewVisible=false")
+	if tt.HasExactText("预览") || tt.HasExactText("隐藏预览窗") {
+		t.Errorf("legacy preview-pane controls must not be rendered; texts: %q", tt.Texts())
 	}
-	// With the preview collapsed the split gives the room to the list pane.
-	if r, ok := tt.Find("地址栏"); !ok || r.W <= 0 {
-		t.Errorf("address bar missing")
+	if raw, err := os.ReadFile(h.cfgPath); err != nil || string(raw) != h.initialRaw {
+		t.Errorf("mounting must not rewrite config.json: err=%v", err)
+	}
+	h.connect("h.example", "u", 22)
+	if !tt.HasExactText(".bashrc") {
+		t.Errorf("ShowHidden=true from config should list dotfiles; texts: %q", tt.Texts())
+	}
+	// The list fills the space beside the sidebar; the legacy preference does
+	// not reserve a preview column or hide entries.
+	table, ok := tt.Find("文件列表")
+	if !ok || table.W <= 0 {
+		t.Errorf("file table missing with legacy PreviewVisible=false")
+	} else if table.W < 900-200-20 {
+		t.Errorf("file table %+v does not use the room beside the sidebar", table)
 	}
 	shellTestCheckDiagnostics(t, tt)
 }
 
-func TestShellConnectedTableNavigationAndPreview(t *testing.T) {
+func TestShellConnectedTableNavigation(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1280, 800)
 	tt := h.tt
@@ -730,35 +786,36 @@ func TestShellConnectedTableNavigationAndPreview(t *testing.T) {
 		t.Errorf("断开 button should be enabled while connected")
 	}
 
-	// Selecting a file updates counts, download and (after the 150 ms debounce)
-	// the preview pane.
+	// Selecting a file updates the status counts and the download command.
+	// It no longer renders a preview pane inside the browser window: previews
+	// open in their own viewer window.
 	if err := tt.Click("app.log"); err != nil {
 		t.Fatalf("click app.log row: %v", err)
 	}
 	tt.Frame()
-	if got := h.a.SelectedPaths(); !slices.Equal(got, []string{"/home/u/app.log"}) {
+	if got := sortedStringKeys(h.a.Selected.PeekKeys()); !slices.Equal(got, []string{"/home/u/app.log"}) {
 		t.Fatalf("selection = %v, want [/home/u/app.log]", got)
 	}
 	if !tt.HasText("已选 1 项") {
 		t.Errorf("status bar missing selected count; texts: %q", tt.Texts())
 	}
 	shellTestWantDisabled(t, tt, "下载", false)
-	tt.Advance(200 * time.Millisecond)
-	h.waitFor("preview ready", func() bool {
-		p := h.a.Preview.Peek()
-		return p != nil && p.Phase == app.PreviewReady
-	})
-	if !tt.HasText("hello log") {
-		t.Errorf("preview text not shown; texts: %q", tt.Texts())
+	tt.Advance(500 * time.Millisecond)
+	tt.Frame()
+	if tt.HasText("hello log") || tt.HasText("选择文件以预览") {
+		t.Errorf("browser window must not embed a preview pane; texts: %q", tt.Texts())
+	}
+	if len(h.a.Viewers()) != 0 {
+		t.Errorf("selecting a file must not open a viewer window: %v", h.a.Viewers())
 	}
 
-	// Enter on the selected row keeps it previewed; clicking the folder row and
-	// pressing Enter enters the directory.
+	// Clicking the folder row selects it (and cannot download); pressing
+	// Enter enters the directory.
 	if err := tt.Click("docs"); err != nil {
 		t.Fatalf("click docs row: %v", err)
 	}
 	tt.Frame()
-	if got := h.a.SelectedPaths(); !slices.Equal(got, []string{"/home/u/docs"}) {
+	if got := sortedStringKeys(h.a.Selected.PeekKeys()); !slices.Equal(got, []string{"/home/u/docs"}) {
 		t.Fatalf("selection after clicking folder = %v", got)
 	}
 	// A selected folder cannot be downloaded.
@@ -1253,7 +1310,7 @@ func TestShellLoadingAndEmptyStates(t *testing.T) {
 	shellTestCheckDiagnostics(t, tt)
 }
 
-func TestShellSortingHiddenAndPreviewToggle(t *testing.T) {
+func TestShellSortingAndHiddenToggle(t *testing.T) {
 	fs := shellTestNewFS()
 	now := time.Date(2026, 12, 20, 10, 30, 0, 0, time.UTC)
 	fs.setDir("/home/u",
@@ -1365,51 +1422,22 @@ func TestShellSortingHiddenAndPreviewToggle(t *testing.T) {
 		t.Errorf("隐藏文件 toggle did not hide the dotfile again")
 	}
 
-	// Preview toggle collapses the split and persists; the preview pane's
-	// content disappears and the list takes the room back.
-	tableBefore, ok := tt.Find("文件列表")
+	// The old 预览 toggle that collapsed a split pane is gone: the list keeps
+	// the full width beside the sidebar and the preference is not persisted
+	// under a new name. (PreviewVisible in config is a legacy field the UI no
+	// longer reads or writes.)
+	table, ok := tt.Find("文件列表")
 	if !ok {
-		t.Fatalf("file table not found before hiding the preview")
+		t.Fatalf("file table not found")
 	}
-	if err := tt.Click("预览"); err != nil {
-		t.Fatalf("click 预览: %v", err)
+	if table.W < 1280-200-20 {
+		t.Errorf("file table %+v does not span the content area beside the sidebar", table)
 	}
-	tt.Frame()
-	if h.a.PreviewVisible.Peek() || tt.Checked("预览") {
-		t.Errorf("预览 toggle did not turn off")
-	}
-	if cfg := h.savedConfig(); cfg.PreviewVisible {
-		t.Errorf("PreviewVisible=false was not persisted")
-	}
-	if tt.HasText("选择一个文件以预览") {
-		t.Errorf("collapsed preview pane should not show its content")
-	}
-	tableHidden, ok := tt.Find("文件列表")
-	if !ok {
-		t.Fatalf("file table vanished when the preview collapsed")
-	}
-	if tableHidden.W < tableBefore.W+250 {
-		t.Errorf("list pane did not take the collapsed preview's room: width %v -> %v", tableBefore.W, tableHidden.W)
-	}
-	if err := tt.Click("预览"); err != nil {
-		t.Fatalf("click 预览 again: %v", err)
-	}
-	tt.Frame()
-	if !h.a.PreviewVisible.Peek() || !tt.Checked("预览") {
-		t.Errorf("预览 toggle did not turn back on")
+	if tt.HasExactText("预览") || tt.HasExactText("隐藏预览窗") {
+		t.Errorf("legacy preview-pane controls must be gone; texts: %q", tt.Texts())
 	}
 	if cfg := h.savedConfig(); !cfg.PreviewVisible {
-		t.Errorf("PreviewVisible=true was not persisted")
-	}
-	tableShown, ok := tt.Find("文件列表")
-	if !ok {
-		t.Fatalf("file table not found after showing the preview again")
-	}
-	if tableShown.W > tableHidden.W-250 {
-		t.Errorf("list pane did not give the preview its room back: width %v -> %v", tableHidden.W, tableShown.W)
-	}
-	if !tt.HasText("选择一个文件以预览") {
-		t.Errorf("preview content not restored after toggling it back on")
+		t.Errorf("toggling unrelated preferences must not change the legacy PreviewVisible field")
 	}
 
 	shellTestCheckDiagnostics(t, tt)
@@ -1429,7 +1457,7 @@ func TestShellContextMenu(t *testing.T) {
 	}
 	tt.Frame()
 	menu := tt.Menu()
-	want := []string{"预览", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "隐藏预览窗", "断开"}
+	want := []string{"预览", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "断开"}
 	if !slices.Equal(menu, want) {
 		t.Fatalf("file cell menu = %q, want %q", menu, want)
 	}
@@ -1440,7 +1468,7 @@ func TestShellContextMenu(t *testing.T) {
 			}
 		}
 	}
-	if got := h.a.SelectedPaths(); !slices.Equal(got, []string{"/home/u/app.log"}) {
+	if got := sortedStringKeys(h.a.Selected.PeekKeys()); !slices.Equal(got, []string{"/home/u/app.log"}) {
 		t.Errorf("right-click on unselected row should select it; selection = %v", got)
 	}
 	items := shellTestMenuItems(tt)
@@ -1449,9 +1477,6 @@ func TestShellContextMenu(t *testing.T) {
 	}
 	if shellTestMenuChecked(tt, "隐藏文件") {
 		t.Errorf("隐藏文件 should not be checked yet")
-	}
-	if !shellTestMenuChecked(tt, "隐藏预览窗") {
-		t.Errorf("预览 item should be checked while the preview is visible")
 	}
 
 	// Choosing a checkable item toggles the state and closes the menu.
@@ -1477,15 +1502,6 @@ func TestShellContextMenu(t *testing.T) {
 	if checked := shellTestMenuChecked(tt, "隐藏文件"); !checked {
 		t.Errorf("隐藏文件 should now be checked in the menu")
 	}
-	// Hide the preview from the menu: label flips to 显示预览窗 next time.
-	if err := tt.ChooseMenuItem("隐藏预览窗"); err != nil {
-		t.Fatalf("choose 隐藏预览窗: %v", err)
-	}
-	tt.Frame()
-	if h.a.PreviewVisible.Peek() {
-		t.Errorf("menu 隐藏预览窗 did not hide the preview")
-	}
-
 	// Blank area of the list pane: the same menu; the selected entry is the
 	// folder (right-clicked above), so the first item is 打开.
 	table, ok := tt.Find("文件列表")
@@ -1496,23 +1512,13 @@ func TestShellContextMenu(t *testing.T) {
 	tt.RightClickAt(blank)
 	tt.Frame()
 	menu = tt.Menu()
-	want = []string{"打开", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "显示预览窗", "断开"}
+	want = []string{"打开", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "断开"}
 	if !slices.Equal(menu, want) {
 		t.Fatalf("blank-area menu = %q, want %q", menu, want)
 	}
 	items = shellTestMenuItems(tt)
 	if !items["打开"] || items["下载到本地…"] {
 		t.Errorf("folder selected: 打开 should be enabled and 下载 disabled; items=%v", items)
-	}
-	if shellTestMenuChecked(tt, "显示预览窗") {
-		t.Errorf("显示预览窗 should be unchecked while the preview is hidden")
-	}
-	if err := tt.ChooseMenuItem("显示预览窗"); err != nil {
-		t.Fatalf("choose 显示预览窗: %v", err)
-	}
-	tt.Frame()
-	if !h.a.PreviewVisible.Peek() {
-		t.Errorf("menu 显示预览窗 did not show the preview")
 	}
 
 	// With no selection, the blank-area menu disables the open/preview item.
@@ -1544,7 +1550,7 @@ func TestShellContextMenu(t *testing.T) {
 	}
 	tt.Frame()
 	menu = tt.Menu()
-	want = []string{"打开/预览", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "隐藏预览窗", "连接…"}
+	want = []string{"打开/预览", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "连接…"}
 	if !slices.Equal(menu, want) {
 		t.Fatalf("disconnected menu = %q, want %q", menu, want)
 	}
@@ -1554,7 +1560,7 @@ func TestShellContextMenu(t *testing.T) {
 			t.Errorf("%q should be disabled while disconnected; menu=%v", disabled, items)
 		}
 	}
-	for _, enabled := range []string{"隐藏文件", "隐藏预览窗", "连接…"} {
+	for _, enabled := range []string{"隐藏文件", "连接…"} {
 		if !items[enabled] {
 			t.Errorf("%q should be enabled while disconnected; menu=%v", enabled, items)
 		}
@@ -1654,23 +1660,65 @@ func TestShellMinimumWindowLayout(t *testing.T) {
 	tt := h.tt
 	h.connect("very-long-host-name.example.internal", "someuser", 22222)
 
-	// Toolbar, sidebar and status bar controls stay reachable at the minimum.
-	for _, name := range []string{"后退", "前进", "上一级", "刷新", "隐藏文件", "预览", "下载", "断开", "家目录", "根目录 /", "管理连接…"} {
+	// Tab strip, toolbar, sidebar and status bar controls stay reachable at
+	// the minimum window size.
+	for _, name := range []string{"后退", "前进", "上一级", "刷新", "隐藏文件", "下载", "断开", "家目录", "根目录 /", "管理连接…"} {
 		info := shellTestButton(t, tt, name)
 		shellTestCheckInside(t, info.Bounds, 900, 560, "button "+name)
 	}
-	// Sidebar takes 200 DIP on the left; the split and preview fill the rest.
+	tabList, ok := tt.AccessByRole(mgo.RoleTabList, "标签页")
+	if !ok {
+		t.Fatalf("tab strip missing at the minimum size; access: %s", shellTestAccessSummary(tt))
+	}
+	shellTestCheckInside(t, tabList.Bounds, 900, 560, "tab strip at 900x560")
+	newTab := shellTestButton(t, tt, "新建标签页")
+	shellTestCheckInside(t, newTab.Bounds, 900, 560, "新建标签页 at 900x560")
+	tab, ok := tt.AccessByRole(mgo.RoleTab, "u")
+	if !ok {
+		t.Fatalf("connected tab title u missing; access: %s", shellTestAccessSummary(tt))
+	}
+	shellTestCheckInside(t, tab.Bounds, 900, 560, "tab at 900x560")
+	if !tab.Selected {
+		t.Errorf("the connected tab should be selected")
+	}
+	if shellTestOverlaps(tab.Bounds, newTab.Bounds) {
+		t.Errorf("tab %+v overlaps 新建标签页 %+v", tab.Bounds, newTab.Bounds)
+	}
+	toolbarNames := []string{"后退", "前进", "上一级", "刷新", "隐藏文件", "下载", "断开"}
+	for i, a := range toolbarNames {
+		ra := shellTestButton(t, tt, a).Bounds
+		if shellTestOverlaps(tabList.Bounds, ra) || shellTestOverlaps(newTab.Bounds, ra) {
+			t.Errorf("tab strip %+v / 新建标签页 %+v overlaps toolbar button %q %+v", tabList.Bounds, newTab.Bounds, a, ra)
+		}
+		for _, b := range toolbarNames[i+1:] {
+			rb := shellTestButton(t, tt, b).Bounds
+			if shellTestOverlaps(ra, rb) {
+				t.Errorf("toolbar buttons %q %+v and %q %+v overlap", a, ra, b, rb)
+			}
+		}
+	}
+
+	// Sidebar takes 200 DIP on the left; the list fills the rest. There is no
+	// split divider or preview column any more.
 	if b := shellTestButton(t, tt, "家目录").Bounds; b.X+b.W > 205 {
 		t.Errorf("sidebar buttons should stay within the 200 DIP sidebar: %+v", b)
 	}
-	split, ok := tt.Find("Divider")
+	if _, ok := tt.Find("Divider"); ok {
+		t.Errorf("legacy split divider must not exist in the tabbed browser layout")
+	}
+	table, ok := tt.Find("文件列表")
 	if !ok {
-		t.Errorf("split divider not found; texts: %q", tt.Texts())
-	} else {
-		shellTestCheckInside(t, split, 900, 560, "split divider")
-		if split.X < 200 {
-			t.Errorf("split divider at x=%v overlaps the sidebar", split.X)
-		}
+		t.Fatalf("file table missing at the minimum size; texts: %q", tt.Texts())
+	}
+	shellTestCheckInside(t, table, 900, 560, "file table at 900x560")
+	if table.X < 199.5 {
+		t.Errorf("file table %+v overlaps the 200 DIP sidebar", table)
+	}
+	if table.Y < 36+50-0.5 {
+		t.Errorf("file table %+v overlaps the tab strip/toolbar rows", table)
+	}
+	if b := shellTestButton(t, tt, "家目录").Bounds; shellTestOverlaps(table, b) {
+		t.Errorf("file table %+v overlaps sidebar button %+v", table, b)
 	}
 
 	// The status text is truncated with SingleLine rather than pushing the bar
@@ -1692,10 +1740,19 @@ func TestShellMinimumWindowLayout(t *testing.T) {
 	shellTestCheckInside(t, shellTestButton(t, tt, "取消").Bounds, 900, 560, "cancel at 900")
 	if info, ok := tt.AccessByRole(mgo.RoleProgress, "下载进度"); ok {
 		shellTestCheckInside(t, info.Bounds, 900, 560, "progress at 900")
+		cancel := shellTestButton(t, tt, "取消").Bounds
+		counts, hasCounts := tt.Find("3 项")
+		if !hasCounts {
+			t.Errorf("status counts missing with a download at 900x560; texts: %q", tt.Texts())
+		} else if shellTestOverlaps(counts, info.Bounds) || shellTestOverlaps(counts, cancel) {
+			t.Errorf("status counts %+v overlap the download card: progress %+v cancel %+v", counts, info.Bounds, cancel)
+		}
+		if shellTestOverlaps(info.Bounds, cancel) {
+			t.Errorf("download progress %+v overlaps cancel %+v", info.Bounds, cancel)
+		}
 	} else {
 		t.Errorf("progress bar missing with download at 900x560")
 	}
-	// The cancel button must not overlap the counts text.
 	shellTestCheckDiagnostics(t, tt)
 }
 
@@ -1713,7 +1770,7 @@ func TestShellTableLayoutPersistence(t *testing.T) {
 		Order:  []string{"size", "type", "modified", "name"},
 		Widths: map[string]float32{"name": 220, "modified": 160, "type": 100, "size": 90},
 	}
-	h.a.TableLayout.Set(layout)
+	h.a.SaveTableLayout(layout)
 	tt.Frame()
 
 	cfg := h.savedConfig()
@@ -1737,6 +1794,50 @@ func TestShellTableLayoutPersistence(t *testing.T) {
 	if !(x("大小") < x("类型") && x("类型") < x("修改时间") && x("修改时间") < x("名称")) {
 		t.Errorf("table columns did not follow the saved order: size=%v type=%v modified=%v name=%v",
 			x("大小"), x("类型"), x("修改时间"), x("名称"))
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+// TestShellTableLayoutUserChangePersists is the user-driven counterpart of
+// TestShellTableLayoutPersistence: dragging a column edge in the real table
+// changes the table's layout, and the browser window must persist that change
+// to config.json through the app.
+func TestShellTableLayoutUserChangePersists(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1280, 800)
+	tt := h.tt
+	h.connect("h.example", "u", 22)
+
+	before := h.a.TableLayout.Peek()
+	head, ok := tt.Find("修改时间")
+	if !ok {
+		t.Fatalf("column header 修改时间 not found; texts: %q", tt.Texts())
+	}
+	// Drag the right edge of the column header 30 DIPs to the right, in two
+	// moves as a pointer does (the table saves on release).
+	x, y := head.X+head.W-2, head.Y+head.H/2
+	tt.Press(mgo.Point{X: x, Y: y}, 0)
+	tt.MoveTo(mgo.Point{X: x + 10, Y: y})
+	tt.MoveTo(mgo.Point{X: x + 30, Y: y})
+	tt.Release(mgo.Point{X: x + 30, Y: y})
+	tt.Frame()
+	after := h.a.TableLayout.Peek()
+	if after.Equal(before) {
+		t.Fatalf("dragging the 修改时间 header edge did not change the table layout; header=%+v layout=%+v", head, after)
+	}
+	if got := after.Widths["modified"]; got < 175 {
+		t.Errorf("table layout after dragging 30 DIPs = %+v, want modified width about 178", after)
+	}
+	cfg := h.savedConfig()
+	if len(cfg.TableColumns) == 0 {
+		t.Fatalf("table layout changed in memory to %+v but config.json has no table_columns: the browser window does not forward user layout changes to app.SaveTableLayout", after)
+	}
+	var saved mgo.TableLayout
+	if err := json.Unmarshal(cfg.TableColumns, &saved); err != nil {
+		t.Fatalf("saved table_columns is not a TableLayout: %v (%s)", err, cfg.TableColumns)
+	}
+	if !saved.Equal(after) {
+		t.Fatalf("config.json table_columns = %+v, but the table's layout is %+v: user layout changes are not persisted through app.SaveTableLayout", saved, after)
 	}
 	shellTestCheckDiagnostics(t, tt)
 }
@@ -1817,5 +1918,8 @@ func TestShellCleanupShutsDownApp(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "退出") {
 		t.Errorf("after the window closed, the root cleanup should have shut the app down; SubmitConnection err=%v", err)
+	}
+	if _, ok := windowManagers.Load(h.a); ok {
+		t.Errorf("window manager still registered after the main window closed")
 	}
 }

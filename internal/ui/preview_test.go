@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"context"
 	"errors"
 	"image"
 	"image/color"
@@ -16,63 +15,139 @@ import (
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
+	"linux-file-look/internal/config"
 	"linux-file-look/internal/remote"
-	"linux-file-look/internal/remote/sftpfs"
 )
 
-type previewTestSecrets struct{}
-
-func (previewTestSecrets) Get(string) (string, bool, error) { return "", false, nil }
-func (previewTestSecrets) Set(string, string) error         { return nil }
-func (previewTestSecrets) Delete(string) error              { return nil }
-
-type previewTestConnector struct{}
-
-func (previewTestConnector) Connect(context.Context, sftpfs.Config, sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
-	return nil, nil, "", errors.New("preview tests never connect")
-}
-
+// newPreviewTestApp returns an App already connected to the in-memory
+// SSH/SFTP test filesystem. Before a Tester mounts and installs its own
+// dispatcher, posted work is drained by hand on the test goroutine.
 func newPreviewTestApp(t *testing.T) *app.App {
 	t.Helper()
+	a, _ := newPreviewTestAppWithFS(t)
+	return a
+}
+
+func newPreviewTestAppWithFS(t *testing.T) (*app.App, *shellTestFS) {
+	t.Helper()
+	fs := shellTestNewFS()
 	dir := t.TempDir()
 	a, err := app.New(app.Options{
 		ConfigPath:     filepath.Join(dir, "config.json"),
 		KnownHostsPath: filepath.Join(dir, "known_hosts"),
-		Secrets:        previewTestSecrets{},
-		Connector:      previewTestConnector{},
+		Secrets:        newShellTestSecrets(),
+		Connector:      &shellTestConnector{fs: fs},
 	})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}
+	var mu sync.Mutex
+	var queued []func()
+	a.Attach(func(fn func()) {
+		mu.Lock()
+		queued = append(queued, fn)
+		mu.Unlock()
+	}, func(d time.Duration, fn func()) func() {
+		timer := time.AfterFunc(d, fn)
+		return func() { timer.Stop() }
+	})
+	drain := func() {
+		for {
+			mu.Lock()
+			if len(queued) == 0 {
+				mu.Unlock()
+				return
+			}
+			fn := queued[0]
+			queued = queued[1:]
+			mu.Unlock()
+			fn()
+		}
+	}
+	if _, err := a.SubmitConnection(app.ConnectionInput{
+		Host: "h.example", Port: 22, Username: "u",
+		AuthMethod: config.AuthPassword, Password: "pw",
+	}); err != nil {
+		t.Fatalf("SubmitConnection: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for a.Phase.Peek() != app.PhaseConnected || a.NavPhase.Peek() != app.NavReady {
+		drain()
+		if a.Phase.Peek() == app.PhaseConnected && a.NavPhase.Peek() == app.NavReady {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("preview test app did not connect: phase=%v nav=%v", a.Phase.Peek(), a.NavPhase.Peek())
+		}
+		time.Sleep(time.Millisecond)
+	}
 	t.Cleanup(a.Shutdown)
-	return a
+	return a, fs
+}
+
+func previewTestEntry(name string) remote.Entry {
+	return remote.Entry{
+		Path: "/home/u/" + name, Name: name, Size: 2048, Mode: 0o644, Type: "file",
+	}
+}
+
+// previewTestViewer opens a viewer for an ordinary file with no in-app
+// previewer. Opening it publishes its unsupported model synchronously and
+// starts no background read, so tests may then publish any model they need on
+// the viewer's own Preview signal.
+func previewTestViewer(t *testing.T, a *app.App) *app.Viewer {
+	t.Helper()
+	v := a.OpenViewer(previewTestEntry("archive.bin"))
+	if v == nil {
+		t.Fatalf("OpenViewer returned nil on a connected app")
+	}
+	return v
 }
 
 type previewHarness struct {
 	a    *app.App
+	v    *app.Viewer
 	ctrl *previewController
 	tt   *mgo.Tester
 }
 
-// newPreviewHarness mounts previewPane with a real controller. setup runs as
-// the view is made, before previewPane, and may replace the controller's
-// opener/reporter seams.
+// newPreviewHarness mounts previewPane for one viewer window in a Tester with
+// a real controller bound to the viewer. setup runs as the view is made, after
+// the controller exists and before previewPane, and may replace the
+// controller's opener/reporter/full-screen seams. Like viewerRootFor, the root
+// leaves full screen on Esc and closes the controller and viewer on cleanup.
 func newPreviewHarness(t *testing.T, w, h float32, setup func(c *previewController)) *previewHarness {
 	t.Helper()
 	a := newPreviewTestApp(t)
-	ph := &previewHarness{a: a}
+	v := previewTestViewer(t, a)
+	return newPreviewHarnessFor(t, a, v, w, h, setup)
+}
+
+// newPreviewHarnessFor is newPreviewHarness for an App and Viewer the caller
+// opened itself (for example a text or video viewer backed by the fake FS).
+func newPreviewHarnessFor(t *testing.T, a *app.App, v *app.Viewer, w, h float32, setup func(c *previewController)) *previewHarness {
+	t.Helper()
+	ph := &previewHarness{a: a, v: v}
 	ph.tt = mgo.NewTester(func() {
-		c := newPreviewController(a)
-		if c.openURL == nil {
-			c.openURL = func(string) (*mgo.VideoPlayer, error) {
+		ctx := mgo.Current()
+		a.Attach(ctx.Post, ctx.After)
+		ctrl := newPreviewController(v)
+		if ctrl.openURL == nil {
+			ctrl.openURL = func(string) (*mgo.VideoPlayer, error) {
 				return nil, errors.New("unexpected video open")
 			}
 		}
 		if setup != nil {
-			setup(c)
+			setup(ctrl)
 		}
-		ph.ctrl = c
-		previewPane(a, c)
+		ph.ctrl = ctrl
+		mgo.OnCleanup(v.Close)
+		mgo.Shortcut(0, mgo.KeyEscape, func() {
+			if ctrl.Fullscreen.Peek() {
+				ctrl.ExitFullscreen()
+			}
+		})
+		previewPane(a, v, ctrl)
 	}, w, h)
 	t.Cleanup(func() {
 		ph.tt.Close()
@@ -93,7 +168,10 @@ func previewTextModel(name, text string) *app.PreviewModel {
 
 func TestPreviewIdleAndHeader(t *testing.T) {
 	h := newPreviewHarness(t, 420, 420, nil)
-	if got := h.a.Preview.Peek().Phase; got != app.PreviewIdle {
+	// A viewer before it has loaded anything carries the neutral idle model.
+	h.v.Preview.Set(previewIdleModel("选择一个文件以预览"))
+	h.tt.Frame()
+	if got := h.v.Preview.Peek().Phase; got != app.PreviewIdle {
 		t.Fatalf("initial phase = %v", got)
 	}
 	if !h.tt.HasExactText("预览") {
@@ -102,11 +180,14 @@ func TestPreviewIdleAndHeader(t *testing.T) {
 	if !h.tt.HasExactText("选择一个文件以预览") {
 		t.Errorf("idle message missing; texts=%q", h.tt.Texts())
 	}
+	if !h.tt.HasExactText("只读") {
+		t.Errorf("read-only badge missing in the idle header; texts=%q", h.tt.Texts())
+	}
 	if _, ok := h.tt.Find("下载到本地…"); ok {
 		t.Errorf("idle has a download button")
 	}
 
-	h.a.Preview.Set(&app.PreviewModel{
+	h.v.Preview.Set(&app.PreviewModel{
 		Phase: app.PreviewLoading, Kind: app.PreviewText, HasEntry: true,
 		Name: "report.txt", TypeLabel: "TXT", Size: 2048, Message: "正在加载…",
 	})
@@ -160,7 +241,7 @@ func TestPreviewTextStates(t *testing.T) {
 	h := newPreviewHarness(t, 420, 420, nil)
 
 	// Normal text.
-	h.a.Preview.Set(previewTextModel("notes.txt", "alpha beta\ngamma delta"))
+	h.v.Preview.Set(previewTextModel("notes.txt", "alpha beta\ngamma delta"))
 	h.tt.Frame()
 	if !h.tt.HasText("alpha beta") {
 		t.Errorf("text missing; texts=%q", h.tt.Texts())
@@ -176,7 +257,7 @@ func TestPreviewTextStates(t *testing.T) {
 	}
 
 	// Empty file.
-	h.a.Preview.Set(&app.PreviewModel{
+	h.v.Preview.Set(&app.PreviewModel{
 		Phase: app.PreviewReady, Kind: app.PreviewText, HasEntry: true,
 		Name: "empty.log", TypeLabel: "LOG", Size: 0, Empty: true, Message: "空文件", CanDownload: true,
 	})
@@ -192,7 +273,7 @@ func TestPreviewTextStates(t *testing.T) {
 	body := strings.Repeat("abcdefghij", 30)
 	m := previewTextModel("big.log", body)
 	m.Truncated = true
-	h.a.Preview.Set(m)
+	h.v.Preview.Set(m)
 	h.tt.Frame()
 	if !h.tt.HasExactText("仅显示前 256 KiB，内容已截断") {
 		t.Errorf("truncation notice missing; texts=%q", h.tt.Texts())
@@ -222,7 +303,7 @@ func TestPreviewTextStates(t *testing.T) {
 func TestPreviewTextSelectableCopy(t *testing.T) {
 	h := newPreviewHarness(t, 360, 260, nil)
 	body := "first line\nsecond line"
-	h.a.Preview.Set(previewTextModel("copy.txt", body))
+	h.v.Preview.Set(previewTextModel("copy.txt", body))
 	h.tt.Frame()
 	if err := h.tt.Click(body); err != nil {
 		t.Fatalf("click text: %v", err)
@@ -245,7 +326,7 @@ func TestPreviewImageFitsPane(t *testing.T) {
 		img.Pix[i] = 200
 	}
 	img.SetRGBA(1, 1, color.RGBA{R: 255, A: 255})
-	h.a.Preview.Set(&app.PreviewModel{
+	h.v.Preview.Set(&app.PreviewModel{
 		Phase: app.PreviewReady, Kind: app.PreviewImage, HasEntry: true,
 		Name: "shot.png", TypeLabel: "PNG", Size: 1234,
 		Image: mgo.NewBitmap(img), ImageWidth: 80, ImageHeight: 40, CanDownload: true,
@@ -276,17 +357,27 @@ func TestPreviewImageFitsPane(t *testing.T) {
 func TestPreviewUnsupportedAndErrorButtons(t *testing.T) {
 	oldDownload := previewStartDownload
 	t.Cleanup(func() { previewStartDownload = oldDownload })
-	var dialogCalls []*app.App
-	previewStartDownload = func(a *app.App) { dialogCalls = append(dialogCalls, a) }
+	var dialogCalls []*app.Viewer
+	previewStartDownload = func(a *app.App, v *app.Viewer) { dialogCalls = append(dialogCalls, v) }
 
 	h := newPreviewHarness(t, 420, 360, nil)
-	h.a.Preview.Set(&app.PreviewModel{
+	if h.a.Phase.Peek() != app.PhaseConnected {
+		t.Fatalf("harness app should start connected, phase=%v", h.a.Phase.Peek())
+	}
+	// Only the phase signal is moved to disconnected: the content state is
+	// kept so the disabled download guard can be observed without losing the
+	// header and unsupported view.
+	h.a.Phase.Set(app.PhaseDisconnected)
+	h.v.Preview.Set(&app.PreviewModel{
 		Phase: app.PreviewUnsupported, Kind: app.PreviewOther, HasEntry: true,
 		Name: "archive.bin", TypeLabel: "BIN", Size: 2048, Message: "不支持预览此类型", CanDownload: true,
 	})
 	h.tt.Frame()
 	if !h.tt.HasExactText("不支持预览此类型") {
 		t.Fatalf("unsupported message missing; texts=%q", h.tt.Texts())
+	}
+	if !h.tt.HasExactText("只读") {
+		t.Errorf("read-only badge missing; texts=%q", h.tt.Texts())
 	}
 	btn, ok := h.tt.AccessByRole(mgo.RoleButton, "下载到本地…")
 	if !ok {
@@ -300,38 +391,64 @@ func TestPreviewUnsupportedAndErrorButtons(t *testing.T) {
 		t.Errorf("disabled download button opened the dialog")
 	}
 
-	// Connected with one ordinary file selected: CanDownload() becomes true.
-	entry := remote.Entry{Path: "/home/u/archive.bin", Name: "archive.bin", Size: 2048}
-	h.a.Entries.Set([]remote.Entry{entry})
-	h.a.Selected.Replace(entry.Path)
+	// Connected: the model says this viewer's ordinary file is downloadable,
+	// so the content action is enabled again.
 	h.a.Phase.Set(app.PhaseConnected)
 	h.tt.Frame()
-	btn, _ = h.tt.AccessByRole(mgo.RoleButton, "下载到本地…")
+	btn, ok = h.tt.AccessByRole(mgo.RoleButton, "下载到本地…")
+	if !ok {
+		t.Fatalf("download button missing after reconnecting")
+	}
 	if btn.Disabled {
 		t.Errorf("download button should be enabled for one selected file when connected")
 	}
 	if err := h.tt.Click("下载到本地…"); err != nil {
 		t.Errorf("click download: %v", err)
 	}
-	if len(dialogCalls) != 1 || dialogCalls[0] != h.a {
-		t.Errorf("download dialog calls = %d, want 1 for this app", len(dialogCalls))
+	if len(dialogCalls) != 1 || dialogCalls[0] != h.v {
+		t.Errorf("download dialog calls = %d, want 1 for this viewer", len(dialogCalls))
 	}
-	// A running download disables it again.
+
+	// Ready content carries the download action in the viewer header, wired to
+	// the same hook with the same viewer.
+	h.v.Preview.Set(previewTextModel("notes.txt", "hello"))
+	h.tt.Frame()
+	if !h.tt.HasExactText("notes.txt") || !h.tt.HasExactText("TXT · 5 B") {
+		t.Errorf("ready header missing name/subtitle; texts=%q", h.tt.Texts())
+	}
+	headerDownload, ok := h.tt.AccessByRole(mgo.RoleButton, "下载此文件")
+	if !ok {
+		t.Fatalf("header download button missing for ready content; texts=%q", h.tt.Texts())
+	}
+	if headerDownload.Disabled {
+		t.Errorf("header download button should be enabled while connected")
+	}
+	if err := h.tt.Click("下载此文件"); err != nil {
+		t.Errorf("click header download: %v", err)
+	}
+	if len(dialogCalls) != 2 || dialogCalls[1] != h.v {
+		t.Errorf("header download calls = %d, want a second call for this viewer", len(dialogCalls))
+	}
+
+	// A running download disables both header and state actions.
 	h.a.Download.Set(&app.DownloadState{Name: "archive.bin", Total: 2048})
 	h.tt.Frame()
-	btn, _ = h.tt.AccessByRole(mgo.RoleButton, "下载到本地…")
-	if !btn.Disabled {
-		t.Errorf("download button should be disabled while a download runs")
+	if head, _ := h.tt.AccessByRole(mgo.RoleButton, "下载此文件"); !head.Disabled {
+		t.Errorf("header download button should be disabled while a download runs")
+	}
+	if err := h.tt.Click("下载此文件"); err == nil {
+		if len(dialogCalls) != 2 {
+			t.Errorf("disabled header download opened the dialog")
+		}
 	}
 	h.a.Download.Set(nil)
 	h.tt.Frame()
-	btn, _ = h.tt.AccessByRole(mgo.RoleButton, "下载到本地…")
-	if btn.Disabled {
-		t.Errorf("download button should be enabled again after download ends")
+	if head, _ := h.tt.AccessByRole(mgo.RoleButton, "下载此文件"); head.Disabled {
+		t.Errorf("header download button should be enabled again after download ends")
 	}
 
 	// Text read error: retry and download.
-	h.a.Preview.Set(&app.PreviewModel{
+	h.v.Preview.Set(&app.PreviewModel{
 		Phase: app.PreviewError, Kind: app.PreviewText, HasEntry: true,
 		Name: "secret.txt", TypeLabel: "TXT", Size: 64, Message: "读取失败：没有权限读取该文件。",
 		CanRetry: true, CanDownload: true,
@@ -346,9 +463,22 @@ func TestPreviewUnsupportedAndErrorButtons(t *testing.T) {
 	if _, ok := h.tt.AccessByRole(mgo.RoleButton, "下载到本地…"); !ok {
 		t.Errorf("download button missing in error state")
 	}
+	// A running download disables the content action too.
+	h.a.Download.Set(&app.DownloadState{Name: "secret.txt", Total: 64})
+	h.tt.Frame()
+	btn, ok = h.tt.AccessByRole(mgo.RoleButton, "下载到本地…")
+	if !ok || !btn.Disabled {
+		t.Errorf("content download button should be disabled while a download runs; ok=%v disabled=%v", ok, btn.Disabled)
+	}
+	h.a.Download.Set(nil)
+	h.tt.Frame()
+	btn, ok = h.tt.AccessByRole(mgo.RoleButton, "下载到本地…")
+	if !ok || btn.Disabled {
+		t.Errorf("content download button should be enabled again after download ends; ok=%v disabled=%v", ok, btn.Disabled)
+	}
 
 	// Error without download permission: only retry.
-	h.a.Preview.Set(&app.PreviewModel{
+	h.v.Preview.Set(&app.PreviewModel{
 		Phase: app.PreviewError, Kind: app.PreviewText, HasEntry: true,
 		Name: "x.txt", TypeLabel: "TXT", Size: 1, Message: "失败", CanRetry: true,
 	})
@@ -356,9 +486,15 @@ func TestPreviewUnsupportedAndErrorButtons(t *testing.T) {
 	if _, ok := h.tt.AccessByRole(mgo.RoleButton, "下载到本地…"); ok {
 		t.Errorf("download button shown although CanDownload is false")
 	}
+	if _, ok := h.tt.AccessByRole(mgo.RoleButton, "下载此文件"); ok {
+		t.Errorf("header download button shown although CanDownload is false")
+	}
+	if _, ok := h.tt.AccessByRole(mgo.RoleButton, "重试"); !ok {
+		t.Errorf("retry button missing for retriable error without download permission")
+	}
 
 	// Video failure: download only, never retry, even if CanRetry is set.
-	h.a.Preview.Set(&app.PreviewModel{
+	h.v.Preview.Set(&app.PreviewModel{
 		Phase: app.PreviewError, Kind: app.PreviewVideo, HasEntry: true,
 		Name: "clip.mp4", TypeLabel: "MP4", Size: 9999,
 		Message: "无法播放此视频（可能缺少系统解码器）", CanRetry: true, CanDownload: true,
@@ -375,6 +511,9 @@ func TestPreviewUnsupportedAndErrorButtons(t *testing.T) {
 	}
 	if _, ok := h.tt.Find("视频预览"); ok {
 		t.Errorf("video element still shown in error state")
+	}
+	if !h.tt.HasExactText("clip.mp4") {
+		t.Errorf("failed video header name missing; texts=%q", h.tt.Texts())
 	}
 	if u := h.tt.Untracked(); len(u) > 0 {
 		t.Errorf("untracked reads: %v", u)
@@ -556,6 +695,7 @@ func waitFor(t *testing.T, what string, max time.Duration, cond func() bool) {
 
 type previewControllerHarness struct {
 	a        *app.App
+	v        *app.Viewer
 	ctrl     *previewController
 	tt       *mgo.Tester
 	opened   []string
@@ -574,13 +714,17 @@ type previewReport struct {
 // full-screen hook are replaced with spies.
 func newControllerHarness(t *testing.T) *previewControllerHarness {
 	t.Helper()
+	a := newPreviewTestApp(t)
 	ph := &previewControllerHarness{
-		a:        newPreviewTestApp(t),
+		a:        a,
+		v:        previewTestViewer(t, a),
 		openErrs: map[string]error{},
 		openP:    map[string]*mgo.VideoPlayer{},
 	}
 	ph.tt = mgo.NewTester(func() {
-		c := newPreviewController(ph.a)
+		ctx := mgo.Current()
+		ph.a.Attach(ctx.Post, ctx.After)
+		c := newPreviewController(ph.v)
 		c.openURL = func(url string) (*mgo.VideoPlayer, error) {
 			ph.opened = append(ph.opened, url)
 			if err := ph.openErrs[url]; err != nil {
@@ -620,7 +764,7 @@ func TestPreviewControllerLifecycle(t *testing.T) {
 
 	// A ready video opens its URL and publishes the player.
 	mA := videoModel("tok-a", "a.mp4")
-	ph.a.Preview.Set(mA)
+	ph.v.Preview.Set(mA)
 	if len(ph.opened) != 1 || ph.opened[0] != mA.VideoURL {
 		t.Fatalf("opened = %v, want [%s]", ph.opened, mA.VideoURL)
 	}
@@ -636,7 +780,7 @@ func TestPreviewControllerLifecycle(t *testing.T) {
 
 	// Switching to another video closes the old one before opening the new.
 	mB := videoModel("tok-b", "b.mp4")
-	ph.a.Preview.Set(mB)
+	ph.v.Preview.Set(mB)
 	waitClosed(t, decA)
 	if len(ph.opened) != 2 || ph.opened[1] != mB.VideoURL {
 		t.Fatalf("opened = %v, want second open %s", ph.opened, mB.VideoURL)
@@ -649,7 +793,7 @@ func TestPreviewControllerLifecycle(t *testing.T) {
 	}
 
 	// Leaving video (loading, error, idle, text…) closes and clears.
-	ph.a.Preview.Set(&app.PreviewModel{Phase: app.PreviewLoading, Kind: app.PreviewText, HasEntry: true, Name: "x.txt", Message: "正在加载…"})
+	ph.v.Preview.Set(&app.PreviewModel{Phase: app.PreviewLoading, Kind: app.PreviewText, HasEntry: true, Name: "x.txt", Message: "正在加载…"})
 	waitClosed(t, decB)
 	if ph.ctrl.Player.Peek() != nil {
 		t.Errorf("Player signal not cleared for loading model")
@@ -662,14 +806,14 @@ func TestPreviewControllerLifecycle(t *testing.T) {
 	}
 
 	// Text previews never open a player.
-	ph.a.Preview.Set(previewTextModel("readme.txt", "hello"))
+	ph.v.Preview.Set(previewTextModel("readme.txt", "hello"))
 	if len(ph.opened) != 2 || ph.ctrl.Player.Peek() != nil {
 		t.Errorf("text preview opened a player")
 	}
 
 	// Back to video: opens again with a fresh player.
 	mC := videoModel("tok-c", "c.mp4")
-	ph.a.Preview.Set(mC)
+	ph.v.Preview.Set(mC)
 	if ph.ctrl.Player.Peek() != pC || len(ph.opened) != 3 {
 		t.Fatalf("reopening video failed: player=%v opened=%d", ph.ctrl.Player.Peek(), len(ph.opened))
 	}
@@ -682,7 +826,7 @@ func TestPreviewControllerLifecycle(t *testing.T) {
 		t.Errorf("Close left state: player=%v signal=%v token=%q", ph.ctrl.player, ph.ctrl.Player.Peek(), ph.ctrl.token)
 	}
 	ph.ctrl.Close()
-	ph.a.Preview.Set(videoModel("tok-d", "d.mp4"))
+	ph.v.Preview.Set(videoModel("tok-d", "d.mp4"))
 	if len(ph.opened) != 3 {
 		t.Errorf("closed controller opened a player: %v", ph.opened)
 	}
@@ -701,7 +845,7 @@ func TestPreviewControllerOpenErrors(t *testing.T) {
 		Name: "bad.mp4", TypeLabel: "MP4", Size: 10, VideoURL: "http://127.0.0.1:1/v/tok-bad", Token: "tok-bad",
 	}
 	ph.openErrs[mA.VideoURL] = boom
-	ph.a.Preview.Set(mA)
+	ph.v.Preview.Set(mA)
 	if len(ph.reports) != 1 || ph.reports[0].token != "tok-bad" || !errors.Is(ph.reports[0].err, boom) {
 		t.Fatalf("reports = %+v, want one tok-bad/boom", ph.reports)
 	}
@@ -716,20 +860,20 @@ func TestPreviewControllerOpenErrors(t *testing.T) {
 	var inApplyReports int
 	ph2.ctrl.reportFailure = func(token string, err error) {
 		inApplyReports++
-		ph2.a.Preview.Set(&app.PreviewModel{
+		ph2.v.Preview.Set(&app.PreviewModel{
 			Phase: app.PreviewError, Kind: app.PreviewVideo, HasEntry: true,
 			Name: "bad.mp4", TypeLabel: "MP4", Size: 10,
 			Message: "无法播放此视频（可能缺少系统解码器）", CanDownload: true,
 		})
 	}
-	ph2.a.Preview.Set(mA)
+	ph2.v.Preview.Set(mA)
 	if inApplyReports != 1 {
 		t.Errorf("report called %d times, want 1", inApplyReports)
 	}
 	if len(ph2.opened) != 1 {
 		t.Errorf("opened %d times after failure, want 1", len(ph2.opened))
 	}
-	if got := ph2.a.Preview.Peek(); got == nil || got.Phase != app.PreviewError {
+	if got := ph2.v.Preview.Peek(); got == nil || got.Phase != app.PreviewError {
 		t.Errorf("preview did not move to error: %+v", got)
 	}
 	if ph2.ctrl.Player.Peek() != nil {
@@ -747,9 +891,9 @@ func TestPreviewControllerOldPlayerErrorsIgnored(t *testing.T) {
 	mB := videoModel("tok-b", "b.mp4")
 	ph.openP[mA.VideoURL], ph.openP[mB.VideoURL] = pA, pB
 
-	ph.a.Preview.Set(mA)
+	ph.v.Preview.Set(mA)
 	seqA := ph.ctrl.openSeq
-	ph.a.Preview.Set(mB)
+	ph.v.Preview.Set(mB)
 	seqB := ph.ctrl.openSeq
 	if seqA == seqB {
 		t.Fatalf("open generation did not advance")
@@ -779,7 +923,7 @@ func TestPreviewControllerOldPlayerErrorsIgnored(t *testing.T) {
 	pC := newPreviewTestPlayer(t, decC)
 	mC := videoModel("tok-c", "c.mp4")
 	ph.openP[mC.VideoURL] = pC
-	ph.a.Preview.Set(mC)
+	ph.v.Preview.Set(mC)
 	seqC := ph.ctrl.openSeq
 	ph.ctrl.handlePlayerError(seqB, "tok-b", pA, boom)
 	if len(ph.reports) != 1 {
@@ -807,7 +951,7 @@ func TestPreviewControllerFullscreen(t *testing.T) {
 		t.Fatalf("fullscreen entered without a video: calls=%v state=%v", ph.fsCalls, ph.ctrl.Fullscreen.Peek())
 	}
 
-	ph.a.Preview.Set(mA)
+	ph.v.Preview.Set(mA)
 	ph.ctrl.ToggleFullscreen()
 	if len(ph.fsCalls) != 1 || ph.fsCalls[0] != true || !ph.ctrl.Fullscreen.Peek() {
 		t.Fatalf("enter fullscreen: calls=%v state=%v", ph.fsCalls, ph.ctrl.Fullscreen.Peek())
@@ -825,7 +969,7 @@ func TestPreviewControllerFullscreen(t *testing.T) {
 	// Entering full screen, then switching to another video, leaves full
 	// screen before the new video shows.
 	ph.ctrl.ToggleFullscreen()
-	ph.a.Preview.Set(mB)
+	ph.v.Preview.Set(mB)
 	waitClosed(t, decA)
 	if len(ph.fsCalls) != 4 || ph.fsCalls[2] != true || ph.fsCalls[3] != false {
 		t.Errorf("switching videos in fullscreen: calls=%v", ph.fsCalls)
@@ -957,7 +1101,7 @@ func TestPreviewVideoPreparingPlaceholder(t *testing.T) {
 			reports++
 		}
 	})
-	h.a.Preview.Set(videoModel("tok-prep", "prep.mp4"))
+	h.v.Preview.Set(videoModel("tok-prep", "prep.mp4"))
 	h.tt.Frame()
 	if opened != 1 || reports != 1 {
 		t.Fatalf("opened=%d reports=%d, want 1 and 1", opened, reports)
@@ -1013,7 +1157,7 @@ func TestPreviewVideoControls(t *testing.T) {
 		}
 	})
 	m := videoModel("tok-play", "clip.mp4")
-	h.a.Preview.Set(m)
+	h.v.Preview.Set(m)
 	h.tt.Frame()
 	if len(opened) != 1 || opened[0] != m.VideoURL {
 		t.Fatalf("opened = %v", opened)
@@ -1304,7 +1448,7 @@ func TestPreviewVideoUnknownDurationDisabled(t *testing.T) {
 	h := newPreviewHarness(t, 420, 400, func(c *previewController) {
 		c.openURL = func(string) (*mgo.VideoPlayer, error) { return p, nil }
 	})
-	h.a.Preview.Set(videoModel("tok-nodur", "live.mp4"))
+	h.v.Preview.Set(videoModel("tok-nodur", "live.mp4"))
 	h.tt.Frame()
 	if p.Duration() != 0 {
 		t.Fatalf("test player reports duration %v", p.Duration())
@@ -1352,15 +1496,16 @@ func TestPreviewVideoPlayerErrorReported(t *testing.T) {
 			if token != "tok-fail" {
 				t.Errorf("reported token %q", token)
 			}
-			// Behave as app.PreviewPlaybackFailed: publish the error model.
-			c.a.Preview.Set(&app.PreviewModel{
+			// Behave as Viewer.PlaybackFailed: publish the error model on
+			// this viewer's own Preview signal.
+			c.v.Preview.Set(&app.PreviewModel{
 				Phase: app.PreviewError, Kind: app.PreviewVideo, HasEntry: true,
 				Name: "fail.mp4", TypeLabel: "MP4", Size: 1234,
 				Message: "无法播放此视频（可能缺少系统解码器）", CanRetry: false, CanDownload: true,
 			})
 		}
 	})
-	h.a.Preview.Set(videoModel("tok-fail", "fail.mp4"))
+	h.v.Preview.Set(videoModel("tok-fail", "fail.mp4"))
 	h.tt.Frame()
 	advanceUntil(t, h.tt, 3*time.Second, func() bool { return len(reports) > 0 })
 	if !errors.Is(reports[0].err, dec.failErr) {
@@ -1403,12 +1548,12 @@ func TestPreviewVideoPlayerErrorReported(t *testing.T) {
 
 func TestPreviewNilModel(t *testing.T) {
 	h := newPreviewHarness(t, 420, 360, nil)
-	h.a.Preview.Set(previewTextModel("old.txt", "old content"))
+	h.v.Preview.Set(previewTextModel("old.txt", "old content"))
 	h.tt.Frame()
 	if !h.tt.HasExactText("old.txt") {
 		t.Fatalf("header did not show the file; texts=%q", h.tt.Texts())
 	}
-	h.a.Preview.Set(nil)
+	h.v.Preview.Set(nil)
 	h.tt.Frame()
 	if !h.tt.HasExactText("预览") || !h.tt.HasExactText("选择一个文件以预览") {
 		t.Errorf("nil model did not return to the neutral state; texts=%q", h.tt.Texts())
@@ -1426,11 +1571,14 @@ func TestPreviewNilModel(t *testing.T) {
 // player and leave full screen even if the shell never calls Close itself.
 func TestPreviewControllerDefaultsAndTesterCleanup(t *testing.T) {
 	a := newPreviewTestApp(t)
+	v := previewTestViewer(t, a)
 	dec := newPreviewTestDecoder(4, 100*time.Millisecond)
 	p := newPreviewTestPlayer(t, dec)
 	var ctrl *previewController
 	tt := mgo.NewTester(func() {
-		ctrl = newPreviewController(a)
+		ctx := mgo.Current()
+		a.Attach(ctx.Post, ctx.After)
+		ctrl = newPreviewController(v)
 		if ctrl.openURL == nil || ctrl.reportFailure == nil || ctrl.setFullScreen == nil {
 			t.Errorf("newPreviewController left a seam nil")
 		}
@@ -1438,7 +1586,7 @@ func TestPreviewControllerDefaultsAndTesterCleanup(t *testing.T) {
 	}, 200, 160)
 	t.Cleanup(tt.Close)
 
-	a.Preview.Set(videoModel("tok-default", "d.mp4"))
+	v.Preview.Set(videoModel("tok-default", "d.mp4"))
 	if p.Volume() != previewDefaultVolume {
 		t.Errorf("volume = %v, want %v", p.Volume(), previewDefaultVolume)
 	}
@@ -1459,29 +1607,25 @@ func TestPreviewControllerDefaultsAndTesterCleanup(t *testing.T) {
 	}
 }
 
-// The shell swaps previewPane between its normal and full-screen branches
-// when Fullscreen changes. That remakes the controls; playback state, volume
-// (including zero), mute and the position on the slider must survive, without
-// seeking the player.
-func TestPreviewVideoControlsSurvivePaneRemake(t *testing.T) {
-	a := newPreviewTestApp(t)
+// Full screen used to swap previewPane between two branches, remaking the
+// controls. The independent viewer keeps one pane: toggling full screen (by
+// button or Esc) only asks the native window to switch. The same player and
+// its state survive - paused, volume zero, muted and position on the slider -
+// and the position is never re-seeked.
+func TestPreviewVideoFullscreenKeepsControls(t *testing.T) {
 	dec := newPreviewTestDecoder(60, 100*time.Millisecond) // 6 s
 	p := newPreviewTestPlayer(t, dec)
-	var ctrl *previewController
-	tt := mgo.NewTester(func() {
-		ctrl = newPreviewController(a)
-		ctrl.openURL = func(string) (*mgo.VideoPlayer, error) { return p, nil }
-		ctrl.setFullScreen = func(bool) {}
-		mgo.Show(ctrl.Fullscreen, func() {
-			previewPane(a, ctrl)
-		}, func() {
-			previewPane(a, ctrl)
-		})
-	}, 420, 460)
-	t.Cleanup(tt.Close)
-
-	a.Preview.Set(videoModel("tok-remake", "clip.mp4"))
+	var fsCalls []bool
+	h := newPreviewHarness(t, 420, 460, func(c *previewController) {
+		c.openURL = func(string) (*mgo.VideoPlayer, error) { return p, nil }
+		c.setFullScreen = func(on bool) { fsCalls = append(fsCalls, on) }
+	})
+	tt, ctrl := h.tt, h.ctrl
+	h.v.Preview.Set(videoModel("tok-remake", "clip.mp4"))
 	tt.Frame()
+	if ctrl.Player.Peek() != p {
+		t.Fatalf("player not published")
+	}
 	advanceVideoFrames(t, tt, dec, 8)
 	if err := tt.Click("暂停"); err != nil {
 		t.Fatalf("click 暂停: %v", err)
@@ -1510,25 +1654,41 @@ func TestPreviewVideoControlsSurvivePaneRemake(t *testing.T) {
 	if !p.Muted() {
 		t.Fatalf("not muted")
 	}
+	// Record the settled slider position before toggling full screen. The
+	// player's position signal steps at quarter seconds, so the paused slider
+	// may trail Position() by less than one step; what matters is that full
+	// screen leaves this value untouched.
+	psBefore, ok := tt.AccessByRole(mgo.RoleSlider, "播放进度")
+	if !ok || psBefore.Disabled {
+		t.Fatalf("progress slider missing or disabled before full screen: %+v ok=%v", psBefore, ok)
+	}
+	sliderBefore := psBefore.Now
+	if math.Abs(sliderBefore-posBefore.Seconds()) > 0.35 {
+		t.Errorf("paused slider %.3f trails player position %.3f by more than one position step", sliderBefore, posBefore.Seconds())
+	}
 
-	// Enter full screen: Show remakes previewPane and the controls.
+	// Enter full screen from the button: the window is asked to switch, the
+	// label flips, and the player and controls stay the same.
 	if err := tt.Click("全屏"); err != nil {
 		t.Fatalf("click 全屏: %v", err)
 	}
 	if !ctrl.Fullscreen.Peek() {
 		t.Fatalf("fullscreen not set")
 	}
+	if len(fsCalls) != 1 || fsCalls[0] != true {
+		t.Errorf("setFullScreen calls = %v, want [true]", fsCalls)
+	}
 	if ctrl.Player.Peek() != p {
-		t.Fatalf("player replaced by the pane remake")
+		t.Fatalf("player replaced by the full screen toggle")
 	}
 	if p.Volume() != 0 {
-		t.Errorf("volume reset across pane remake: %v, want 0", p.Volume())
+		t.Errorf("volume reset across the full screen toggle: %v, want 0", p.Volume())
 	}
 	if !p.Muted() {
-		t.Errorf("mute lost across pane remake")
+		t.Errorf("mute lost across the full screen toggle")
 	}
 	if p.Playing() {
-		t.Errorf("paused player started playing across pane remake")
+		t.Errorf("paused player started playing across the full screen toggle")
 	}
 	if _, ok := tt.AccessByRole(mgo.RoleButton, "退出全屏"); !ok {
 		t.Errorf("fullscreen button did not flip; texts=%q", tt.Texts())
@@ -1546,28 +1706,71 @@ func TestPreviewVideoControlsSurvivePaneRemake(t *testing.T) {
 	if !ok || ps.Disabled {
 		t.Fatalf("progress slider missing or disabled after remake: %+v ok=%v", ps, ok)
 	}
-	if math.Abs(ps.Now-posBefore.Seconds()) > 0.06 {
-		t.Errorf("remade slider at %.3f, want paused position %.3f", ps.Now, posBefore.Seconds())
+	if math.Abs(ps.Now-sliderBefore) > 0.001 {
+		t.Errorf("slider moved entering full screen: %.3f -> %.3f", sliderBefore, ps.Now)
 	}
 	if got := dec.seekCount(); got != 0 {
-		t.Errorf("mirroring the position into the remade slider seeked the player %d times", got)
+		t.Errorf("entering full screen seeked the player %d times", got)
 	}
 	if r, ok := tt.Find("视频预览"); !ok || r.W <= 100 || r.H <= 60 {
-		t.Errorf("video area after full-screen remake: %+v ok=%v", r, ok)
+		t.Errorf("video area after entering full screen: %+v ok=%v", r, ok)
 	}
 
-	// Leave full screen: made anew again, still the same state.
+	// Esc leaves full screen and keeps the same player state.
+	tt.Key(0, mgo.KeyEscape)
+	if ctrl.Fullscreen.Peek() {
+		t.Errorf("Esc did not leave full screen")
+	}
+	if len(fsCalls) != 2 || fsCalls[1] != false {
+		t.Errorf("setFullScreen calls after Esc = %v, want second call false", fsCalls)
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "全屏"); !ok {
+		t.Errorf("fullscreen button did not return to 全屏 after Esc; texts=%q", tt.Texts())
+	}
+	if ctrl.Player.Peek() != p {
+		t.Errorf("player replaced by Esc")
+	}
+	if p.Volume() != 0 || !p.Muted() || p.Playing() {
+		t.Errorf("state changed by Esc: volume=%v muted=%v playing=%v", p.Volume(), p.Muted(), p.Playing())
+	}
+	if psEsc, ok := tt.AccessByRole(mgo.RoleSlider, "播放进度"); !ok || math.Abs(psEsc.Now-sliderBefore) > 0.001 {
+		t.Errorf("slider after Esc = %+v ok=%v, want %.3f", psEsc, ok, sliderBefore)
+	}
+	if got := dec.seekCount(); got != 0 {
+		t.Errorf("Esc seeked the player %d times", got)
+	}
+	// Esc outside full screen is harmless.
+	tt.Key(0, mgo.KeyEscape)
+	if len(fsCalls) != 2 || ctrl.Player.Peek() != p || p.Volume() != 0 || !p.Muted() || p.Playing() {
+		t.Errorf("Esc outside full screen changed state: calls=%v player=%v volume=%v muted=%v playing=%v",
+			fsCalls, ctrl.Player.Peek(), p.Volume(), p.Muted(), p.Playing())
+	}
+
+	// Enter full screen again, then leave with the button: still the same
+	// player, state and slider position.
+	if err := tt.Click("全屏"); err != nil {
+		t.Fatalf("click 全屏 again: %v", err)
+	}
+	if !ctrl.Fullscreen.Peek() || len(fsCalls) != 3 || fsCalls[2] != true {
+		t.Fatalf("second enter full screen: state=%v calls=%v", ctrl.Fullscreen.Peek(), fsCalls)
+	}
 	if err := tt.Click("退出全屏"); err != nil {
 		t.Fatalf("click 退出全屏: %v", err)
 	}
 	if ctrl.Fullscreen.Peek() {
 		t.Errorf("fullscreen still set")
 	}
+	if len(fsCalls) != 4 || fsCalls[3] != false {
+		t.Errorf("setFullScreen calls around leaving = %v, want fourth call false", fsCalls)
+	}
+	if ctrl.Player.Peek() != p {
+		t.Errorf("player replaced when leaving full screen")
+	}
 	if p.Volume() != 0 || !p.Muted() || p.Playing() {
 		t.Errorf("state changed leaving fullscreen: volume=%v muted=%v playing=%v", p.Volume(), p.Muted(), p.Playing())
 	}
-	if ps2, ok := tt.AccessByRole(mgo.RoleSlider, "播放进度"); !ok || math.Abs(ps2.Now-posBefore.Seconds()) > 0.06 {
-		t.Errorf("slider after leaving fullscreen = %+v ok=%v, want %.3f", ps2, ok, posBefore.Seconds())
+	if ps2, ok := tt.AccessByRole(mgo.RoleSlider, "播放进度"); !ok || math.Abs(ps2.Now-sliderBefore) > 0.001 {
+		t.Errorf("slider after leaving fullscreen = %+v ok=%v, want %.3f", ps2, ok, sliderBefore)
 	}
 	if got := dec.seekCount(); got != 0 {
 		t.Errorf("leaving full screen seeked the player %d times", got)
@@ -1578,4 +1781,249 @@ func TestPreviewVideoControlsSurvivePaneRemake(t *testing.T) {
 	if w := tt.OwnedWrites(); len(w) > 0 {
 		t.Errorf("writes in owned scopes: %v", w)
 	}
+}
+
+// previewPump drives a mounted Tester until cond holds, pumping the app's
+// posted background work through the Tester's frames.
+func previewPump(t *testing.T, tt *mgo.Tester, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tt.Frame()
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s; texts=%q", what, tt.Texts())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A viewer opened through app.OpenViewer on the fake SFTP filesystem shows
+// the real failure state for a missing file, its retry action reloads through
+// the app, and the loaded text is read-only and copyable. Closing the viewer
+// root closes the viewer and runs the manager's onClosed hook.
+func TestPreviewViewerLoadsTextFromFakeFSAndRetries(t *testing.T) {
+	a, fs := newPreviewTestAppWithFS(t)
+	var hookClosed []*app.Viewer
+	a.SetViewerHooks(nil, func(v *app.Viewer) { hookClosed = append(hookClosed, v) })
+
+	body := "first line\nsecond line"
+	entry := remote.Entry{
+		Path: "/home/u/missing.txt", Name: "missing.txt", Size: int64(len(body)),
+		Mode: 0o644, Type: "file",
+	}
+	onClosedCalls := 0
+	var v *app.Viewer
+	tt := mgo.NewTester(func() {
+		ctx := mgo.Current()
+		a.Attach(ctx.Post, ctx.After)
+		// Open the viewer inside the mounted window so the read it starts is
+		// dispatched through this Tester's queue, as in the real app.
+		v = a.OpenViewer(entry)
+		if v == nil {
+			t.Errorf("OpenViewer returned nil for a connected app")
+			return
+		}
+		viewerRootFor(a, v, func() { onClosedCalls++ })()
+	}, 420, 360)
+	t.Cleanup(tt.Close)
+	if v == nil {
+		t.Fatalf("viewer was not opened")
+	}
+
+	previewPump(t, tt, "missing file error", func() bool {
+		p := v.Preview.Peek()
+		return p != nil && p.Phase == app.PreviewError
+	})
+	if !tt.HasExactText("无法预览此文件") || !tt.HasExactText("文件不存在或已被移除。") {
+		t.Errorf("missing-file error state not shown; texts=%q", tt.Texts())
+	}
+	if !tt.HasExactText("missing.txt") || !tt.HasExactText("只读") {
+		t.Errorf("viewer header missing name/read-only badge; texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("文本内容"); ok {
+		t.Errorf("error state shows a text area")
+	}
+	retry, ok := tt.AccessByRole(mgo.RoleButton, "重试")
+	if !ok {
+		t.Fatalf("retry button missing for a retriable read error; texts=%q", tt.Texts())
+	}
+	if retry.Disabled {
+		t.Errorf("重试 button should be enabled while connected")
+	}
+
+	// The file appears: 重试 reloads through the viewer and the app.
+	fs.mu.Lock()
+	fs.files[entry.Path] = []byte(body)
+	fs.mu.Unlock()
+	if err := tt.Click("重试"); err != nil {
+		t.Fatalf("click 重试: %v", err)
+	}
+	previewPump(t, tt, "text ready after retry", func() bool {
+		p := v.Preview.Peek()
+		return p != nil && p.Phase == app.PreviewReady && p.Kind == app.PreviewText && p.Text == body
+	})
+	if !tt.HasText("first line") || !tt.HasText("second line") {
+		t.Errorf("loaded text not shown; texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("文本内容"); !ok {
+		t.Errorf("text area not labelled 文本内容 after retry")
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "重试"); ok {
+		t.Errorf("retry button still shown for ready text")
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "下载此文件"); !ok {
+		t.Errorf("header download button missing for ready text")
+	}
+	if active, _ := tt.TextInputActive(); active {
+		t.Errorf("preview text takes text input; it must be read-only")
+	}
+	// Selectable, read-only copy still works inside the independent viewer.
+	if err := tt.Click(body); err != nil {
+		t.Fatalf("click text: %v", err)
+	}
+	if active, _ := tt.TextInputActive(); active {
+		t.Fatalf("text area turned into an editable input")
+	}
+	tt.Key(mgo.Ctrl, mgo.KeyA)
+	tt.Key(mgo.Ctrl, mgo.KeyC)
+	if got := tt.Clipboard(); !strings.Contains(got, "first line") || !strings.Contains(got, "second line") {
+		t.Errorf("clipboard after Ctrl+A/C = %q, want the previewed text", got)
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked reads: %v", u)
+	}
+	if s := tt.StaticEffects(); len(s) > 0 {
+		t.Errorf("watches that read no signal: %v", s)
+	}
+
+	// Closing the viewer window root closes the viewer once and removes it
+	// from the app; the manager's onClosed hook runs before that.
+	tt.Close()
+	if onClosedCalls != 1 {
+		t.Errorf("onClosed calls = %d, want 1", onClosedCalls)
+	}
+	if len(hookClosed) != 1 || hookClosed[0] != v {
+		t.Errorf("viewer-closed hook calls = %v, want [%v]", hookClosed, v)
+	}
+	if a.ViewerForPath(entry.Path) != nil || len(a.Viewers()) != 0 {
+		t.Errorf("viewer still registered after its window closed: path=%v viewers=%v", a.ViewerForPath(entry.Path), a.Viewers())
+	}
+	v.Close()
+	if onClosedCalls != 1 || len(hookClosed) != 1 {
+		t.Errorf("repeated Close repeated hooks: onClosed=%d closed=%d", onClosedCalls, len(hookClosed))
+	}
+}
+
+// viewerRootFor with a nil onClosed still closes its viewer cleanly.
+func TestPreviewViewerRootWithoutOnClosed(t *testing.T) {
+	a := newPreviewTestApp(t)
+	entry := previewTestEntry("other.bin")
+	v := a.OpenViewer(entry)
+	if v == nil {
+		t.Fatalf("OpenViewer returned nil")
+	}
+	root := viewerRootFor(a, v, nil)
+	tt := mgo.NewTester(func() {
+		ctx := mgo.Current()
+		a.Attach(ctx.Post, ctx.After)
+		root()
+	}, 420, 360)
+	tt.Frame()
+	if !tt.HasExactText("other.bin") || !tt.HasExactText("不支持预览此类型") {
+		t.Errorf("unsupported viewer content missing; texts=%q", tt.Texts())
+	}
+	tt.Close()
+	if a.ViewerForPath(entry.Path) != nil || len(a.Viewers()) != 0 {
+		t.Errorf("viewer still registered after close: %v", a.Viewers())
+	}
+}
+
+// A real video viewer opened from the fake SFTP session publishes a ready
+// model with its own stream token. When the player reports a failure for that
+// token, Viewer.PlaybackFailed (the controller's default reporter) moves this
+// viewer to the non-retriable video error view, and the controller stops the
+// player. A late failure for the revoked token is ignored.
+func TestPreviewViewerVideoPlaybackFailure(t *testing.T) {
+	a := newPreviewTestApp(t)
+	entry := remote.Entry{
+		Path: "/home/u/clip.mp4", Name: "clip.mp4", Size: 1234, Mode: 0o644, Type: "file",
+	}
+	dec := newPreviewTestDecoder(10, 100*time.Millisecond)
+	p := newPreviewTestPlayer(t, dec)
+	// Open the video viewer while connected: the app activates a real stream
+	// token for this viewer synchronously, so no background work is lost
+	// before the Tester attaches. Its ready model is saved and the viewer is
+	// put back to idle while the controller (and its seams) are made; the
+	// ready model is published again below, as a real reload would.
+	v := a.OpenViewer(entry)
+	if v == nil {
+		t.Fatalf("OpenViewer returned nil for a connected app")
+	}
+	ready := v.Preview.Peek()
+	if ready == nil || ready.Phase != app.PreviewReady || ready.Kind != app.PreviewVideo || ready.Token == "" || ready.VideoURL == "" {
+		t.Fatalf("video viewer not ready with a stream token: %+v", ready)
+	}
+	token := ready.Token
+	v.Preview.Set(previewIdleModel("选择一个文件以预览"))
+	h := newPreviewHarnessFor(t, a, v, 420, 420, func(c *previewController) {
+		if c.reportFailure == nil {
+			t.Errorf("default reportFailure seam is nil")
+		}
+		// Keep the view's own reporter (Viewer.PlaybackFailed); only the
+		// native opener is replaced with an in-process player.
+		c.openURL = func(url string) (*mgo.VideoPlayer, error) {
+			if url != ready.VideoURL {
+				return nil, errors.New("unexpected video url")
+			}
+			return p, nil
+		}
+	})
+	tt, ctrl := h.tt, h.ctrl
+	h.v.Preview.Set(ready)
+	tt.Frame()
+	if ctrl.Player.Peek() != p {
+		t.Fatalf("player not opened for the viewer's ready video")
+	}
+	if !tt.HasExactText("clip.mp4") || !tt.HasExactText("MP4 · 1.21 KB") || !tt.HasExactText("只读") {
+		t.Errorf("video header missing name/type/size/read-only; texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("视频预览"); !ok {
+		t.Errorf("video element missing while the player is ready")
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "下载此文件"); !ok {
+		t.Errorf("header download button missing for a ready video")
+	}
+
+	v.PlaybackFailed(token, errors.New("decoder missing"))
+	tt.Frame()
+	waitClosed(t, dec)
+	errModel := v.Preview.Peek()
+	if errModel == nil || errModel.Phase != app.PreviewError || errModel.Kind != app.PreviewVideo || errModel.CanRetry {
+		t.Fatalf("video failure model = %+v, want non-retriable video error", errModel)
+	}
+	if ctrl.Player.Peek() != nil || ctrl.player != nil || ctrl.token != "" {
+		t.Errorf("controller kept player state after failure: player=%v signal=%v token=%q", ctrl.player, ctrl.Player.Peek(), ctrl.token)
+	}
+	if !tt.HasExactText("无法预览此文件") || !tt.HasText("无法播放此视频（可能缺少系统解码器）") {
+		t.Errorf("video error view missing; texts=%q", tt.Texts())
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "重试"); ok {
+		t.Errorf("video failure offered retry")
+	}
+	if btn, ok := tt.AccessByRole(mgo.RoleButton, "下载到本地…"); !ok || btn.Disabled {
+		t.Errorf("video failure download action = %+v ok=%v, want enabled", btn, ok)
+	}
+	if _, ok := tt.Find("视频预览"); ok {
+		t.Errorf("video element still shown after failure")
+	}
+	// The revoked token: a late duplicate failure changes nothing.
+	v.PlaybackFailed(token, errors.New("duplicate late failure"))
+	tt.Frame()
+	if got := v.Preview.Peek(); got != errModel {
+		t.Errorf("late failure for revoked token changed the model: %+v -> %+v", errModel, got)
+	}
+	shellTestCheckDiagnostics(t, tt)
 }

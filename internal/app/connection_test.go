@@ -47,9 +47,6 @@ func TestNewDefaultsWithoutStartingConnection(t *testing.T) {
 	if a.ShowHidden.Peek() {
 		t.Fatal("ShowHidden default should be false")
 	}
-	if !a.PreviewVisible.Peek() {
-		t.Fatal("PreviewVisible default should be true")
-	}
 	layout := a.TableLayout.Peek()
 	if layout.Widths == nil || len(layout.Widths) != 0 || len(layout.Order) != 0 {
 		t.Fatalf("TableLayout default = %#v, want empty layout with non-nil widths", layout)
@@ -57,9 +54,18 @@ func TestNewDefaultsWithoutStartingConnection(t *testing.T) {
 	if a.Selected.PeekLen() != 0 {
 		t.Fatalf("Selected len = %d, want 0", a.Selected.PeekLen())
 	}
-	preview := a.Preview.Peek()
-	if preview == nil || preview.Phase != PreviewIdle || preview.Kind != PreviewNone || preview.Message != "选择一个文件以预览" {
-		t.Fatalf("initial preview = %#v, want idle neutral prompt", preview)
+	if got := a.Viewers(); len(got) != 0 {
+		t.Fatalf("initial viewers = %v, want none", got)
+	}
+	main := a.MainWindow()
+	if main == nil || len(a.BrowserWindows()) != 1 || a.BrowserWindows()[0] != main {
+		t.Fatalf("initial windows = %v, main=%v, want just the main window", a.BrowserWindows(), main)
+	}
+	if tabs := main.Tabs.Peek(); len(tabs) != 1 || tabs[0] == nil || main.Active.Peek() != 0 || main.ActiveTabPeek() != tabs[0] {
+		t.Fatalf("initial main tabs=%v active=%d, want one active tab", tabs, main.Active.Peek())
+	}
+	if a.legacyTab != main.Tabs.Peek()[0] || a.CurrentPath != a.legacyTab.CurrentPath || a.Entries != a.legacyTab.Entries {
+		t.Fatal("legacy compatibility signals are not bound to the initial tab")
 	}
 	if a.Download.Peek() != nil || a.Banner.Peek() != nil || a.PendingHostKey.Peek() != nil {
 		t.Fatalf("initial transient state not empty: download=%#v banner=%#v hostkey=%#v", a.Download.Peek(), a.Banner.Peek(), a.PendingHostKey.Peek())
@@ -86,7 +92,6 @@ func TestNewLoadsSavedConfigButDoesNotAutoConnect(t *testing.T) {
   "schema_version": 1,
   "last_connection_id": "two",
   "show_hidden": true,
-  "preview_visible": false,
   "table_columns": {"order":["name","size"],"widths":{"name":120}},
   "connections": [
     {"id":"one","name":"First","host":"a.example","port":22,"username":"u1","auth_method":"password","remember_secret":false},
@@ -113,8 +118,8 @@ func TestNewLoadsSavedConfigButDoesNotAutoConnect(t *testing.T) {
 	if _, ok := a.ConnectionByID("missing"); ok {
 		t.Fatal("ConnectionByID(missing) unexpectedly found a profile")
 	}
-	if !a.ShowHidden.Peek() || a.PreviewVisible.Peek() {
-		t.Fatalf("preferences = hidden:%v preview:%v, want true/false", a.ShowHidden.Peek(), a.PreviewVisible.Peek())
+	if !a.ShowHidden.Peek() {
+		t.Fatal("ShowHidden preference = false, want persisted true")
 	}
 	layout := a.TableLayout.Peek()
 	if len(layout.Order) != 2 || layout.Order[0] != "name" || layout.Order[1] != "size" || layout.Widths["name"] != 120 {
@@ -147,8 +152,8 @@ func TestNewCorruptConfigWarnsAndUsesDefaults(t *testing.T) {
 	if got := a.Profiles.Peek(); len(got) != 0 {
 		t.Fatalf("Profiles = %#v, want empty defaults", got)
 	}
-	if !a.PreviewVisible.Peek() || a.ShowHidden.Peek() {
-		t.Fatalf("default preferences not restored after corrupt config")
+	if a.ShowHidden.Peek() {
+		t.Fatal("default preferences not restored after corrupt config: ShowHidden=true")
 	}
 	b := a.Banner.Peek()
 	if b == nil || b.Kind != BannerWarning || b.Message != config.MsgConfigUnreadable || b.Action != ActionNone {
@@ -1316,8 +1321,8 @@ func TestSingleConnectionLimitAndManualDisconnectClearsRetry(t *testing.T) {
 	if a.HomePath.Peek() != "" || a.CurrentPath.Peek() != "" || len(a.Entries.Peek()) != 0 || a.NavPhase.Peek() != NavIdle || a.NavError.Peek() != "" {
 		t.Fatalf("directory state not cleared: home=%q current=%q entries=%d nav=%v err=%q", a.HomePath.Peek(), a.CurrentPath.Peek(), len(a.Entries.Peek()), a.NavPhase.Peek(), a.NavError.Peek())
 	}
-	if a.Selected.PeekLen() != 0 || a.Preview.Peek().Phase != PreviewIdle || a.Download.Peek() != nil {
-		t.Fatalf("selection/preview/download not cleared: selected=%d preview=%v download=%#v", a.Selected.PeekLen(), a.Preview.Peek().Phase, a.Download.Peek())
+	if a.Selected.PeekLen() != 0 || len(a.Viewers()) != 0 || a.Download.Peek() != nil {
+		t.Fatalf("selection/viewers/download not cleared: selected=%d viewers=%v download=%#v", a.Selected.PeekLen(), a.Viewers(), a.Download.Peek())
 	}
 	if a.Banner.Peek() != nil || a.PendingHostKey.Peek() != nil || a.RetryAvailable.Peek() || a.Dropped.Peek() || a.CanBack.Peek() || a.CanForward.Peek() {
 		t.Fatalf("transient state not cleared: banner=%#v pending=%#v retry=%v dropped=%v back=%v forward=%v", a.Banner.Peek(), a.PendingHostKey.Peek(), a.RetryAvailable.Peek(), a.Dropped.Peek(), a.CanBack.Peek(), a.CanForward.Peek())
@@ -1407,18 +1412,25 @@ func TestListTransportErrorCancelsWorkAndReconnectResumesDirectory(t *testing.T)
 		t.Fatal("Download state missing while download is blocked")
 	}
 
-	// Preview another file while the download is still blocked.
+	// Open a viewer for another file while the download is still blocked.
 	notesEntry, ok := findEntry(a.Entries.Peek(), notesPath)
 	if !ok {
 		t.Fatalf("notes entry missing from listing: %+v", a.Entries.Peek())
 	}
 	a.ActivateEntry(notesEntry)
-	waitClosed(t, previewEntered, "blocking preview read")
-	if m := a.Preview.Peek(); m == nil || m.Phase != PreviewLoading || m.Name != "notes.txt" {
-		t.Fatalf("Preview while blocked = %#v, want loading notes.txt", m)
+	notesViewer := a.ViewerForPath(notesPath)
+	if notesViewer == nil {
+		t.Fatal("ActivateEntry(notes.txt) did not open a viewer")
+	}
+	waitClosed(t, previewEntered, "blocking viewer read")
+	if m := notesViewer.Preview.Peek(); m == nil || m.Phase != PreviewLoading || m.Name != "notes.txt" {
+		t.Fatalf("viewer while blocked = %#v, want loading notes.txt", m)
+	}
+	if !notesViewer.CanDownload() {
+		t.Fatal("notes viewer should allow downloading its ordinary file")
 	}
 	if a.Download.Peek() == nil {
-		t.Fatal("starting preview cleared the active download")
+		t.Fatal("opening a viewer cleared the active download")
 	}
 
 	// A transport error from List must drop the session and cancel both tasks.
@@ -1443,8 +1455,8 @@ func TestListTransportErrorCancelsWorkAndReconnectResumesDirectory(t *testing.T)
 	if a.CanBack.Peek() || a.CanForward.Peek() {
 		t.Fatal("history flags remain set after disconnect")
 	}
-	if a.Download.Peek() != nil || a.Preview.Peek().Phase != PreviewIdle {
-		t.Fatalf("in-flight tasks not cleared: download=%#v preview=%#v", a.Download.Peek(), a.Preview.Peek())
+	if a.Download.Peek() != nil || len(a.Viewers()) != 0 || a.ViewerForPath(notesPath) != nil || !notesViewer.closed || notesViewer.token != "" {
+		t.Fatalf("in-flight tasks not cleared: download=%#v viewers=%v closed=%v token=%q", a.Download.Peek(), a.Viewers(), notesViewer.closed, notesViewer.token)
 	}
 	if pathExists(part) {
 		t.Fatal("partial download file remains after transport disconnect")
@@ -1466,7 +1478,8 @@ func TestListTransportErrorCancelsWorkAndReconnectResumesDirectory(t *testing.T)
 	}
 
 	// Reconnect uses the same profile + in-memory credential, resumes the
-	// pre-disconnect directory, and does not replay download or preview.
+	// pre-disconnect directory, and does not replay the download or reopen the
+	// viewer that was closed by the drop.
 	fsys.setListError(docs, nil)
 	a.RunBannerAction()
 	env.waitConnected("reconnect after transport error")
@@ -1489,8 +1502,8 @@ func TestListTransportErrorCancelsWorkAndReconnectResumesDirectory(t *testing.T)
 	if a.Banner.Peek() != nil || a.RetryAvailable.Peek() || a.Dropped.Peek() || a.CanBack.Peek() || a.CanForward.Peek() {
 		t.Fatalf("state after reconnect banner=%#v retry=%v dropped=%v back=%v forward=%v", a.Banner.Peek(), a.RetryAvailable.Peek(), a.Dropped.Peek(), a.CanBack.Peek(), a.CanForward.Peek())
 	}
-	if a.Download.Peek() != nil || a.Preview.Peek().Phase != PreviewIdle || a.Selected.PeekLen() != 0 {
-		t.Fatalf("reconnect auto-restored transient work: download=%#v preview=%v selected=%d", a.Download.Peek(), a.Preview.Peek().Phase, a.Selected.PeekLen())
+	if a.Download.Peek() != nil || len(a.Viewers()) != 0 || a.ViewerForPath(notesPath) != nil || a.Selected.PeekLen() != 0 {
+		t.Fatalf("reconnect auto-restored transient work: download=%#v viewers=%v selected=%d", a.Download.Peek(), a.Viewers(), a.Selected.PeekLen())
 	}
 	if got := fsys.openCount(bigPath); got != 1 {
 		t.Fatalf("download file opened %d times, want 1 (no automatic replay)", got)

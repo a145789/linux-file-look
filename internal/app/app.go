@@ -192,52 +192,55 @@ type App struct {
 	Phase            *ui.Signal[Phase]
 	ActiveProfile    *ui.Signal[*config.Connection]
 	HomePath         *ui.Signal[string]
-	CurrentPath      *ui.Signal[string]
-	Entries          *ui.Signal[[]remote.Entry]
-	NavPhase         *ui.Signal[NavPhase]
-	NavError         *ui.Signal[string]
-	ShowHidden       *ui.Signal[bool]
-	PreviewVisible   *ui.Signal[bool]
-	TableLayout      *ui.Signal[ui.TableLayout]
-	Selected         *ui.Set[string]
-	Preview          *ui.Signal[*PreviewModel]
-	Download         *ui.Signal[*DownloadState]
-	Banner           *ui.Signal[*Banner]
-	PendingHostKey   *ui.Signal[*HostKeyRequest]
-	CanBack          *ui.Signal[bool]
-	CanForward       *ui.Signal[bool]
-	RetryAvailable   *ui.Signal[bool]
-	Dropped          *ui.Signal[bool]
+	// Compatibility signals for the legacy single-tab API. They point at the
+	// legacy tab's own signals (see bindLegacyTab) and are rebound when that
+	// tab is closed or moved to another window.
+	CurrentPath    *ui.Signal[string]
+	Entries        *ui.Signal[[]remote.Entry]
+	NavPhase       *ui.Signal[NavPhase]
+	NavError       *ui.Signal[string]
+	ShowHidden     *ui.Signal[bool]
+	TableLayout    *ui.Signal[ui.TableLayout]
+	Selected       *ui.Set[string]
+	Download       *ui.Signal[*DownloadState]
+	Banner         *ui.Signal[*Banner]
+	PendingHostKey *ui.Signal[*HostKeyRequest]
+	CanBack        *ui.Signal[bool]
+	CanForward     *ui.Signal[bool]
+	RetryAvailable *ui.Signal[bool]
+	Dropped        *ui.Signal[bool]
 
 	// Session state, owned by the UI thread.
-	gen             uint64
-	connCtx         context.Context
-	connCancel      context.CancelFunc
-	sessionFS       remote.FS
-	sessionCloser   io.Closer
-	activeProfile   *config.Connection
-	activeCreds     sessionCreds
-	retryProfile    *config.Connection
-	retryCreds      sessionCreds
-	retryResume     string
-	back            []string
-	forward         []string
-	allEntries      []remote.Entry
-	lastSelection   []string
-	navReq          uint64
-	navCancel       context.CancelFunc
-	activateSeq     uint64
-	activateCancel  context.CancelFunc
-	previewReq      uint64
-	previewCancel   context.CancelFunc
-	debounceCancel  func()
-	previewToken    string
-	previewEntry    *remote.Entry
-	previewOrdinary bool
-	downloadCancel  context.CancelFunc
-	downloadID      uint64
-	background      sync.WaitGroup
-	shutdownOnce    sync.Once
+	gen            uint64
+	connCtx        context.Context
+	connCancel     context.CancelFunc
+	sessionFS      remote.FS
+	sessionCloser  io.Closer
+	activeProfile  *config.Connection
+	activeCreds    sessionCreds
+	retryProfile   *config.Connection
+	retryCreds     sessionCreds
+	retryResume    string
+	downloadCancel context.CancelFunc
+	downloadID     uint64
+
+	// Browser windows and tabs. mainWindow is the first window created by
+	// New; windows holds every open browser window (main first).
+	windows       []*BrowserWindow
+	mainWindow    *BrowserWindow
+	legacyTab     *BrowserTab
+	lastSelection []string
+	nextID        int
+
+	// Independent preview viewer windows.
+	viewers      map[string]*Viewer
+	viewerByPath map[string]*Viewer
+	viewerSeq    int
+	viewerOpened func(v *Viewer, created bool)
+	viewerClosed func(v *Viewer)
+
+	background   sync.WaitGroup
+	shutdownOnce sync.Once
 }
 
 // New loads configuration and constructs the app. It does not start a
@@ -297,10 +300,8 @@ func New(opts Options) (*App, error) {
 		NavPhase:         ui.NewSignal(NavIdle),
 		NavError:         ui.NewSignal(""),
 		ShowHidden:       ui.NewSignal(cfg.ShowHidden),
-		PreviewVisible:   ui.NewSignal(cfg.PreviewVisible),
 		TableLayout:      ui.NewSignalFunc(layout, ui.TableLayout.Equal),
 		Selected:         ui.NewSet[string](),
-		Preview:          ui.NewSignal(idlePreview()),
 		Download:         ui.NewSignal[*DownloadState](nil),
 		Banner:           ui.NewSignal[*Banner](nil),
 		PendingHostKey:   ui.NewSignal[*HostKeyRequest](nil),
@@ -309,6 +310,16 @@ func New(opts Options) (*App, error) {
 		RetryAvailable:   ui.NewSignal(false),
 		Dropped:          ui.NewSignal(false),
 	}
+	a.viewers = make(map[string]*Viewer)
+	a.viewerByPath = make(map[string]*Viewer)
+	main := newBrowserWindow(a, true)
+	first := newBrowserTab(a)
+	first.window = main
+	main.Tabs.Set([]*BrowserTab{first})
+	main.Active.Set(0)
+	a.mainWindow = main
+	a.windows = append(a.windows, main)
+	a.bindLegacyTab(first)
 	a.post = func(fn func()) { fn() }
 	a.after = func(d time.Duration, fn func()) func() {
 		t := time.AfterFunc(d, fn)
@@ -320,13 +331,17 @@ func New(opts Options) (*App, error) {
 	}
 	svc.SetErrorHandler(func(token string, err error) {
 		a.dispatch(func() {
-			if a.closed || token == "" || token != a.previewToken {
+			if a.closed || token == "" {
+				return
+			}
+			v := a.viewerByToken(token)
+			if v == nil {
 				return
 			}
 			if remote.IsDisconnect(err) {
 				a.handleTransportError(a.gen, err)
 			} else if remote.KindOf(err) != remote.KindCanceled {
-				a.PreviewPlaybackFailed(token, err)
+				v.PlaybackFailed(token, err)
 			}
 		})
 	})
@@ -488,22 +503,12 @@ func (a *App) Shutdown() {
 		if a.connCancel != nil {
 			a.connCancel()
 		}
-		if a.navCancel != nil {
-			a.navCancel()
+		for _, w := range a.windows {
+			for _, t := range w.Tabs.Peek() {
+				t.cancelWork()
+			}
 		}
-		if a.activateCancel != nil {
-			a.activateCancel()
-		}
-		if a.previewCancel != nil {
-			a.previewCancel()
-		}
-		if a.debounceCancel != nil {
-			a.debounceCancel()
-		}
-		if a.previewToken != "" {
-			a.stream.Revoke(a.previewToken)
-			a.previewToken = ""
-		}
+		a.closeAllViewers()
 		if a.downloadCancel != nil {
 			a.downloadCancel()
 		}
