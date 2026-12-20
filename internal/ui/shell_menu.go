@@ -1,0 +1,110 @@
+package ui
+
+import (
+	"fmt"
+
+	mgo "github.com/egoist/mygo/ui"
+
+	"linux-file-look/internal/app"
+	"linux-file-look/internal/remote"
+)
+
+// selectedPreviewableEntries returns the selected ordinary files of tab that
+// have a previewer (text candidates, images or videos), in listing order.
+func selectedPreviewableEntries(tab *app.BrowserTab) []remote.Entry {
+	keys := tab.Selected.PeekKeys()
+	if len(keys) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		set[k] = struct{}{}
+	}
+	var out []remote.Entry
+	for _, e := range tab.Entries.Peek() {
+		if _, ok := set[e.Path]; !ok {
+			continue
+		}
+		if app.IsPreviewableEntry(e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// shellMenuBuilder returns the context-menu builder shared by table cells and
+// blank areas of a tab's list pane. target is the entry under the pointer for
+// a cell menu, or nil for the pane itself. State is read with Peek when the
+// menu opens, as menus do not follow signals while they show.
+func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, target *remote.Entry) func(m *mgo.Menu) {
+	return func(m *mgo.Menu) {
+		phase := a.Phase.Peek()
+		nav := tab.NavPhase.Peek()
+		connected := phase == app.PhaseConnected
+
+		entry := remote.Entry{}
+		hasTarget := false
+		if target != nil {
+			entry, hasTarget = *target, true
+		} else if connected && nav == app.NavReady {
+			keys := tab.Selected.PeekKeys()
+			if len(keys) == 1 {
+				for _, e := range tab.Entries.Peek() {
+					if e.Path == keys[0] {
+						entry, hasTarget = e, true
+						break
+					}
+				}
+			}
+		}
+
+		openLabel := "打开/预览"
+		if hasTarget {
+			if entry.IsDir {
+				openLabel = "打开"
+			} else {
+				openLabel = "预览"
+			}
+		}
+		m.Item(openLabel).
+			Disabled(!hasTarget || !connected || nav != app.NavReady).
+			OnClick(func() {
+				if hasTarget {
+					tab.ActivateEntry(entry)
+				}
+			})
+
+		if connected && nav == app.NavReady {
+			if entries := selectedPreviewableEntries(tab); len(entries) > 1 {
+				m.Item(fmt.Sprintf("在新窗口预览所选（%d 个）", len(entries))).
+					OnClick(func() { a.OpenPreviewEntries(entries) })
+			}
+		}
+
+		m.Item("下载到本地…").
+			Disabled(!tab.CanDownload()).
+			OnClick(func() { startDownloadDialogForTab(a, tab) })
+
+		m.Item("复制远程路径").
+			Disabled(!connected || len(tab.Selected.PeekKeys()) == 0).
+			OnClick(func() { copySelectedPaths(tab) })
+
+		m.Item("刷新").
+			Disabled(!connected).
+			OnClick(func() { tab.Refresh() })
+
+		m.Item("隐藏文件").
+			Checked(a.ShowHidden.Peek()).
+			OnClick(func() { a.SetShowHidden(!a.ShowHidden.Peek()) })
+
+		switch phase {
+		case app.PhaseDisconnected:
+			m.Item("连接…").OnClick(func() { connUI.Open.Set(true) })
+		case app.PhaseConnected, app.PhaseConnecting:
+			m.Item("断开").OnClick(a.Disconnect)
+		default:
+			// Disconnecting: no action until the session is closed.
+			m.Item("断开中…").Disabled(true)
+		}
+	}
+}

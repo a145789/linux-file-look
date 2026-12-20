@@ -1,0 +1,179 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+
+	s "github.com/egoist/mygo/style"
+	mgo "github.com/egoist/mygo/ui"
+
+	"linux-file-look/internal/app"
+)
+
+// shellStatusBar is the quiet footer: a status dot and connection text at the
+// start, item and selection counts beside it, and the active download in a
+// compact progress card at the end.
+func shellStatusBar(a *app.App, tab *app.BrowserTab) {
+	mgo.Row().Style(
+		s.Width(s.Fill), s.Height(30), s.NoShrink(true), s.Padding(0, 12), s.Gap(8), s.Align(s.Center),
+		s.Background(colNavPane),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider),
+		s.FontSize(12),
+	).Children(func() {
+		mgo.Box().Style(
+			s.Width(7), s.Height(7), s.Radius(4), s.NoShrink(true),
+			s.Background(func() s.Color {
+				switch a.Phase.Get() {
+				case app.PhaseConnected:
+					return s.Palette.Success
+				case app.PhaseConnecting, app.PhaseDisconnecting:
+					return s.Palette.Warning
+				default:
+					if a.Dropped.Get() {
+						return s.Palette.Warning
+					}
+					return s.Palette.TextMuted
+				}
+			}),
+		).AccessHidden(true)
+		mgo.Text(func() string { return shellConnectionStatusText(a) }).
+			Tooltip(func() string { return shellConnectionStatusText(a) }).
+			Style(s.NoWrap(true), s.SingleLine(true), s.MaxWidth(260), s.TextColor(s.Palette.TextMuted))
+		mgo.Box().Style(s.Width(1), s.Height(12), s.NoShrink(true), s.Background(colDivider)).AccessHidden(true)
+		mgo.Text(func() string { return shellCountsText(a, tab) }).
+			Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
+		mgo.Row().Style(s.Grow(1), s.Justify(s.End), s.Align(s.Center), s.Gap(8)).Children(func() {
+			mgo.Show(func() bool { return a.Download.Get() != nil }, func() {
+				mgo.Row().Style(
+					s.Height(24), s.Padding(0, 8), s.Gap(7), s.Align(s.Center), s.NoShrink(true),
+					s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(6),
+				).Children(func() {
+					mgo.Text(func() string {
+						if d := a.Download.Get(); d != nil {
+							return shellEllipsizeMiddle(d.Name, 18)
+						}
+						return ""
+					}).Style(
+						s.NoShrink(true), s.NoWrap(true), s.SingleLine(true), s.FontWeight(s.Medium),
+					).
+						Tooltip(func() string {
+							if d := a.Download.Get(); d != nil {
+								return d.Dest
+							}
+							return ""
+						})
+					mgo.Text(func() string {
+						d := a.Download.Get()
+						if d != nil {
+							return shellDownloadAmount(d)
+						}
+						return ""
+					}).Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
+					mgo.ProgressBar(func() float64 {
+						if d := a.Download.Get(); d != nil {
+							return shellDownloadProgress(d)
+						}
+						return 0
+					}).Label("下载进度").Style(s.Width(72), s.Shrink(0))
+					mgo.Button(func() string {
+						if d := a.Download.Get(); d != nil && d.Canceling {
+							return "取消中…"
+						}
+						return "取消"
+					}).Tooltip("取消当前下载").
+						Disabled(func() bool {
+							d := a.Download.Get()
+							return d == nil || d.Canceling
+						}).
+						OnClick(a.CancelDownload).
+						Style(
+							s.NoWrap(true), s.Shrink(0), s.Height(20), s.Padding(0, 7), s.Radius(5),
+							s.Background(s.Transparent), s.BorderWidth(0),
+							s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
+						)
+				})
+			})
+		})
+	})
+}
+
+func shellConnectionStatusText(a *app.App) string {
+	switch a.Phase.Get() {
+	case app.PhaseConnecting:
+		return "连接中…"
+	case app.PhaseDisconnecting:
+		return "正在断开…"
+	case app.PhaseConnected:
+		p := a.ActiveProfile.Get()
+		if p == nil {
+			return "已连接 · 只读"
+		}
+		host := p.Host
+		if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+			host = "[" + host + "]"
+		}
+		return fmt.Sprintf("已连接 %s@%s:%d · 只读", p.Username, host, p.Port)
+	default:
+		if a.Dropped.Get() {
+			return "已断开"
+		}
+		return "未连接"
+	}
+}
+
+func shellCountsText(a *app.App, tab *app.BrowserTab) string {
+	if a.Phase.Get() != app.PhaseConnected {
+		return ""
+	}
+	switch tab.NavPhase.Get() {
+	case app.NavReady, app.NavLoading:
+	default:
+		return ""
+	}
+	s := fmt.Sprintf("%d 项", len(tab.Entries.Get()))
+	if n := len(tab.Selected.Keys()); n > 0 {
+		s += fmt.Sprintf(" · 已选 %d 项", n)
+	}
+	return s
+}
+
+func shellDownloadAmount(d *app.DownloadState) string {
+	written := app.FormatSize(d.Written, false)
+	if d.UnknownTotal || d.Total <= 0 {
+		return written + " / 未知大小"
+	}
+	return written + " / " + app.FormatSize(d.Total, false)
+}
+
+// shellEllipsizeMiddle shortens a long file name while keeping both the
+// beginning and the extension visible. The full name is still available as
+// the tooltip.
+func shellEllipsizeMiddle(text string, maxRunes int) string {
+	runes := []rune(text)
+	if len(runes) <= maxRunes || maxRunes < 3 {
+		return text
+	}
+	head := (maxRunes - 1) / 2
+	tail := maxRunes - 1 - head
+	return string(runes[:head]) + "…" + string(runes[len(runes)-tail:])
+}
+
+func shellDownloadProgress(d *app.DownloadState) float64 {
+	if d.UnknownTotal {
+		return -1
+	}
+	if d.Total <= 0 {
+		if d.Written > 0 {
+			return 1
+		}
+		return 0
+	}
+	ratio := float64(d.Written) / float64(d.Total)
+	if ratio < 0 {
+		return 0
+	}
+	if ratio > 1 {
+		return 1
+	}
+	return ratio
+}
