@@ -60,8 +60,9 @@ type TextResult struct {
 // 偏移 TextLimit 处是否还有字节，以决定 Truncated。其它读取错误原样返回。
 //
 // 二进制嗅探只看开头最多 TextSniffBytes 字节；判定为二进制时立即返回
-// Binary=true 且 Text 为空，不再继续读取。文本中的非法 UTF-8 字节序列会被
-// 替换为 U+FFFD，合法内容原样返回。
+// Binary=true 且 Text 为空，不再继续读取。先按嗅探上限读取，确认是文本后
+// 才分配并读取完整的内容缓冲。文本中的非法 UTF-8 字节序列会被替换为 U+FFFD，
+// 合法内容原样返回。
 func ReadText(r io.ReaderAt, size int64) (TextResult, error) {
 	if size == 0 {
 		return TextResult{Empty: true}, nil
@@ -80,32 +81,36 @@ func ReadText(r io.ReaderAt, size int64) (TextResult, error) {
 		sniffWant = TextSniffBytes
 	}
 
-	content := make([]byte, 0, int(contentLimit))
-	first, err := readAtPrefix(r, 0, int(sniffWant))
+	buf := make([]byte, int(sniffWant))
+	n, err := readAtInto(r, 0, buf)
 	if err != nil {
 		return TextResult{}, err
 	}
-	content = append(content, first...)
-	if len(content) == 0 {
+	buf = buf[:n]
+	if n == 0 {
 		return TextResult{Empty: true}, nil
 	}
-	if LooksBinary(first) {
-		return TextResult{Binary: true, BytesRead: int64(len(first))}, nil
+	if LooksBinary(buf) {
+		return TextResult{Binary: true, BytesRead: int64(n)}, nil
 	}
 
-	// 首段未读满说明已经碰到 EOF，不可能还有后续内容。
-	if int64(len(first)) == sniffWant && contentLimit > sniffWant {
-		rest, err := readAtPrefix(r, int64(len(content)), int(contentLimit)-len(content))
+	// 首段未读满说明已经碰到 EOF，不可能还有后续内容。只有确认是文本后
+	// 才分配最终大小的内容缓冲，并把已读前缀与后续内容放在同一个切片里，
+	// 以便跨段边界的 UTF-8 序列和替换规则与整段读取完全一致。
+	if int64(n) == sniffWant && contentLimit > sniffWant {
+		content := make([]byte, int(contentLimit))
+		copy(content, buf)
+		rest, err := readAtInto(r, int64(n), content[n:])
 		if err != nil {
 			return TextResult{}, err
 		}
-		content = append(content, rest...)
+		buf = content[:n+rest]
 	}
 
 	// 已知大小超过上限时直接标记截断；大小未知时，只有读满上限后才额外
 	// 探测第 TextLimit+1 个字节是否存在。
 	truncated := knownSize && size > TextLimit
-	if !knownSize && int64(len(content)) == TextLimit {
+	if !knownSize && int64(len(buf)) == TextLimit {
 		var one [1]byte
 		n, err := r.ReadAt(one[:], TextLimit)
 		if err != nil && err != io.EOF {
@@ -114,28 +119,27 @@ func ReadText(r io.ReaderAt, size int64) (TextResult, error) {
 		truncated = n > 0
 	}
 
-	text := string(bytes.ToValidUTF8(content, []byte("\uFFFD")))
+	bytesRead := int64(len(buf))
+	if !utf8.Valid(buf) {
+		buf = bytes.ToValidUTF8(buf, []byte("\uFFFD"))
+	}
 	return TextResult{
-		Text:      text,
+		Text:      string(buf),
 		Truncated: truncated,
 		Binary:    false,
-		BytesRead: int64(len(content)),
+		BytesRead: bytesRead,
 	}, nil
 }
 
-// readAtPrefix 从 offset 起最多读取 length 字节。只有正常 EOF 导致的短读会被
-// 当作内容结束；其它错误不经包装地返回给调用方。分块读取只用于兼容合法但
-// 偏短的 ReaderAt 实现，正常情况下一次调用即可填满。
-func readAtPrefix(r io.ReaderAt, offset int64, length int) ([]byte, error) {
-	if length <= 0 {
-		return nil, nil
-	}
-	buf := make([]byte, length)
+// readAtInto 从 offset 起最多读取 len(dst) 字节到 dst，返回实际读到的字节数。
+// 只有正常 EOF 导致的短读会被当作内容结束；其它错误不经包装地返回给调用方。
+// 分块读取只用于兼容合法但偏短的 ReaderAt 实现，正常情况下一次调用即可填满。
+func readAtInto(r io.ReaderAt, offset int64, dst []byte) (int, error) {
 	filled := 0
-	for filled < length {
-		n, err := r.ReadAt(buf[filled:], offset+int64(filled))
-		if n < 0 || n > length-filled {
-			return nil, errors.New("preview: invalid byte count from io.ReaderAt")
+	for filled < len(dst) {
+		n, err := r.ReadAt(dst[filled:], offset+int64(filled))
+		if n < 0 || n > len(dst)-filled {
+			return 0, errors.New("preview: invalid byte count from io.ReaderAt")
 		}
 		filled += n
 		if err != nil {
@@ -143,13 +147,13 @@ func readAtPrefix(r io.ReaderAt, offset int64, length int) ([]byte, error) {
 			// stop. A classified remote error may wrap io.EOF internally; it
 			// must be propagated rather than mistaken for EOF and truncated.
 			if err == io.EOF {
-				return buf[:filled], nil
+				return filled, nil
 			}
-			return nil, err
+			return 0, err
 		}
 		if n == 0 {
-			return nil, io.ErrNoProgress
+			return 0, io.ErrNoProgress
 		}
 	}
-	return buf, nil
+	return filled, nil
 }
