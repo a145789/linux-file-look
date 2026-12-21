@@ -113,6 +113,27 @@ func TestKnownBinaryExtras(t *testing.T) {
 	}
 }
 
+func TestAmbiguousVideoExtensions(t *testing.T) {
+	for _, candidate := range []string{"app.ts", "src/types.ts", "APP.TS", "app.Ts"} {
+		if !IsAmbiguousVideoExt(candidate) {
+			t.Errorf("IsAmbiguousVideoExt(%q) = false, want true", candidate)
+		}
+		if !IsVideoExt(candidate) || Classify(candidate) != KindVideo {
+			t.Errorf("%q must remain a video extension (content preflight happens in app)", candidate)
+		}
+	}
+	for _, candidate := range []string{"clip.m2ts", "app.tsx", "app.js", "README", ".ts", "dir/.ts"} {
+		if IsAmbiguousVideoExt(candidate) {
+			t.Errorf("IsAmbiguousVideoExt(%q) = true, want false", candidate)
+		}
+	}
+	for ext := range ambiguousVideoExts {
+		if _, ok := videoExts[ext]; !ok {
+			t.Errorf("ambiguous video extension %q is not listed in videoExts", ext)
+		}
+	}
+}
+
 func TestExtensionSetsAreDisjoint(t *testing.T) {
 	for ext := range imageExts {
 		if _, ok := knownBinaryExts[ext]; ok {

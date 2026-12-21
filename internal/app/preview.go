@@ -69,6 +69,7 @@ type Viewer struct {
 	order    int
 	entry    remote.Entry
 	ordinary bool
+	kind     preview.Kind
 	Preview  *ui.Signal[*PreviewModel]
 
 	gen    uint64
@@ -83,6 +84,11 @@ type Viewer struct {
 // path and displayed name are the link's.
 func (v *Viewer) Entry() remote.Entry { return v.entry }
 
+// Kind returns the viewer's resolved preview kind. For an ambiguous video
+// extension such as .ts this is the content preflight verdict (text or video),
+// not the extension-only guess, so window sizing and Retry stay consistent.
+func (v *Viewer) Kind() preview.Kind { return v.kind }
+
 // CanDownload reports whether this viewer may download its file.
 func (v *Viewer) CanDownload() bool { return v.ordinary }
 
@@ -96,12 +102,14 @@ func (a *App) SetViewerHooks(opened func(v *Viewer, created bool), closed func(v
 }
 
 // OpenViewer is the direct entry point for opening a preview. An already open
-// viewer is focused and returned immediately; image and video candidates open
-// a viewer synchronously. Text candidates are sniffed first on a background
-// read, so for them OpenViewer returns nil until the viewer is created and
-// announced through the viewer-opened hook. Known-binary or sniffed-binary
-// files never create a viewer; they publish an informational Notice instead.
-// It returns nil while disconnected or after Shutdown.
+// viewer is focused and returned immediately; image and non-ambiguous video
+// candidates open a viewer synchronously. Text candidates and ambiguous video
+// extensions such as .ts are preflighted on a background read first, so for
+// them OpenViewer returns nil until the viewer is created and announced
+// through the viewer-opened hook. Known-binary or sniffed-binary files never
+// create a text viewer; they publish an informational Notice instead, while a
+// binary .ts candidate opens a video viewer. It returns nil while disconnected
+// or after Shutdown.
 func (a *App) OpenViewer(entry remote.Entry) *Viewer {
 	v, _ := a.requestPreview(entry, isOrdinaryFile(entry), "", nil, nil)
 	return v
@@ -119,9 +127,15 @@ func (a *App) focusViewer(existing *Viewer) *Viewer {
 }
 
 // createViewer registers a fresh idle viewer without starting a read or
-// announcing a window. Callers fill its preview first and then call the
-// viewer-opened hook.
+// announcing a window. Its kind is the extension-based classification; use
+// createViewerWithKind when a content preflight has resolved the kind.
 func (a *App) createViewer(entry remote.Entry, ordinary bool) *Viewer {
+	return a.createViewerWithKind(entry, ordinary, preview.Classify(entry.Name))
+}
+
+// createViewerWithKind registers a fresh idle viewer with an explicit kind.
+// Callers fill its preview first and then call the viewer-opened hook.
+func (a *App) createViewerWithKind(entry remote.Entry, ordinary bool, kind preview.Kind) *Viewer {
 	a.viewerSeq++
 	v := &Viewer{
 		app:      a,
@@ -129,6 +143,7 @@ func (a *App) createViewer(entry remote.Entry, ordinary bool) *Viewer {
 		order:    a.viewerSeq,
 		entry:    entry,
 		ordinary: ordinary,
+		kind:     kind,
 		Preview:  ui.NewSignal(idlePreview()),
 	}
 	a.viewers[v.ID] = v
@@ -137,8 +152,8 @@ func (a *App) createViewer(entry remote.Entry, ordinary bool) *Viewer {
 }
 
 // openImmediateViewer creates and announces a viewer for a type that needs no
-// content preflight (image or video). Text viewers are materialized from a
-// completed preflight instead.
+// content preflight (image or non-ambiguous video). Text viewers are
+// materialized from a completed preflight instead.
 func (a *App) openImmediateViewer(entry remote.Entry, ordinary bool) *Viewer {
 	v := a.createViewer(entry, ordinary)
 	v.reload(false)
@@ -251,7 +266,7 @@ func (v *Viewer) reload(announce bool) {
 		if announce {
 			m := previewBase(v.entry, v.ordinary)
 			m.Phase = PreviewError
-			m.Kind = previewKindOf(preview.Classify(v.entry.Name))
+			m.Kind = previewKindOf(v.kind)
 			m.Message = "当前未连接，无法预览。"
 			m.CanRetry = true
 			v.Preview.Set(&m)
@@ -276,29 +291,11 @@ func (v *Viewer) reload(announce bool) {
 	entry := v.entry
 	ordinary := v.ordinary
 	base := previewBase(entry, ordinary)
-	kind := preview.Classify(entry.Name)
+	kind := v.kind
 
 	switch kind {
 	case preview.KindVideo:
-		token, err := a.stream.Activate(fs, entry.Path, entry.Size)
-		if err != nil {
-			m := base
-			m.Phase = PreviewError
-			m.Kind = PreviewVideo
-			m.Message = "无法开始播放此视频。"
-			m.CanRetry = true
-			v.Preview.Set(&m)
-			a.logf("viewer video activate failed id=%s path=%q err=%v", v.ID, entry.Path, err)
-			return
-		}
-		v.token = token.ID
-		m := base
-		m.Phase = PreviewReady
-		m.Kind = PreviewVideo
-		m.VideoURL = token.URL
-		m.Token = token.ID
-		v.Preview.Set(&m)
-		a.logf("viewer video ready id=%s path=%q size=%d", v.ID, entry.Path, entry.Size)
+		v.startVideo(fs)
 		return
 
 	case preview.KindOther:
@@ -345,6 +342,34 @@ func (v *Viewer) reload(announce bool) {
 			v.finish(kind, result, err)
 		})
 	}()
+}
+
+// startVideo registers a stream token for this viewer and publishes the ready
+// video state. It serves both viewers resolved to video by extension and .ts
+// candidates whose content preflight found binary data.
+func (v *Viewer) startVideo(fs remote.FS) {
+	a := v.app
+	entry := v.entry
+	base := previewBase(entry, v.ordinary)
+	token, err := a.stream.Activate(fs, entry.Path, entry.Size)
+	if err != nil {
+		m := base
+		m.Phase = PreviewError
+		m.Kind = PreviewVideo
+		m.Message = "无法开始播放此视频。"
+		m.CanRetry = true
+		v.Preview.Set(&m)
+		a.logf("viewer video activate failed id=%s path=%q err=%v", v.ID, entry.Path, err)
+		return
+	}
+	v.token = token.ID
+	m := base
+	m.Phase = PreviewReady
+	m.Kind = PreviewVideo
+	m.VideoURL = token.URL
+	m.Token = token.ID
+	v.Preview.Set(&m)
+	a.logf("viewer video ready id=%s path=%q size=%d", v.ID, entry.Path, entry.Size)
 }
 
 // previewTaskSlots bounds how many preview reads, Markdown parses and image
@@ -587,6 +612,16 @@ func (v *Viewer) finish(kind preview.Kind, result *previewTaskResult, err error)
 
 	text := result.text
 	if text.Binary {
+		if preview.IsAmbiguousVideoExt(entry.Name) {
+			// A .ts candidate whose content is binary is an MPEG-TS video.
+			// The first open resolves this in the probe; this promotion also
+			// covers a text viewer whose Retry read found binary content.
+			if fs := a.sessionFS; fs != nil && a.Phase.Peek() == PhaseConnected {
+				v.kind = preview.KindVideo
+				v.startVideo(fs)
+				return
+			}
+		}
 		m := base
 		m.Phase = PreviewUnsupported
 		m.Kind = PreviewOther

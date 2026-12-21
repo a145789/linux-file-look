@@ -35,6 +35,14 @@ var videoExts = map[string]struct{}{
 	".m2ts": {},
 }
 
+// ambiguousVideoExts 列出既可能是视频、也可能是同名文本源码的扩展名。
+// 它们仍属于视频扩展名（IsVideoExt / Classify 返回 KindVideo），但预览前
+// 必须先嗅探内容：文本走文本查看窗，二进制才按视频播放。目前只有 .ts：
+// 既是 MPEG-TS 视频，也是 TypeScript 源码。
+var ambiguousVideoExts = map[string]struct{}{
+	".ts": {},
+}
+
 // markdownExts 列出按 Markdown 渲染预览的文本扩展名。它们仍然是文本候选，
 // 读取时照常做二进制嗅探并受 TextLimit 截断限制。
 var markdownExts = map[string]struct{}{
@@ -236,6 +244,12 @@ func IsImageExt(name string) bool {
 // IsVideoExt 报告文件名是否以受支持的视频扩展名结尾（不区分大小写）。
 func IsVideoExt(name string) bool {
 	return hasExt(name, videoExts)
+}
+
+// IsAmbiguousVideoExt 报告文件名是否以需要内容嗅探才能区分视频与文本的
+// 扩展名结尾（目前仅 .ts，不区分大小写）。
+func IsAmbiguousVideoExt(name string) bool {
+	return hasExt(name, ambiguousVideoExts)
 }
 
 // IsMarkdown 报告文件名是否以受支持的 Markdown 扩展名结尾（不区分大小写）。

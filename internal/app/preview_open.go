@@ -55,7 +55,8 @@ type previewBatch struct {
 // emits one informational notice after all probes settle, naming how many were
 // skipped; when every candidate is unsupported no window is opened. The
 // returned slice holds viewers that were available synchronously (already
-// open, image or video); text viewers arrive later through the hook.
+// open, image or non-ambiguous video); text and ambiguous .ts viewers arrive
+// later through the hook.
 func (a *App) OpenPreviewEntries(entries []remote.Entry) []*Viewer {
 	return a.openPreviewEntries(nil, entries)
 }
@@ -105,8 +106,10 @@ func (a *App) openPreviewEntries(tab *BrowserTab, entries []remote.Entry) []*Vie
 
 // requestPreview is the single policy shared by OpenViewer, tab activation and
 // OpenPreviewEntries. It returns a viewer synchronously only when one already
-// exists or the candidate needs no content preflight (image/video). A text
-// candidate returns nil and a listener while its probe runs.
+// exists or the candidate needs no content preflight (image, or non-ambiguous
+// video). Text candidates and ambiguous video extensions such as .ts return
+// nil and a listener while their probe runs; a binary .ts probe resolves to a
+// video viewer.
 func (a *App) requestPreview(entry remote.Entry, ordinary bool, target string, owner *BrowserTab, batch *previewBatch) (*Viewer, *previewListener) {
 	if a.closed || a.Phase.Peek() != PhaseConnected || entry.Path == "" {
 		return nil, nil
@@ -131,6 +134,11 @@ func (a *App) requestPreview(entry remote.Entry, ordinary bool, target string, o
 		}
 		return nil, nil
 	case preview.KindImage, preview.KindVideo:
+		// .ts may be an MPEG-TS video or TypeScript source: sniff the content
+		// through the text preflight before deciding which viewer to open.
+		if kind == preview.KindVideo && preview.IsAmbiguousVideoExt(entry.Name) {
+			break
+		}
 		v := a.openImmediateViewer(entry, ordinary)
 		if batch != nil {
 			batch.opened++
@@ -231,6 +239,19 @@ func (a *App) resolvePreviewProbe(probe *previewProbe, gen uint64, result *previ
 		}
 		listener.active = false
 		if binary {
+			if preview.IsAmbiguousVideoExt(probe.entry.Name) {
+				// Binary .ts content is an MPEG-TS video: open the video viewer
+				// from the already-completed preflight verdict.
+				v := a.materializeVideoViewer(probe)
+				if listener.batch != nil {
+					listener.batch.pending--
+					if v != nil {
+						listener.batch.opened++
+					}
+					a.maybeFinishPreviewBatch(listener.batch)
+				}
+				continue
+			}
 			if listener.batch != nil {
 				listener.batch.pending--
 				listener.batch.skipped++
@@ -260,8 +281,24 @@ func (a *App) materializeProbeViewer(probe *previewProbe, result *previewTaskRes
 	if existing := a.viewerByPath[probe.entry.Path]; existing != nil && !existing.closed {
 		return a.focusViewer(existing)
 	}
-	v := a.createViewer(probe.entry, probe.ordinary)
+	v := a.createViewerWithKind(probe.entry, probe.ordinary, probe.kind)
 	v.finish(probe.kind, result, err)
+	if hook := a.viewerOpened; hook != nil {
+		hook(v, true)
+	}
+	return v
+}
+
+// materializeVideoViewer opens (or focuses) the video viewer for an ambiguous
+// video extension whose preflight read found binary content. The probe has
+// already resolved the kind, so no second text read is made; the video stream
+// opens the remote file only when the player requests ranges.
+func (a *App) materializeVideoViewer(probe *previewProbe) *Viewer {
+	if existing := a.viewerByPath[probe.entry.Path]; existing != nil && !existing.closed {
+		return a.focusViewer(existing)
+	}
+	v := a.createViewerWithKind(probe.entry, probe.ordinary, preview.KindVideo)
+	v.reload(false)
 	if hook := a.viewerOpened; hook != nil {
 		hook(v, true)
 	}

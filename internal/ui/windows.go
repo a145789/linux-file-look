@@ -357,7 +357,7 @@ func (m *windowManager) onViewerOpened(v *app.Viewer, created bool) {
 		m.mu.Unlock()
 		return
 	}
-	kind := preview.Classify(v.Entry().Name)
+	kind := v.Kind()
 	width, height := 860, 700
 	switch kind {
 	case preview.KindVideo:
