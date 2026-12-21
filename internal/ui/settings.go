@@ -311,7 +311,7 @@ func (u *settingsUI) helperSection() {
 			})
 			mgo.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 				mgo.Text("图片缩略图 helper").Style(s.FontSize(15), s.FontWeight(s.Semibold))
-				mgo.Text("关闭时列表图片显示原图标；启用后默认展示当前可见图片的缩略图。").Style(
+				mgo.Text("关闭时列表和大图标视图里的图片显示原图标；启用后默认展示当前可见图片的缩略图。").Style(
 					s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45),
 				)
 			})
@@ -321,7 +321,7 @@ func (u *settingsUI) helperSection() {
 				Style(s.NoShrink(true))
 		})
 		mgo.Show(func() bool { return u.a.Phase.Get() != app.PhaseConnected }, func() {
-			mgo.Text("连接 Linux 主机后可启用。未启用时，列表中的图片保持原文件图标。").Style(
+			mgo.Text("连接 Linux 主机后可启用。未启用时，图片保持原文件图标。").Style(
 				s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45),
 			)
 		})
@@ -351,7 +351,7 @@ func (u *settingsUI) helperSection() {
 					mgo.Icon(icoShield).Style(s.FontSize(17), s.TextColor(s.Palette.Accent), s.NoShrink(true))
 					mgo.Text("确认启用可选缩略图 helper？").Style(s.FontWeight(s.Semibold))
 				})
-				mgo.Text("我了解：应用将向此远端账号上传并执行固定程序，读取列表中可见的图片以生成小缩略图，并在该账号私有目录写入缩略图缓存。仅在此连接上保存启用偏好；helper 构建变化后会再次询问。").Style(
+				mgo.Text("我了解：应用将向此远端账号上传并执行固定程序，读取当前视图中可见的图片以生成缩略图，并在该账号私有目录写入缩略图缓存。仅在此连接上保存启用偏好；helper 构建变化后会再次询问。").Style(
 					s.FontSize(12.5), s.LineHeight(1.55),
 				)
 				mgo.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {

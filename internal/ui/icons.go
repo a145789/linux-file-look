@@ -37,6 +37,8 @@ var (
 	icoPanelRight     = lineIcon(`<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M14.5 4v16"/><path d="M17.6 8h1"/><path d="M17.6 11h1"/>`)
 	icoDownload       = lineIcon(`<path d="M12 4v11"/><path d="M7.5 10.5L12 15l4.5-4.5"/><path d="M4.5 19.5h15"/>`)
 	icoUpload         = lineIcon(`<path d="M12 15V4"/><path d="M7.5 8.5L12 4l4.5 4.5"/><path d="M4.5 19.5h15"/>`)
+	icoListView       = lineIcon(`<path d="M8.5 6h12"/><path d="M8.5 12h12"/><path d="M8.5 18h12"/><circle cx="4.5" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1" fill="currentColor" stroke="none"/>`)
+	icoGridView       = lineIcon(`<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>`)
 	icoPlug           = lineIcon(`<path d="M9 3v4"/><path d="M15 3v4"/><path d="M7 7h10v3.5a5 5 0 0 1-10 0z"/><path d="M12 15.5V21"/>`)
 	icoPower          = lineIcon(`<path d="M12 3v9"/><path d="M6.2 6.8a8 8 0 1 0 11.6 0"/>`)
 	icoPlus           = lineIcon(`<path d="M12 5v14"/><path d="M5 12h14"/>`)

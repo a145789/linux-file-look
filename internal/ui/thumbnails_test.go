@@ -260,7 +260,7 @@ func TestShellThumbnailOptInConsentDialogAndDisable(t *testing.T) {
 	if err := tt.Click("启用缩略图 helper"); err != nil {
 		t.Fatalf("toggle helper on: %v", err)
 	}
-	if !tt.HasText("应用将向此远端账号上传并执行固定程序，读取列表中可见的图片以生成小缩略图，并在该账号私有目录写入缩略图缓存") {
+	if !tt.HasText("应用将向此远端账号上传并执行固定程序，读取当前视图中可见的图片以生成缩略图，并在该账号私有目录写入缩略图缓存") {
 		t.Fatalf("consent text missing; texts=%q", tt.Texts())
 	}
 	if tt.Checked("启用缩略图 helper") {

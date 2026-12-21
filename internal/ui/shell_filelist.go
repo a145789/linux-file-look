@@ -16,6 +16,7 @@ import (
 type shellListState struct {
 	phase app.Phase
 	nav   app.NavPhase
+	view  app.BrowserViewMode
 	empty bool
 	retry bool
 }
@@ -44,6 +45,7 @@ func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dropOv
 	pane.Children(func() {
 		mgo.DynamicOn(func() shellListState {
 			st := shellListState{phase: a.Phase.Get()}
+			st.view = tab.ViewMode.Get()
 			switch st.phase {
 			case app.PhaseConnected:
 				st.nav = tab.NavPhase.Get()
@@ -67,6 +69,8 @@ func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dropOv
 				case app.NavReady:
 					if st.empty {
 						shellEmptyFolderPane()
+					} else if st.view == app.ViewLargeIcons {
+						shellFileGrid(a, tab, connUI, dragCtl)
 					} else {
 						shellFileTable(a, tab, connUI, dragCtl)
 					}

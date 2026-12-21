@@ -14,6 +14,12 @@ var (
 		s.Background(s.Transparent), s.BorderWidth(0),
 		s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
 	)
+	styleViewModeButton = s.Of(
+		s.Width(28), s.Height(28), s.Padding(0), s.Gap(0), s.Shrink(0),
+		s.Align(s.Center), s.Justify(s.Center), s.Radius(6),
+		s.Background(s.Transparent), s.BorderWidth(0),
+		s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
+	)
 	styleCommandButton = s.Of(
 		s.Height(32), s.Padding(0, 10), s.Gap(6), s.Shrink(0),
 		s.Align(s.Center), s.Justify(s.Center), s.Radius(6),
@@ -77,6 +83,23 @@ func toolbarToggleButton(icon *mgo.SVG, label, tip string, checked func() bool, 
 		})).Children(func() {
 		mgo.Icon(icon).Style(s.FontSize(16), s.NoShrink(true))
 		mgo.Text(label).Style(s.NoWrap(true), s.FontWeight(s.Medium))
+	})
+}
+
+// viewModeButton is one icon in the two-way list/large-icon view switch.
+// The active mode is carried by the button's checked state and accent tint.
+func viewModeButton(icon *mgo.SVG, label, tip string, checked func() bool, click func()) mgo.Element {
+	return mgo.Button("").Label(label).Tooltip(tip).Checked(checked).OnClick(click).
+		Style(styleViewModeButton, s.Dynamic(func() s.Attr {
+			if checked() {
+				return s.Of(
+					s.Background(colAccentSoft), s.TextColor(s.Palette.Accent),
+					s.Hover(s.Background(colAccentSoftHover)), s.Pressed(s.Background(colAccentSoftPress)),
+				)
+			}
+			return s.Attr{}
+		})).Children(func() {
+		mgo.Icon(icon).Style(s.FontSize(16), s.NoShrink(true))
 	})
 }
 

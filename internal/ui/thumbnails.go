@@ -13,8 +13,16 @@ import (
 // the helper is disabled, the original 19 DIP icon remains in the same slot
 // so row height, alignment and columns do not change.
 func fileVisualForCell(a *app.App, tab *app.BrowserTab, e remote.Entry) {
+	fileVisualForSlot(a, tab, e, 22, 19, 4, false)
+}
+
+// fileVisualForSlot renders either the prepared thumbnail or the original
+// flat file/folder icon inside a fixed square slot. framed adds the subtle
+// card edge used by the large-icon grid; the 22 DIP list slot keeps its
+// original unframed look.
+func fileVisualForSlot(a *app.App, tab *app.BrowserTab, e remote.Entry, slotSize, iconSize, radius float32, framed bool) {
 	if !app.IsThumbnailEntry(e) {
-		fileVisual(e.Name, e.IsDir, e.IsSymlink, 19)
+		fileVisual(e.Name, e.IsDir, e.IsSymlink, iconSize)
 		return
 	}
 	token := a.ThumbnailRowVisible(tab, e)
@@ -24,19 +32,23 @@ func fileVisualForCell(a *app.App, tab *app.BrowserTab, e remote.Entry) {
 		return a.ThumbnailFor(tab, e)
 	}, func(v app.ThumbnailView) {
 		if v.Bitmap != nil {
-			mgo.Box().Style(
-				s.Width(22), s.Height(22), s.NoShrink(true), s.Radius(4),
+			attrs := []s.Attr{
+				s.Width(slotSize), s.Height(slotSize), s.NoShrink(true), s.Radius(radius),
 				s.Background(colThumbSlotBg), s.Align(s.Center), s.Justify(s.Center),
 				s.Overflow(s.Clip),
-			).AccessHidden(true).Children(func() {
-				mgo.Image(v.Bitmap).Fit(mgo.Contain).Style(s.Width(22), s.Height(22))
+			}
+			if framed {
+				attrs = append(attrs, s.BorderWidth(1), s.BorderColor(colDivider))
+			}
+			mgo.Box().Style(attrs...).AccessHidden(true).Children(func() {
+				mgo.Image(v.Bitmap).Fit(mgo.Contain).Style(s.Width(slotSize), s.Height(slotSize))
 			})
 			return
 		}
 		mgo.Box().Style(
-			s.Width(22), s.Height(22), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center),
+			s.Width(slotSize), s.Height(slotSize), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center),
 		).AccessHidden(true).Children(func() {
-			fileVisual(e.Name, e.IsDir, e.IsSymlink, 19)
+			fileVisual(e.Name, e.IsDir, e.IsSymlink, iconSize)
 		})
 	})
 }

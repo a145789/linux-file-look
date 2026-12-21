@@ -42,6 +42,7 @@ func TestDuplicateTabCopiesSnapshotAndStaysIndependent(t *testing.T) {
 	source.SyncSelection([]string{notePath})
 	customSort := ui.SortOrder{Column: "size", Descending: true}
 	source.SortOrder.Set(customSort)
+	source.ViewMode.Set(ViewLargeIcons)
 	listsBefore := len(f.fsys.listCallSnapshot())
 
 	clone := a.DuplicateTab(source)
@@ -73,6 +74,9 @@ func TestDuplicateTabCopiesSnapshotAndStaysIndependent(t *testing.T) {
 	if !clone.CanBack.Peek() || !clone.CanForward.Peek() || clone.SortOrder.Peek() != customSort {
 		t.Fatalf("duplicate history flags/sort = %v/%v/%+v, want copied state", clone.CanBack.Peek(), clone.CanForward.Peek(), clone.SortOrder.Peek())
 	}
+	if got := clone.ViewMode.Peek(); got != ViewLargeIcons {
+		t.Fatalf("duplicate view mode = %v, want large icons inherited from source", got)
+	}
 	if got := clone.Selected.PeekKeys(); !reflect.DeepEqual(got, []string{notePath}) {
 		t.Fatalf("duplicate selection = %v, want [%s]", got, notePath)
 	}
@@ -89,6 +93,7 @@ func TestDuplicateTabCopiesSnapshotAndStaysIndependent(t *testing.T) {
 	clone.Selected.Replace(otherPath)
 	clone.SyncSelection([]string{otherPath})
 	clone.SortOrder.Set(DefaultSortOrder())
+	clone.ViewMode.Set(ViewList)
 	clone.NavigateTo(f.etc)
 	f.env.waitTabReady("duplicate navigated to etc", clone, f.etc)
 	if source.CurrentPath.Peek() != f.docs || source.NavPhase.Peek() != NavReady {
@@ -97,8 +102,8 @@ func TestDuplicateTabCopiesSnapshotAndStaysIndependent(t *testing.T) {
 	if !reflect.DeepEqual(source.back, []string{f.home}) || !reflect.DeepEqual(source.forward, []string{f.sub}) {
 		t.Fatalf("navigating duplicate changed source history: back=%v forward=%v", source.back, source.forward)
 	}
-	if got := source.Selected.PeekKeys(); !reflect.DeepEqual(got, []string{notePath}) || source.SortOrder.Peek() != customSort {
-		t.Fatalf("changing duplicate leaked into source selection/sort: %v / %+v", got, source.SortOrder.Peek())
+	if got := source.Selected.PeekKeys(); !reflect.DeepEqual(got, []string{notePath}) || source.SortOrder.Peek() != customSort || source.ViewMode.Peek() != ViewLargeIcons {
+		t.Fatalf("changing duplicate leaked into source selection/sort/view: %v / %+v / %v", got, source.SortOrder.Peek(), source.ViewMode.Peek())
 	}
 	if !reflect.DeepEqual(clone.back, []string{f.home, f.docs}) || clone.CanForward.Peek() {
 		t.Fatalf("duplicate did not navigate from its copied history: back=%v canForward=%v", clone.back, clone.CanForward.Peek())

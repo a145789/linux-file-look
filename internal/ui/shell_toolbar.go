@@ -178,6 +178,22 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 				func() { a.SetShowHidden(!a.ShowHidden.Peek()) })
 			toolbarCommandButton(icoDownload, "下载", "下载当前选中的单个文件到本地",
 				func() bool { return !tab.CanDownload() }, func() { startDownloadDialogForTab(a, tab) })
+			mgo.Box().Style(
+				s.Width(1), s.Height(20), s.NoShrink(true), s.Margin(0, 3), s.Background(colDivider),
+			).AccessHidden(true)
+			mgo.Row().Label("文件视图").Tooltip("切换列表与大图标视图").
+				Style(
+					s.Height(32), s.Padding(2), s.Gap(2), s.NoShrink(true),
+					s.Align(s.Center), s.Background(colInputBg),
+					s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(8),
+				).Children(func() {
+				viewModeButton(icoListView, "列表视图", "列表视图：显示名称、修改时间、类型和大小",
+					func() bool { return tab.ViewMode.Get() == app.ViewList },
+					func() { tab.ViewMode.Set(app.ViewList) })
+				viewModeButton(icoGridView, "大图标视图", "大图标视图：以大缩略图展示文件",
+					func() bool { return tab.ViewMode.Get() == app.ViewLargeIcons },
+					func() { tab.ViewMode.Set(app.ViewLargeIcons) })
+			})
 		})
 
 		// Inline error under the command bar: the input stays mounted with its text.

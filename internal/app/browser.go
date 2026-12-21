@@ -41,6 +41,20 @@ func equalTabLists(a, b []*BrowserTab) bool {
 	return true
 }
 
+// BrowserViewMode selects how a tab lays out its current directory listing.
+// List is the detailed table; LargeIcons is the thumbnail-first grid.
+type BrowserViewMode uint8
+
+const (
+	ViewList BrowserViewMode = iota
+	ViewLargeIcons
+)
+
+// DefaultViewMode is the initial layout for a new tab.
+func DefaultViewMode() BrowserViewMode {
+	return ViewList
+}
+
 // BrowserTab owns the browsing state of one tab: its remote path, directory
 // listing, loading state, history, selection and sort order. Tabs can move
 // between windows without losing that state.
@@ -57,6 +71,7 @@ type BrowserTab struct {
 	CanBack     *ui.Signal[bool]
 	CanForward  *ui.Signal[bool]
 	SortOrder   *ui.Signal[ui.SortOrder]
+	ViewMode    *ui.Signal[BrowserViewMode]
 
 	// allEntries is the full read-only listing. Entries may share its backing
 	// array when FilterHidden keeps every entry, so neither slice may be
@@ -85,6 +100,7 @@ func newBrowserTab(a *App) *BrowserTab {
 		CanBack:     ui.NewSignal(false),
 		CanForward:  ui.NewSignal(false),
 		SortOrder:   ui.NewSignal(DefaultSortOrder()),
+		ViewMode:    ui.NewSignal(DefaultViewMode()),
 	}
 }
 
@@ -214,6 +230,7 @@ func cloneBrowserTab(a *App, source *BrowserTab, dest *BrowserWindow) (*BrowserT
 	clone := newBrowserTab(a)
 	clone.window = dest
 	clone.SortOrder.Set(source.SortOrder.Peek())
+	clone.ViewMode.Set(source.ViewMode.Peek())
 	clone.CurrentPath.Set(source.CurrentPath.Peek())
 	clone.lastPath = source.lastPath
 	clone.back = slices.Clone(source.back)

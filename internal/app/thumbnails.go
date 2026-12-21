@@ -818,7 +818,7 @@ func (a *App) DisableThumbnails() {
 		st.Enabled = false
 		st.Active = false
 		st.Starting = false
-		st.Message = "缩略图助手已关闭，列表恢复原文件图标。"
+		st.Message = "缩略图助手已关闭，已恢复原文件图标。"
 	})
 	a.logf("thumbnail helper disabled by user")
 }
