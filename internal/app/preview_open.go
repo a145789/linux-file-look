@@ -172,7 +172,7 @@ func (a *App) startPreviewProbe(entry remote.Entry, ordinary bool) *previewProbe
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		result, err := runPreviewTask(ctx, fs, entry, preview.KindText)
+		result, err := a.runPreviewTask(ctx, fs, entry, preview.KindText)
 		cancel()
 		a.dispatch(func() { a.resolvePreviewProbe(probe, gen, result, err) })
 	}()

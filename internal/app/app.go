@@ -278,6 +278,7 @@ type App struct {
 	viewerByPath   map[string]*Viewer
 	previewPending map[string]*previewProbe
 	previewBatches map[*previewBatch]struct{}
+	previewSlots   chan struct{}
 	viewerSeq      int
 	viewerOpened   func(v *Viewer, created bool)
 	viewerClosed   func(v *Viewer)
@@ -359,6 +360,7 @@ func New(opts Options) (*App, error) {
 	a.viewerByPath = make(map[string]*Viewer)
 	a.previewPending = make(map[string]*previewProbe)
 	a.previewBatches = make(map[*previewBatch]struct{})
+	a.previewSlots = make(chan struct{}, previewTaskSlots)
 	// Before the first connection, show the last used saved profile's pins so
 	// they are discoverable (the sidebar keeps them disabled until connected).
 	if id := cfg.LastConnectionID; id != "" {

@@ -321,7 +321,7 @@ func (v *Viewer) reload(announce bool) {
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		result, err := runPreviewTask(ctx, fs, entry, kind)
+		result, err := a.runPreviewTask(ctx, fs, entry, kind)
 		cancel()
 		a.dispatch(func() {
 			if a.closed || v.closed || gen != a.gen || req != v.req || a.Phase.Peek() != PhaseConnected {
@@ -333,7 +333,39 @@ func (v *Viewer) reload(announce bool) {
 	}()
 }
 
-func runPreviewTask(ctx context.Context, fs remote.FS, entry remote.Entry, kind preview.Kind) (*previewTaskResult, error) {
+// previewTaskSlots bounds how many preview reads, Markdown parses and image
+// decodes run at once across the app, so a multi-selection preview cannot
+// multiply the peak memory of one file by the number of selected files. The
+// slot is released when runPreviewTask returns, before the result is applied
+// on the UI thread, so background progress never depends on the UI dispatch
+// queue. Keep at least 2: a canceled read that has not returned yet may still
+// hold a slot while a retried or reopened viewer needs one.
+const previewTaskSlots = 2
+
+// acquirePreviewSlot reserves one bounded preview work slot. It returns
+// ok=false when ctx ends first, so work canceled while queued by a closed tab,
+// a superseded activation, disconnect or shutdown exits without starting I/O.
+// release must be called exactly once after a successful acquire.
+func (a *App) acquirePreviewSlot(ctx context.Context) (release func(), ok bool) {
+	select {
+	case a.previewSlots <- struct{}{}:
+		if ctx.Err() != nil {
+			<-a.previewSlots
+			return nil, false
+		}
+		return func() { <-a.previewSlots }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+func (a *App) runPreviewTask(ctx context.Context, fs remote.FS, entry remote.Entry, kind preview.Kind) (*previewTaskResult, error) {
+	release, ok := a.acquirePreviewSlot(ctx)
+	if !ok {
+		return nil, ctx.Err()
+	}
+	defer release()
+
 	reader, err := fs.Open(ctx, entry.Path)
 	if err != nil {
 		return nil, err
