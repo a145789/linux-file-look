@@ -392,13 +392,23 @@ func runPreviewTask(ctx context.Context, fs remote.FS, entry remote.Entry, kind 
 	return result, nil
 }
 
+// readAtFullChunk bounds how much of buf each ReadAt asks for. Large image
+// buffers are read in 4 MiB pieces so the per-call scratch owned by an
+// io.ReaderAt implementation (sftpfs allocates one the size of p for every
+// ReadAt) stays bounded by the chunk instead of the whole buffer.
+const readAtFullChunk = 4 << 20
+
 func readAtFull(ctx context.Context, r io.ReaderAt, buf []byte) error {
 	offset := int64(0)
 	for len(buf) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n, err := r.ReadAt(buf, offset)
+		chunk := buf
+		if len(chunk) > readAtFullChunk {
+			chunk = chunk[:readAtFullChunk]
+		}
+		n, err := r.ReadAt(chunk, offset)
 		if n > 0 {
 			offset += int64(n)
 			buf = buf[n:]
