@@ -84,9 +84,16 @@ func start() {
 	logPath := filepath.Join(logsDir, "app.log")
 	logFile, err = os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		log.Fatalf("open app log: %v", err)
+		// File logging is best-effort: a read-only or sandboxed profile must
+		// not prevent the browser window from appearing.
+		logFile = nil
+		log.Printf("open app log: %v (continuing without file logging)", err)
 	}
-	logger := log.New(logFile, "", log.LstdFlags|log.Lmicroseconds)
+	var logOut io.Writer = os.Stderr
+	if logFile != nil {
+		logOut = logFile
+	}
+	logger := log.New(logOut, "", log.LstdFlags|log.Lmicroseconds)
 	logger.Printf("starting %s %s", mygo.App.Name(), mygo.App.Version())
 
 	a, err := app.New(app.Options{
