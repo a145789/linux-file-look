@@ -27,21 +27,58 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - 单击只选择，不读取；双击 / Enter / 右键预览才打开查看窗。`requestPreview` 是所有入口（激活、`OpenViewer`、批量预览）共享的唯一策略。
 - 分类按最后一个扩展名（不区分大小写；仅有一个前导点的隐藏文件如 `.md` 不算有扩展名）：已知二进制集合 → `KindOther`；图片 `.jpg .jpeg .png .gif .webp .bmp`；视频 `.mp4 .m4v .mov .mkv .webm .avi .ts .m2ts`；其余为文本候选。Markdown 扩展名：`.md .markdown .mdown .mkd .mkdn`。
 - 文本候选先做单次后台预检（同一路径并发请求合并，不重读）：最多读前 `256 KiB`，先嗅探前 `8 KiB`；含 NUL 或非法 UTF-8 字节比例 >10% 判为二进制 → 丢弃结果、不建窗、不注册。单个激活只发定向 `NoticeInfo`「不支持预览此类型」；批量只计入跳过数。空文件与读取错误仍建可重试查看窗并复用预检结果。超过 256 KiB 明确提示截断。
+- **`ReadText` 单内容缓冲契约**（`internal/preview/text.go`）：先按嗅探上限（≤8 KiB）分配并读取；判为二进制立即返回（只付嗅探缓冲，256 KiB 带 NUL 样本约 8 KiB/op）；确认是文本且还有后续内容时，才按 `contentLimit` 一次分配精确大小的内容缓冲，拷入前缀并把余下内容读进同一缓冲（不再有 `first`/`rest` 临时切片）。`BytesRead` 必须在非法 UTF-8 修复前记录（替换为 `�` 可能扩长）；仅当 `!utf8.Valid(buf)` 才调用 `bytes.ToValidUTF8`，合法 UTF-8 跳过修复；最终 `string(buf)` 是普通转换。**不要**改用 `unsafe.String`，**不要**引入 `sync.Pool` 或额外的整份临时缓冲；短读/EOF/未知大小探测与 wrapped `io.EOF` 语义保持不变。
 - 多选批量预览：N 计所选普通文件（含已知二进制，不含目录 / 符号链接）；全部探测与打开结算后，仅当跳过数 K>0 时在发起标签当前浏览窗发一条汇总通知；标签关闭 / 断线 / 取消时不发通知、不建迟到查看窗。
-- 图片上限：远程大小 64 MiB、单边 16384 px、总像素约 1 亿（解码前用 `DecodeConfig` 拒绝超限声明）；GIF 只显示首帧；损坏 / 超限给错误说明与下载入口，不崩溃。
-- 文本 / 代码视图用 MyGo 只读 `ui/editor`（`ReadOnly`、`SoftWrap`、`LineNumbersOn`，关闭折叠 / 当前行 / 自动闭合 / 光标等编辑装饰）；行号由 gutter 绘制，不进入复制文本。语言识别入口是 `preview_language.go` 的 `previewSourceLanguage`：先用 `editor.LanguageForText`（文件名 / 扩展名 / shebang），识别不到再映射预览补充的名字（`.jsonl/.ndjson/.geojson→JSON`、`.es6→JavaScript`、`.phtml→PHP`、`.ru→Ruby`、额外 shell 启动文件、`Dockerfile.*`/`Containerfile.*`、`Makefile.*`、`cpanfile`、`bun` shebang→JavaScript 等；`.json5/.jsonc`、`.bashrc`、`.envrc` 已由 MyGo 内置识别），并使用 MyGo 没有的脚本/配置语言：PowerShell（`.ps1/.psm1/.psd1`，`pwsh/powershell`）、Windows 批处理（`.bat/.cmd`，自写逐行 tokenizer：`::`/`REM` 注释、`%var%`/`!var!`、标签、关键字、字符串）、Perl（`.pl/.pm`，`perl`）、AWK（`.awk`，`awk/gawk/mawk/nawk`）、dotenv（`.env`、`.env.*`、`*.env`）；均为纯着色定义，不执行也不改文本，MyGo 内置语言优先。预览主题在 MyGo 默认配色上给 `TokenVariable` 加深/浅色强调色（shell、PowerShell、批处理、Perl 的变量可见）。识别不到只显示行号。Markdown 非空且已解析时顶部显示「预览 / 源码」分段（默认预览；切换不重读、不改 `PreviewModel`；新模型 / 重试重置为预览；源码侧强制 Markdown）。
+- **图片解码上限不变**：远程大小 64 MiB、单边 16384 px、总像素 1 亿（解码前用 `DecodeConfig` 拒绝超限声明）；GIF 只显示首帧；损坏 / 超限给错误说明与下载入口，不崩溃。**显示位图另降采样**：`runPreviewTask` 在后台完成 `DecodeImage` 后调用 `DownscaleImage(img, preview.ImageDisplayMaxSide)`（`ImageDisplayMaxSide=4096`）：任一边 >4096 时按原宽高比用 `ApproxBiLinear` 缩到单边 ≤4096 的紧致、零原点、预乘 `*image.RGBA`（至少 1 px，不放大；两边都 ≤4096 时原样返回不复制），随后仍在后台 goroutine 内调用 `ui.NewBitmap(display)`；UI 线程 `finish` 只发布已准备好的 `*ui.Bitmap` 与原始尺寸，**不在 UI 线程做图片转换**。`PreviewModel.ImageWidth/ImageHeight` 始终是解码后的**原始**像素尺寸（头部显示原始尺寸），显示位图大小可更小。此优化只降长期常驻，**不保证瞬时峰值下降**（全尺寸解码图与缩小 RGBA 仍会短暂同时存活，且文件 `buf` 仍可达 64 MiB）；流式解码、`ReleasePixels`、动态视口重缩放与降低 1 亿像素上限均明确不做（见「内存优化」节）。
+- 文本 / 代码视图用 MyGo 只读 `ui/editor`（`ReadOnly`、`SoftWrap`、`LineNumbersOn`，关闭折叠 / 当前行 / 自动闭合 / 光标等编辑装饰）；行号由 gutter 绘制，不进入复制文本。语言识别入口是 `preview_language.go` 的 `previewSourceLanguage`：先用 `editor.LanguageForText`（文件名 / 扩展名 / shebang），识别不到再映射预览补充的名字（`.jsonl/.ndjson/.geojson→JSON`、`.es6→JavaScript`、`.phtml→PHP`、`.ru→Ruby`、额外 shell 启动文件、`Dockerfile.*`/`Containerfile.*`、`Makefile.*`、`cpanfile`、`bun` shebang→JavaScript 等；`.json5/.jsonc`、`.bashrc`、`.envrc` 已由 MyGo 内置识别），并使用 MyGo 没有的脚本/配置语言：PowerShell（`.ps1/.psm1/.psd1`，`pwsh/powershell`）、Windows 批处理（`.bat/.cmd`，自写逐行 tokenizer：`::`/`REM` 注释、`%var%`/`!var!`、标签、关键字、字符串）、Perl（`.pl/.pm`，`perl`）、AWK（`.awk`，`awk/gawk/mawk/nawk`）、dotenv（`.env`、`.env.*`、`*.env`）；均为纯着色定义，不执行也不改文本，MyGo 内置语言优先。预览主题在 MyGo 默认配色上给 `TokenVariable` 加深/浅色强调色（shell、PowerShell、批处理、Perl 的变量可见）。识别不到只显示行号。Markdown 非空且已解析时顶部显示「预览 / 源码」分段（默认预览；切换不重读、不改 `PreviewModel`；新模型 / 重试重置为预览；源码侧强制 Markdown）。**Markdown 源码编辑器懒建**：源码切换需要原始 `p.Text`，因此保留 `PreviewModel.Text`（不要在 Markdown 分支删除原文）；默认预览只创建一次渲染文档 `richtext.NewDocument(MarkdownText)`，不预建 editor 源码 `State`；首次切到「源码」时才用原始文本构建只读 `editor.State`（强制 Markdown 高亮）并在该查看窗/模型生命周期内复用，来回切换不重建。不做病态文档降级、不取消 `ParseMarkdown`（纯函数无 context；解析仍在后台预览任务/槽内，见内存优化节）。
 
 **生命周期、线程与取消**
 
 - MyGo 原生 UI 是 1.0 模型：信号只能在主线程写（事件处理器、`ui.Watch` apply 等）；后台结果经 `Post` / `App.dispatch` 回主线程。所有异步结果必须校验 `!closed && gen == App.gen && req/seq 匹配 && Phase == Connected`，过期或取消的结果静默丢弃；取消不显示成用户错误。
 - 每个标签、查看窗、文本预检、批量预览、下载、符号链接解析都有独立取消与请求序号；新请求取消旧请求。
+- **预览并发预算（K=2）**：`App.previewSlots` 是全局容量 `previewTaskSlots = 2` 的信号量，只包 `runPreviewTask`（文本探针、文本/Markdown 解析、图片解码/缩小/`ui.NewBitmap`）；`defer release()` 在任务函数返回时先还槽，再由调用方 `dispatch` 结果到 UI 线程，后台进度不依赖 UI 队列。不要把容量降到 1：被取消但仍阻塞的旧读取可能占着一个槽，重试/重开的查看窗还需要另一个（`TestPreviewBudgetAllowsReopenWhileCanceledReadHoldsSlot`）。取槽在后台 goroutine，不得在 UI 线程阻塞等待。
+- **预览 gate/epoch 两阶段作废**：每次查看窗 reload 创建独立 `previewGate`，每个 `previewProbe` 自带 gate，并捕获当前 `App.previewEpoch`。所有批量取消（关闭标签、取消批次、断线、重连、Shutdown、Viewer reload/Close）必须先原子失效 gate 并/或递增 `previewEpoch`，**再**取消共享 context（context 向子节点传播不是原子的，先释放槽可让排队兄弟漏跑）。`acquirePreviewSlot` 取到槽后复核 `ctx.Err()==nil && gate.isValid() && previewEpoch.Load()==epoch`，失败立即还槽并返回 `context.Canceled`，在 `fs.Open` 之前退出（零 I/O）；之后新建任务捕获新 epoch 仍可运行。`cancelPreviewBatch`/`cancelPreviewBatchesForTab`/`cancelAllPreviewWork` 只失效将失去最后一个活跃 listener 的 probe，仍被其它标签/直接请求/存活批次共享的 probe 保持有效。新增取消路径必须保持“先失效、再 cancel”并补 `preview_gate_test.go` 类确定性断言（`a6d4be9` 修复的正是取消扇出前未关闭排队闸门）。
 - 取消隔离（`sftpfs`）：单个操作取消绝不关闭共享 SSH/SFTP 客户端。无 context 的 `pkg/sftp` 阻塞调用放 worker goroutine，`ctx.Done()` 时立即返回 `KindCanceled` 并丢弃迟到结果（迟到 `Open` 句柄异步关闭）；`List` 在 worker 内用后台 ctx 让 worker 自行收尾；reader 的取消 / `Close` 只标记自身并让阻塞的 `ReadAt` 返回取消，在途读取退出后异步 CLOSE 自己的句柄。只有显式断开、退出或真实传输丢失才 `Client.Close` 并归类 `KindDisconnected`。
 - 错误分类：只有**裸露的** `io.EOF` 是正常文件结尾；被分类远程错误包装的 `io.EOF` 必须原样传播，不得当 EOF / 截断（`ReadText`、图片整读、`readAtFull`、reader 都遵守）。
 - 通知 vs 横幅：被动提示 → `App.Notify` / `notifyWindow`（`Notice` 不可变快照，`Seq` 单调；每窗按 `Seq` 至多显示一次；5 秒超时、可关闭、悬停或聚焦关闭按钮时暂停；`WindowID` 非空只送匹配浏览窗，空则送所有窗；新窗不回放旧通知，主窗回放启动告警）。断线 +「重连」、连接失败 +「重试」、仍需处理的操作错误 → 顶部 `Banner`（不自动消失）。配置损坏、凭据 / 主机密钥 / 偏好保存失败、复制路径、下载完成或取消、预览拒绝与批量汇总都走 `Notice`。
 - 断线 / 重连 / 退出：取消全部预检与批次、取消下载、关闭全部查看窗（停播放器、撤销 token）、清空标签目录状态；重连后各标签按 `lastPath`（默认家目录）恢复，不重放下载、不重开查看窗。关闭主窗口关闭所有窗口并 `Shutdown()`（幂等）。主窗口永远至少有一个标签（关闭或拖出最后一个时自动补家目录新标签）；非主浏览窗失去最后一个标签即关闭。
 - 表格：`ui.Table` 虚拟化；列 ID 固定 `name / modified / type / size`；文件夹始终排在文件之前（升序降序都是）；列宽 / 顺序存 `table_columns`；选中存完整路径（`ui.Set[string]`）。隐藏文件默认不显示，开关关闭时从所有标签选中集合剔除。
+- **目录切片只读借用**：`FilterHidden(entries, showHidden)` 不修改输入；`showHidden` 为真或没有任何隐藏项时直接返回输入切片本身，调用方与下游必须把结果当只读，禁止原地改写；确实过滤掉隐藏项才分配新切片。`allEntries` 与 `Entries` 可共享底层数组；`SortEntries` 必须复制输出，不得对输入原地排序。
+- **排序与选区所有权**：`compareFoldedASCII` 逐字节零分配比较（仅折叠 ASCII `A-Z`，再按原始字符串决胜负）；`type` 列预计算一次 `EntryTypeLabel` 并稳定排序索引后物化输出（`EntryTypeLabel` 自身仍分配字符串）。`SyncSelection(keys)` 接管调用方移交的切片所有权：原地 `slices.Sort` 并直接作为 `lastSelection`（相等时也接管新切片以释放旧快照）；调用后调用方不得再使用/修改该切片。公共入口 `App.SelectionChanged(keys)` 必须先复制调用方切片。UI 选区 watch 直接把 `tab.Selected.Keys()`（每轮新切片）交给 `SyncSelection`，不要加 `slices.Equal` 比较器；仅计数用 `Selected.Len()`，恰好 1 项时用 `PeekKeys()[0]`，不要为计数/单键回退全量 `Keys()` 复制。
 - 地址栏：`Enter` 提交；`Esc` 或失焦退出编辑并恢复面包屑，不提交、不导航、不刷新、不改历史；非法路径保留输入并显示行内错误，不破坏当前已加载目录。
 - Quick Access：`quick_access[profileID]` 正规化为绝对 POSIX 路径（`path.Clean`、去重保序）；未连接禁用且不改配置；断开 / 连接失败后保留最后显示连接的固定项但禁用；删除连接时同一次保存移除其固定项；保存失败保留内存状态并警告。
+
+## 内存优化：已实施、实测与明确跳过
+
+基线审计是历史文件 `docs/MEMORY_OPTIMIZATION_REPORT.md`（基于 `b3b9f07`，不随实现更新，不是规范）；实际实现以本节与代码为准。后续不要重做已跳过项或回退已落地约束。
+
+### 本轮已实施（`d98fe5b..a6d4be9`）
+
+- **Markdown 源码懒建**（`d98fe5b`）：见预览规则，默认预览不建 editor 源码 State，首次切源码才建并复用；保留原始 `PreviewModel.Text`。
+- **图片后台位图 + 显示降采样**（`e1a1b78`）：`DecodeImage` 的 64 MiB / 单边 16384 / 1 亿像素上限与首帧语义不变；`runPreviewTask` 后台完成解码→`DownscaleImage(..., 4096)`（仅超边时 `ApproxBiLinear` 到紧致零原点预乘 RGBA）→`ui.NewBitmap`；`finish` 只在 UI 线程发布已备位图与原始宽高。长期常驻显著降低，但瞬时峰值可能升高（全尺寸解码图 + 缩小 RGBA + ≤64 MiB 文件 `buf` 短暂共存）。
+- **图片整读分块**（`7f5d556`）：`readAtFullChunk = 4 MiB`；`readAtFull` 每次 `ReadAt` 最多请求 4 MiB，使 sftpfs 每次按 `len(p)` 分配的 scratch 峰值从 ≤64 MiB 降到 ≤4 MiB。文件 `buf` 仍为完整大小；不改 EOF/短读/零进度/wrapped `io.EOF` 语义，分块间检查 ctx。**不做** scratch 复用、`sync.Pool` 或流式解码。
+- **文本单内容缓冲**（`7ddeec1`）：`ReadText` 先付 ≤8 KiB 嗅探缓冲，确认文本后才一次分配精确内容缓冲并续读；`BytesRead` 修复前记录；合法 UTF-8 不调用 `ToValidUTF8`；`string(buf)` 标准拷贝，**无 `unsafe`、无 Pool**。
+- **预览并发 2 槽 + gate/epoch**（`f35453c` + `a6d4be9`）：见生命周期两条；`a6d4be9` 补上批量取消前先失效 gate/epoch、取槽后复核的“先关闸再取消”顺序，修复排队兄弟在槽释放窗口漏跑 I/O。
+- **目录过滤/排序/选区**（`54745bd`）：见生命周期切片借用与排序/选区所有权两条；**不做**名字折叠键表、`SortEntries` 输出复用或 Table memo 变更。
+
+### 实测收益与验证范围（独立复测）
+
+- `ReadText` 合法 256 KiB：约 **1032 KiB/op、8 allocs → 约 520 KiB/op、3 allocs**；含 NUL 的 256 KiB 二进制：约 **264 KiB/op → 8 KiB/op**（只付嗅探缓冲）；非法 UTF-8 仍需替换副本，分配明显高于合法路径。
+- 批量并发预览峰值内存独立实测**下降约 20%–60%**（随文件混合、常驻基线等浮动；最坏并发倍数由 N 降为 K=2，不等于整机峰值同比例下降）。排队任务失效后零 `Open`/读取。
+- 大图显示常驻显著下降（如 1 亿像素 RGBA 解码图约 381.5 MiB，4096 显示位图上限约 64 MiB，按宽高比更小）；**瞬时峰值可能升高**（仍完整解码，且缩小瞬间同时持有解码图与缩小 RGBA）。以上为 Go 堆口径，不含 GPU 纹理、驱动与 MyGo levels；`ui.Tester` 的 HeapAlloc 不可靠，未做真实 GUI/GPU pprof。
+- 验证范围：**真实桌面冒烟基于 `54745bd`**；最终 `a6d4be9` 由确定性测试 + 高次数压力验证（Shutdown 压力修复后 2500 次 0 失败），全量 `go test -count=1 ./...`、`go vet ./...`、`go tool mygo vet ./...`、`go build ./...` 通过。未对 `a6d4be9` 重新做真实桌面走查；`-race` 因无 C 编译器未跑；真实 MP4/解码器等未实机验证项同下。
+
+### 明确跳过（不要重做）
+
+- **P1-1 原案（删 Markdown 原文 / 病态文档降级 / 可取消解析）**：源码切换需要原始 `p.Text`，不删原文；降级会改变渲染语义与质量且无批准阈值；MyGo `ParseMarkdown` 纯函数无 context、不改上游；只做源码 State 懒建，解析仍在后台预览槽内。
+- **P1-2 的 scratch 复用 / `sync.Pool` / 流式图片解码**：4 MiB 分块已封顶每次 scratch；复用或池化会与取消后在途 worker 的缓冲所有权冲突并留存内存；流式解码会改动格式/上限校验路径与首帧语义，成本高。保持“每次 scratch 分配 + 分块”，不要用关闭共享 Client 换内存。
+- **P0-2 其余方案（流式解码、`ReleasePixels`、动态视口重缩放、下调上限/全局像素预算）**：解码上限与显示质量边界不变；`ui.NewBitmap` 只弱引用源图，`ReleasePixels` 无可靠重建源；动态视口/GPU 层未实测且会改变缩放体验；只做 4096 显示降采样 + 后台准备 + 2 槽并发。
+- **P2-1 其余（名字折叠键表 / 排序输出复用 / Table memo 改动）**：`compareFoldedASCII` 已零分配比较，预存键表反而增加整份键切片；复用输出会与 UI memo/信号共享可变切片，生命周期和同步风险大；不修改锁定 MyGo 的 Table memo。`type` 标签预计算已消除重复计算，但 `EntryTypeLabel` 自身字符串分配保留。
+- **P2-2 大目录 List 取消后的 worker / 页内副本**：worker 用后台 ctx 跑完 `ReadDirContext` 是为了让 OPENDIR 句柄正常收尾，不中断共享会话；大目录结果在取消后只保留到 worker 退出，规模有界；不引入 Interrupt/关闭共享 Client，未来若做并发 List 上限须与统一调度一起设计。
+- **P2-3 通知/Toast、Quick Access、日志、剪贴板**：MyGo toast 最多显示 3 条；悬停暂停期间累积项很小且由用户行为驱动；Quick Access/Notice/日志/剪贴板不保留在应用内或只留最新一条；无需软上限、池化或缓存。
+- **P2-4 查看窗/标签释放与 `windowManagers` 残留**：正常 Close/断线/Shutdown 路径的 token、取消、map 清理已核对；仅非标准退出路径会留一个很小的包级 manager 条目，优先级低。不要加“最近关闭/内容缓存”或全局保留 `BrowserTab`。
+- **P2-5 纯文本 256 KiB UI layout 分段虚拟化**：单 `mgo.Text` 的 layout 成本未实测、收益不确定，且会牵动选择/复制/滚动；须先用真实 GUI pprof 证实再做。
+- **其他不做**：最近关闭/LRU、全局内容/解析/缩略图缓存、256 KiB 级 Pool、arena、降低 256 KiB 文本上限来代替优化；不要为内存理由放松任何只读/取消隔离不变量。
 
 ## 技术栈与命令
 
@@ -72,15 +109,17 @@ main.go                入口；MyGo 生命周期、主窗（StateKey "main"，1
 internal/config/       Config / Connection 模型、Normalize / Validate、quick_access 规范化、原子写、损坏备份降级
 internal/remote/       Entry、只读 FS / Reader 接口、ErrorKind 分类与 Friendly 中文映射（不依赖 UI）
 internal/remote/sftpfs 密码 / OpenSSH 私钥（含口令）认证、严格 known_hosts、取消安全的 Client / fileReader
-internal/preview/      扩展名分类、二进制嗅探、文本前缀截断、图片尺寸 / 像素 / 解码限制（不依赖 UI）
+internal/preview/      扩展名分类、二进制嗅探、文本前缀截断（ReadText 单内容缓冲）、图片限制 / DownscaleImage(≤4096 显示)（不依赖 UI）
 internal/stream/       127.0.0.1 回环 HTTP Range 服务、多 token 独立撤销（不依赖 UI）
 internal/app/          App 状态机：连接 / 凭据 / 主机指纹、BrowserWindow / BrowserTab、Viewer / previewProbe / previewBatch、
-                       导航 / 历史 / 排序 / 隐藏文件、下载、Quick Access、Notice 序列；只在 UI 线程改信号
+                       previewSlots(2) / previewGate / previewEpoch、readAtFull(4 MiB 分块)、导航 / 历史 / 排序（零分配比较）/
+                       隐藏文件（无过滤只读借用）/ 选区所有权、下载、Quick Access、Notice 序列；只在 UI 线程改信号
 internal/ui/           原生视图：Root / browserRoot、标签条、窗口管理 windowManager、工具栏 / 地址栏、侧栏、
-                       文件表 / 右键菜单 / 状态栏、顶部横幅 / 右下角通知、独立查看窗 preview_*（preview_language.go 补充脚本语言与识别）、
+                       文件表（选区 watch 接管新 Keys 切片）/ 右键菜单 / 状态栏、顶部横幅 / 右下角通知、
+                       独立查看窗 preview_*（preview_language.go 补充脚本语言与识别；preview_text.go 懒建 Markdown 源码编辑器）、
                        连接与指纹弹窗、theme / icons
 tools/testsftp/        本地只读 SFTP 验收夹具（不参与产品逻辑）
-CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告，不代表已实施；不是规范
+CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（基线较早，未随优化更新，不代表最终实现）；不是规范
 ```
 
 - `remote`、`remote/sftpfs`、`preview`、`stream`、`config` 不导入 MyGo UI；`internal/ui` 不直接调用 SFTP，只调 `app` 命令与读信号。
@@ -104,8 +143,8 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告，
 
 ## 测试与验证现状
 
-- 自动化（不依赖真实服务器）：`internal/app` 用 fake FS / Connector / Secrets 与可控调度覆盖连接、凭据、主机指纹、多标签窗口、Quick Access、查看器与批量预检、下载、通知；`internal/ui` 用 `ui.NewTester` 覆盖交互、布局几何、通知计时、只读编辑器行号 / 折行 / 复制 / 高亮、Markdown 渲染与源码切换，以及 `preview_language_test.go` 的语言识别表（主流、脚本、shebang）、token 种类与真实渲染像素差异（JSON、Shell、JS、Python、Go、Rust、YAML、SQL、HTML/CSS、Ruby、PHP、Lua、PowerShell、批处理、Perl、AWK、dotenv 等与同文本 `.txt` 对比）；`internal/remote/sftpfs` 用真实 `x/crypto/ssh` + `pkg/sftp` 回环测试服务器覆盖认证、known_hosts、取消隔离、wrapped EOF 与跨层 token 集成；`internal/stream` 用 `httptest` + fake `ReaderAt` 覆盖 Range、多 token、撤销；`preview` / `config` 覆盖边界与降级。
-- 真实桌面复验（提交 `21e9daf`，隔离 APPDATA + 回环 testsftp）覆盖：指纹确认、密码连接与列表、`+` 紧邻标签及 Ctrl+T/W、Ctrl+L 失焦恢复面包屑、Markdown / 文本 / 图片预览与去重、不支持预览 toast 的 5 秒消失与关闭。预览增强（行号、语法高亮、Markdown 源码切换）由 `ui.Tester` 与人工截图核对覆盖，未在真实桌面重走查。
+- 自动化（不依赖真实服务器）：`internal/app` 用 fake FS / Connector / Secrets 与可控调度覆盖连接、凭据、主机指纹、多标签窗口、Quick Access、查看器与批量预检、下载、通知；`internal/ui` 用 `ui.NewTester` 覆盖交互、布局几何、通知计时、只读编辑器行号 / 折行 / 复制 / 高亮、Markdown 渲染与源码切换，以及 `preview_language_test.go` 的语言识别表（主流、脚本、shebang）、token 种类与真实渲染像素差异（JSON、Shell、JS、Python、Go、Rust、YAML、SQL、HTML/CSS、Ruby、PHP、Lua、PowerShell、批处理、Perl、AWK、dotenv 等与同文本 `.txt` 对比）；`internal/remote/sftpfs` 用真实 `x/crypto/ssh` + `pkg/sftp` 回环测试服务器覆盖认证、known_hosts、取消隔离、wrapped EOF 与跨层 token 集成；`internal/stream` 用 `httptest` + fake `ReaderAt` 覆盖 Range、多 token、撤销；`preview` / `config` 覆盖边界与降级。本轮新增：`internal/app/preview_budget_test.go`（并发 2 槽、混合批量全开、取消/关标签/Shutdown 排队零 Open、先还槽再 dispatch、重开不被占槽旧读卡住）、`preview_gate_test.go`（gate/epoch 先失效后 cancel、共享 probe 保留、viewer reload）、`preview_chunk_test.go`（4 MiB 读块、wrapped EOF/零进度/短读/块间取消）、`preview_test.go`（后台位图、原始尺寸）、`directory_bench_test.go`（10 万条过滤/排序/选区基准）及 `navigation_test.go`/`pure_test.go` 的借用/所有权/比较一致性测试；`internal/preview/image_test.go` 的显示降采样与上限测试、`text_bench_test.go`、`text_boundary_test.go`。
+- 真实桌面复验（提交 `21e9daf`，隔离 APPDATA + 回环 testsftp）覆盖：指纹确认、密码连接与列表、`+` 紧邻标签及 Ctrl+T/W、Ctrl+L 失焦恢复面包屑、Markdown / 文本 / 图片预览与去重、不支持预览 toast 的 5 秒消失与关闭。预览增强（行号、语法高亮、Markdown 源码切换）由 `ui.Tester` 与人工截图核对覆盖，未在真实桌面重走查。本轮内存优化的**真实桌面冒烟基于 `54745bd`**；最终 `a6d4be9` 以确定性测试 + 高次数压力验证（Shutdown 压力修复后 2500 次 0 失败），未重新实机走查。
 - 未实机验证，不要宣称已验证：真实 MP4 / 系统解码器与多视频同播、下载保存对话框、真实 OS 符号链接、真实远程 Linux / WAN 链路、真实右键菜单（automation 限制，仅组件测试）、正常退出路径；本机无 C 编译器，`-race` 未跑。改动后重新跑测试并如实报告实测范围。
 - 除非用户明确要求，不执行 git commit / push。
 
