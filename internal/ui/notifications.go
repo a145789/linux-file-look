@@ -22,8 +22,8 @@ const (
 // and subscribes it to the App's notice stream. Every window has its own
 // subscription and remembers the last sequence it showed, so one notice is
 // added at most once per window. New windows start after the current notice
-// instead of replaying old ones; the main window replays the startup notice
-// (such as a corrupt config warning) published before its view existed.
+// instead of replaying old ones; only the startup window replays the startup
+// notice (such as a corrupt config warning) published before its view existed.
 // windowID is this browser window's ID; a notice with a non-empty WindowID is
 // shown only by the matching window. Viewer windows and harnesses without a
 // browser window pass "" and receive app-wide notices only.

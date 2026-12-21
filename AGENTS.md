@@ -6,7 +6,7 @@
 
 Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH/SFTP **只读**浏览 Linux 主机文件。
 
-- 唯一活动连接；多浏览窗口 / 标签页共享同一连接；标签可重排、拖出为独立浏览窗；目录可在新浏览窗打开。
+- 唯一活动连接；多个同级的浏览窗口 / 标签页共享同一连接，没有主窗口；标签可重排、拖出为独立浏览窗；目录可在新浏览窗打开。
 - 预览在独立只读查看窗：文本 / 代码（行号、软折行、语法高亮）、Markdown（默认只读富文本，可切源码、带行号与高亮）、图片、视频；同一路径只开一个查看窗，再次激活只聚焦。
 - 其他：Quick Access（按连接固定目录）、单文件下载到本地、复制远程路径、右下角被动通知与顶部横幅。
 - 明确不做：任何远程写操作（上传 / 删除 / 重命名 / 编辑保存 / 新建）、远程命令或终端；文件搜索、缩略图、多连接并发、分栏、文件夹或批量下载、断点续传、PDF / Office / 压缩包 / 十六进制预览、插件、缓存层、自动更新、多语言、自定义主题、托盘 / 开机启动 / 系统右键集成、SSH config / agent / ProxyJump / 端口转发 / 键盘交互认证、非 Windows x64 平台。不要为“顺手”加需求。
@@ -40,8 +40,8 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - **预览 gate/epoch 两阶段作废**：每次查看窗 reload 创建独立 `previewGate`，每个 `previewProbe` 自带 gate，并捕获当前 `App.previewEpoch`。所有批量取消（关闭标签、取消批次、断线、重连、Shutdown、Viewer reload/Close）必须先原子失效 gate 并/或递增 `previewEpoch`，**再**取消共享 context（context 向子节点传播不是原子的，先释放槽可让排队兄弟漏跑）。`acquirePreviewSlot` 取到槽后复核 `ctx.Err()==nil && gate.isValid() && previewEpoch.Load()==epoch`，失败立即还槽并返回 `context.Canceled`，在 `fs.Open` 之前退出（零 I/O）；之后新建任务捕获新 epoch 仍可运行。`cancelPreviewBatch`/`cancelPreviewBatchesForTab`/`cancelAllPreviewWork` 只失效将失去最后一个活跃 listener 的 probe，仍被其它标签/直接请求/存活批次共享的 probe 保持有效。新增取消路径必须保持“先失效、再 cancel”并补 `preview_gate_test.go` 类确定性断言（`a6d4be9` 修复的正是取消扇出前未关闭排队闸门）。
 - 取消隔离（`sftpfs`）：单个操作取消绝不关闭共享 SSH/SFTP 客户端。无 context 的 `pkg/sftp` 阻塞调用放 worker goroutine，`ctx.Done()` 时立即返回 `KindCanceled` 并丢弃迟到结果（迟到 `Open` 句柄异步关闭）；`List` 在 worker 内用后台 ctx 让 worker 自行收尾；reader 的取消 / `Close` 只标记自身并让阻塞的 `ReadAt` 返回取消，在途读取退出后异步 CLOSE 自己的句柄。只有显式断开、退出或真实传输丢失才 `Client.Close` 并归类 `KindDisconnected`。
 - 错误分类：只有**裸露的** `io.EOF` 是正常文件结尾；被分类远程错误包装的 `io.EOF` 必须原样传播，不得当 EOF / 截断（`ReadText`、图片整读、`readAtFull`、reader 都遵守）。
-- 通知 vs 横幅：被动提示 → `App.Notify` / `notifyWindow`（`Notice` 不可变快照，`Seq` 单调；每窗按 `Seq` 至多显示一次；5 秒超时、可关闭、悬停或聚焦关闭按钮时暂停；`WindowID` 非空只送匹配浏览窗，空则送所有窗；新窗不回放旧通知，主窗回放启动告警）。断线 +「重连」、连接失败 +「重试」、仍需处理的操作错误 → 顶部 `Banner`（不自动消失）。配置损坏、凭据 / 主机密钥 / 偏好保存失败、复制路径、下载完成或取消、预览拒绝与批量汇总都走 `Notice`。
-- 断线 / 重连 / 退出：取消全部预检与批次、取消下载、关闭全部查看窗（停播放器、撤销 token）、清空标签目录状态；重连后各标签按 `lastPath`（默认家目录）恢复，不重放下载、不重开查看窗。关闭主窗口关闭所有窗口并 `Shutdown()`（幂等）。主窗口永远至少有一个标签（关闭或拖出最后一个时自动补家目录新标签）；非主浏览窗失去最后一个标签即关闭。
+- 通知 vs 横幅：被动提示 → `App.Notify` / `notifyWindow`（`Notice` 不可变快照，`Seq` 单调；每窗按 `Seq` 至多显示一次；5 秒超时、可关闭、悬停或聚焦关闭按钮时暂停；`WindowID` 非空只送匹配浏览窗，空则送所有窗；新窗不回放旧通知，仅启动时的首个窗口回放启动告警）。断线 +「重连」、连接失败 +「重试」、仍需处理的操作错误 → 顶部 `Banner`（不自动消失）。配置损坏、凭据 / 主机密钥 / 偏好保存失败、复制路径、下载完成或取消、预览拒绝与批量汇总都走 `Notice`。
+- 断线 / 重连 / 退出：取消全部预检与批次、取消下载、关闭全部查看窗（停播放器、撤销 token）、清空标签目录状态；重连后各标签按 `lastPath`（默认家目录）恢复，不重放下载、不重开查看窗。所有目录窗口地位相同，没有主窗口：关闭任一目录窗只取消该窗标签的工作并移除该窗，不关闭共享会话、其他目录窗、全局下载或已打开的预览窗。任意目录窗（包括启动窗）失去最后一个标签或被拖出最后一个标签时关闭该空窗，不自动补标签。仅最后一个目录窗口关闭时调用 `Shutdown()`（幂等），同时关闭全部预览窗并释放连接；不留无窗口进程。旧单标签兼容指针随关闭/拖出回退到存活标签；后台调度必须交给存活窗口，表格布局保存和通知接收不得依赖启动窗。
 - 表格：`ui.Table` 虚拟化；列 ID 固定 `name / modified / type / size`；文件夹始终排在文件之前（升序降序都是）；列宽 / 顺序存 `table_columns`；选中存完整路径（`ui.Set[string]`）。隐藏文件默认不显示，开关关闭时从所有标签选中集合剔除。
 - **目录切片只读借用**：`FilterHidden(entries, showHidden)` 不修改输入；`showHidden` 为真或没有任何隐藏项时直接返回输入切片本身，调用方与下游必须把结果当只读，禁止原地改写；确实过滤掉隐藏项才分配新切片。`allEntries` 与 `Entries` 可共享底层数组；`SortEntries` 必须复制输出，不得对输入原地排序。
 - **排序与选区所有权**：`compareFoldedASCII` 逐字节零分配比较（仅折叠 ASCII `A-Z`，再按原始字符串决胜负）；`type` 列预计算一次 `EntryTypeLabel` 并稳定排序索引后物化输出（`EntryTypeLabel` 自身仍分配字符串）。`SyncSelection(keys)` 接管调用方移交的切片所有权：原地 `slices.Sort` 并直接作为 `lastSelection`（相等时也接管新切片以释放旧快照）；调用后调用方不得再使用/修改该切片。公共入口 `App.SelectionChanged(keys)` 必须先复制调用方切片。UI 选区 watch 直接把 `tab.Selected.Keys()`（每轮新切片）交给 `SyncSelection`，不要加 `slices.Equal` 比较器；仅计数用 `Selected.Len()`，恰好 1 项时用 `PeekKeys()[0]`，不要为计数/单键回退全量 `Keys()` 复制。
@@ -76,7 +76,7 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - **P2-1 其余（名字折叠键表 / 排序输出复用 / Table memo 改动）**：`compareFoldedASCII` 已零分配比较，预存键表反而增加整份键切片；复用输出会与 UI memo/信号共享可变切片，生命周期和同步风险大；不修改锁定 MyGo 的 Table memo。`type` 标签预计算已消除重复计算，但 `EntryTypeLabel` 自身字符串分配保留。
 - **P2-2 大目录 List 取消后的 worker / 页内副本**：worker 用后台 ctx 跑完 `ReadDirContext` 是为了让 OPENDIR 句柄正常收尾，不中断共享会话；大目录结果在取消后只保留到 worker 退出，规模有界；不引入 Interrupt/关闭共享 Client，未来若做并发 List 上限须与统一调度一起设计。
 - **P2-3 通知/Toast、Quick Access、日志、剪贴板**：MyGo toast 最多显示 3 条；悬停暂停期间累积项很小且由用户行为驱动；Quick Access/Notice/日志/剪贴板不保留在应用内或只留最新一条；无需软上限、池化或缓存。
-- **P2-4 查看窗/标签释放与 `windowManagers` 残留**：正常 Close/断线/Shutdown 路径的 token、取消、map 清理已核对；仅非标准退出路径会留一个很小的包级 manager 条目，优先级低。不要加“最近关闭/内容缓存”或全局保留 `BrowserTab`。
+- **P2-4 查看窗/标签释放与 `windowManagers` 残留**：正常窗口关闭、断线、Shutdown 路径的 token、取消、map 清理已核对；最后一个目录窗清理时删除包级 manager 条目，绕过窗口清理直接 `App.Shutdown()` 的嵌入/测试路径仍可能留下很小的条目，优先级低。不要加“最近关闭/内容缓存”或全局保留 `BrowserTab`。
 - **P2-5 纯文本 256 KiB UI layout 分段虚拟化**：单 `mgo.Text` 的 layout 成本未实测、收益不确定，且会牵动选择/复制/滚动；须先用真实 GUI pprof 证实再做。
 - **其他不做**：最近关闭/LRU、全局内容/解析/缩略图缓存、256 KiB 级 Pool、arena、降低 256 KiB 文本上限来代替优化；不要为内存理由放松任何只读/取消隔离不变量。
 
@@ -105,7 +105,7 @@ go tool mygo build .                   # 生产构建 → build/windows-amd64/�
 ## 代码地图（依赖单向）
 
 ```text
-main.go                入口；MyGo 生命周期、主窗（StateKey "main"，1280×800，最小 900×560）、生产适配器 mygoSecrets / sftpConnector、app.log
+main.go                入口；MyGo 生命周期、启动时首个同级浏览窗（StateKey "main" 仅记忆其几何与状态，不赋予主窗特权）、生产适配器 mygoSecrets / sftpConnector、app.log
 internal/config/       Config / Connection 模型、Normalize / Validate、quick_access 规范化、原子写、损坏备份降级
 internal/remote/       Entry、只读 FS / Reader 接口、ErrorKind 分类与 Friendly 中文映射（不依赖 UI）
 internal/remote/sftpfs 密码 / OpenSSH 私钥（含口令）认证、严格 known_hosts、取消安全的 Client / fileReader
@@ -114,7 +114,7 @@ internal/stream/       127.0.0.1 回环 HTTP Range 服务、多 token 独立撤�
 internal/app/          App 状态机：连接 / 凭据 / 主机指纹、BrowserWindow / BrowserTab、Viewer / previewProbe / previewBatch、
                        previewSlots(2) / previewGate / previewEpoch、readAtFull(4 MiB 分块)、导航 / 历史 / 排序（零分配比较）/
                        隐藏文件（无过滤只读借用）/ 选区所有权、下载、Quick Access、Notice 序列；只在 UI 线程改信号
-internal/ui/           原生视图：Root / browserRoot、标签条、窗口管理 windowManager、工具栏 / 地址栏、侧栏、
+internal/ui/           原生视图：Root / browserRoot、标签条、同级目录窗管理 windowManager（清理与调度交接）、工具栏 / 地址栏、侧栏、
                        文件表（选区 watch 接管新 Keys 切片）/ 右键菜单 / 状态栏、顶部横幅 / 右下角通知、
                        独立查看窗 preview_*（preview_language.go 补充脚本语言与识别；preview_text.go 懒建 Markdown 源码编辑器）、
                        连接与指纹弹窗、theme / icons
@@ -144,8 +144,9 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 ## 测试与验证现状
 
 - 自动化（不依赖真实服务器）：`internal/app` 用 fake FS / Connector / Secrets 与可控调度覆盖连接、凭据、主机指纹、多标签窗口、Quick Access、查看器与批量预检、下载、通知；`internal/ui` 用 `ui.NewTester` 覆盖交互、布局几何、通知计时、只读编辑器行号 / 折行 / 复制 / 高亮、Markdown 渲染与源码切换，以及 `preview_language_test.go` 的语言识别表（主流、脚本、shebang）、token 种类与真实渲染像素差异（JSON、Shell、JS、Python、Go、Rust、YAML、SQL、HTML/CSS、Ruby、PHP、Lua、PowerShell、批处理、Perl、AWK、dotenv 等与同文本 `.txt` 对比）；`internal/remote/sftpfs` 用真实 `x/crypto/ssh` + `pkg/sftp` 回环测试服务器覆盖认证、known_hosts、取消隔离、wrapped EOF 与跨层 token 集成；`internal/stream` 用 `httptest` + fake `ReaderAt` 覆盖 Range、多 token、撤销；`preview` / `config` 覆盖边界与降级。本轮新增：`internal/app/preview_budget_test.go`（并发 2 槽、混合批量全开、取消/关标签/Shutdown 排队零 Open、先还槽再 dispatch、重开不被占槽旧读卡住）、`preview_gate_test.go`（gate/epoch 先失效后 cancel、共享 probe 保留、viewer reload）、`preview_chunk_test.go`（4 MiB 读块、wrapped EOF/零进度/短读/块间取消）、`preview_test.go`（后台位图、原始尺寸）、`directory_bench_test.go`（10 万条过滤/排序/选区基准）及 `navigation_test.go`/`pure_test.go` 的借用/所有权/比较一致性测试；`internal/preview/image_test.go` 的显示降采样与上限测试、`text_bench_test.go`、`text_boundary_test.go`。
+- 无主目录窗回归：`internal/app` 覆盖关闭发起下载的窗口后共享下载继续、关闭非最后窗口保留已开预览、关闭最后窗口关闭查看器与连接；`internal/ui` 用 `ui.Tester` 覆盖启动窗关闭后调度器交给存活窗、余窗继续刷新与开新窗、列宽布局与通知继续生效，以及所有窗口关闭/拖出最后标签的对等规则。当前运行 `go test -count=1 ./...`、`go vet ./...`、`go tool mygo vet ./...`、`go build ./...` 与关键回归 `-count=20` 均通过。另做真实桌面离线冒烟（`-tags e2e` 临时程序、隔离 APPDATA、回环自动化）：拖出标签得到两个原生窗口，向启动窗发 `WM_CLOSE` 后进程仍在且余窗可新建标签，关闭最后窗口后进程退出；该冒烟未连接 SFTP，不代替真实远程全流程验收。
 - 真实桌面复验（提交 `21e9daf`，隔离 APPDATA + 回环 testsftp）覆盖：指纹确认、密码连接与列表、`+` 紧邻标签及 Ctrl+T/W、Ctrl+L 失焦恢复面包屑、Markdown / 文本 / 图片预览与去重、不支持预览 toast 的 5 秒消失与关闭。预览增强（行号、语法高亮、Markdown 源码切换）由 `ui.Tester` 与人工截图核对覆盖，未在真实桌面重走查。本轮内存优化的**真实桌面冒烟基于 `54745bd`**；最终 `a6d4be9` 以确定性测试 + 高次数压力验证（Shutdown 压力修复后 2500 次 0 失败），未重新实机走查。
-- 未实机验证，不要宣称已验证：真实 MP4 / 系统解码器与多视频同播、下载保存对话框、真实 OS 符号链接、真实远程 Linux / WAN 链路、真实右键菜单（automation 限制，仅组件测试）、正常退出路径；本机无 C 编译器，`-race` 未跑。改动后重新跑测试并如实报告实测范围。
+- 除上述无主目录窗离线冒烟外，未实机验证，不要宣称已验证：真实 MP4 / 系统解码器与多视频同播、下载保存对话框、真实 OS 符号链接、真实远程 Linux / WAN 链路、真实右键菜单（automation 限制，仅组件测试）、带真实连接的正常退出路径；本机无 C 编译器，`-race` 未跑。改动后重新跑测试并如实报告实测范围。
 - 除非用户明确要求，不执行 git commit / push。
 
 ## 文档约定

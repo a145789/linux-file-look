@@ -611,7 +611,7 @@ func TestShellRootDisconnectedState(t *testing.T) {
 	// No-op command guards: with nothing selected/available these return
 	// without touching the native dialog or clipboard.
 	startDownloadDialog(h.a)
-	copySelectedPaths(h.a, h.a.MainWindow().ActiveTabPeek())
+	copySelectedPaths(h.a, h.a.BrowserWindows()[0].ActiveTabPeek())
 
 	shellTestCheckDiagnostics(t, tt)
 }
@@ -1929,7 +1929,7 @@ func TestShellBannerKindsAndActions(t *testing.T) {
 	shellTestCheckDiagnostics(t, tt)
 }
 
-func TestShellCleanupShutsDownApp(t *testing.T) {
+func TestShellCleanupOfLastWindowShutsDownApp(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 900, 560)
 	h.tt.Close()
@@ -1941,6 +1941,6 @@ func TestShellCleanupShutsDownApp(t *testing.T) {
 		t.Errorf("after the window closed, the root cleanup should have shut the app down; SubmitConnection err=%v", err)
 	}
 	if _, ok := windowManagers.Load(h.a); ok {
-		t.Errorf("window manager still registered after the main window closed")
+		t.Errorf("window manager still registered after the last directory window closed")
 	}
 }

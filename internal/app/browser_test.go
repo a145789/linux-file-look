@@ -77,7 +77,7 @@ func newBrowserFixture(t *testing.T) *browserFixture {
 func TestAddTabWhileDisconnectedLoadsOnConnect(t *testing.T) {
 	f := newBrowserFixture(t)
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	if t0 == nil || main.Active.Peek() != 0 {
 		t.Fatalf("initial main window tabs=%v active=%d", main.Tabs.Peek(), main.Active.Peek())
@@ -133,7 +133,7 @@ func TestAddTabConnectedStartsAtHomeAndActivates(t *testing.T) {
 	f := newBrowserFixture(t)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	if err := a.OpenAddress(f.docs); err != nil {
 		t.Fatalf("OpenAddress(docs): %v", err)
@@ -182,7 +182,7 @@ func TestMoveTabReordersTabsAndKeepsLegacyBinding(t *testing.T) {
 	f := newBrowserFixture(t)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	t1 := main.AddTab()
 	t2 := main.AddTab()
@@ -245,11 +245,11 @@ func TestMoveTabReordersTabsAndKeepsLegacyBinding(t *testing.T) {
 	}
 }
 
-func TestCloseTabAdjustsActiveAndReplacesMainLastTab(t *testing.T) {
+func TestCloseTabAdjustsActiveAndClosesLastTab(t *testing.T) {
 	f := newBrowserFixture(t)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	t1 := main.AddTab()
 	t2 := main.AddTab()
@@ -339,32 +339,24 @@ func TestCloseTabAdjustsActiveAndReplacesMainLastTab(t *testing.T) {
 		t.Fatalf("state after closing trailing tab: tabs=%v active=%d t0.closed=%v", got, main.Active.Peek(), t0.closed)
 	}
 
-	// Closing the main window's last tab replaces it with a fresh tab that
-	// loads the home directory and becomes the legacy tab.
+	// Closing any window's last tab leaves it empty for the UI layer to close;
+	// no replacement tab is created, and the compatibility layer stops
+	// pointing at the closed tab when nothing else is open.
 	main.CloseTab(0)
 	if !t0.closed {
 		t.Fatal("closed legacy last tab t0 is not marked closed")
 	}
-	tabs := main.Tabs.Peek()
-	if len(tabs) != 1 || tabs[0] == nil || tabs[0] == t0 {
-		t.Fatalf("main window tabs after closing last tab = %v, want one fresh tab", tabs)
+	if got := main.Tabs.Peek(); len(got) != 0 {
+		t.Fatalf("tabs after closing last tab = %v, want empty window for the UI layer to close", got)
 	}
-	fresh := tabs[0]
-	if fresh.ID == t0.ID || fresh.window != main || main.Active.Peek() != 0 || main.ActiveTabPeek() != fresh {
-		t.Fatalf("fresh tab state: id=%q window=%v active=%d", fresh.ID, fresh.window, main.Active.Peek())
+	if main.Active.Peek() != 0 || main.ActiveTabPeek() != nil || main.ActiveTab() != nil {
+		t.Fatalf("empty window active state = %d (%v), want 0 (nil)", main.Active.Peek(), main.ActiveTabPeek())
 	}
-	if a.legacyTab != fresh || a.CurrentPath != fresh.CurrentPath || a.Entries != fresh.Entries || a.Selected != fresh.Selected || a.CanBack != fresh.CanBack || a.CanForward != fresh.CanForward {
-		t.Fatal("legacy compatibility layer not rebound to the replacement tab")
+	if a.legacyTab != nil || a.primaryTab() != nil {
+		t.Fatalf("legacy tab after closing the only tab = %v/%v, want nil", a.legacyTab, a.primaryTab())
 	}
-	if fresh.CurrentPath.Peek() != f.home || fresh.NavPhase.Peek() != NavLoading {
-		t.Fatalf("replacement tab did not start loading home immediately: path=%q nav=%v", fresh.CurrentPath.Peek(), fresh.NavPhase.Peek())
-	}
-	f.env.waitTabReady("replacement tab home ready", fresh, f.home)
-	if got := entryNames(fresh.Entries.Peek()); !reflect.DeepEqual(got, []string{"a.txt", "b.txt", "c.txt", "clip.mp4", "docs"}) {
-		t.Fatalf("replacement tab entries = %v, want home listing", got)
-	}
-	if a.NavPhase.Peek() != NavReady || len(a.Viewers()) != 0 {
-		t.Fatalf("legacy state after replacement: nav=%v viewers=%v", a.NavPhase.Peek(), a.Viewers())
+	if len(a.Viewers()) != 0 {
+		t.Fatalf("closing the last tab opened viewers: %v", a.Viewers())
 	}
 }
 
@@ -372,7 +364,7 @@ func TestCloseTabDetachedWindowBecomesEmpty(t *testing.T) {
 	f := newBrowserFixture(t)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	t1 := main.AddTab()
 	f.env.waitTabReady("t1 home ready", t1, f.home)
@@ -388,7 +380,7 @@ func TestCloseTabDetachedWindowBecomesEmpty(t *testing.T) {
 	}
 	f.env.waitTabReady("detached tab docs ready", t1, f.docs)
 
-	// The last tab of a non-main window is removed without a replacement.
+	// The last tab of any window is removed without a replacement.
 	nw.CloseTab(0)
 	if len(nw.Tabs.Peek()) != 0 || nw.Active.Peek() != 0 || nw.ActiveTab() != nil || nw.ActiveTabPeek() != nil {
 		t.Fatalf("empty detached window state: tabs=%v active=%d ActiveTab=%v ActiveTabPeek=%v", nw.Tabs.Peek(), nw.Active.Peek(), nw.ActiveTab(), nw.ActiveTabPeek())
@@ -397,7 +389,7 @@ func TestCloseTabDetachedWindowBecomesEmpty(t *testing.T) {
 		t.Fatal("closed detached tab is not marked closed")
 	}
 	if len(nw.Tabs.Peek()) != 0 {
-		t.Fatal("closing the last tab of a detached window created a replacement tab")
+		t.Fatal("closing the last tab of a window created a replacement tab")
 	}
 	if got := main.Tabs.Peek(); len(got) != 1 || got[0] != t0 || t0.closed || main.Active.Peek() != 0 || a.legacyTab != t0 {
 		t.Fatalf("main window disturbed by closing detached tab: tabs=%v active=%d t0.closed=%v", got, main.Active.Peek(), t0.closed)
@@ -407,10 +399,10 @@ func TestCloseTabDetachedWindowBecomesEmpty(t *testing.T) {
 		t.Fatalf("BrowserWindows() = %v, want [main nw] before RemoveBrowserWindow", got)
 	}
 	a.RemoveBrowserWindow(nw)
-	if got := a.BrowserWindows(); len(got) != 1 || got[0] != main || a.MainWindow() != main {
+	if got := a.BrowserWindows(); len(got) != 1 || got[0] != main || a.BrowserWindows()[0] != main {
 		t.Fatalf("BrowserWindows() after removing detached window = %v", got)
 	}
-	// Closing an empty detached window again is a harmless no-op.
+	// Closing an empty window again is a harmless no-op.
 	nw.CloseTab(0)
 	if len(nw.Tabs.Peek()) != 0 || nw.Active.Peek() != 0 {
 		t.Fatalf("CloseTab on empty detached window changed state: tabs=%v active=%d", nw.Tabs.Peek(), nw.Active.Peek())
@@ -421,7 +413,7 @@ func TestDetachTabPreservesStateAndRegistersWindow(t *testing.T) {
 	f := newBrowserFixture(t)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	tB := main.AddTab()
 	tC := main.AddTab()
@@ -458,8 +450,8 @@ func TestDetachTabPreservesStateAndRegistersWindow(t *testing.T) {
 	main.Active.Set(1) // tB chosen
 
 	nw := main.DetachTab(tB)
-	if nw == nil || nw == main || nw.main {
-		t.Fatalf("DetachTab returned %+v, want new non-main window", nw)
+	if nw == nil || nw == main {
+		t.Fatalf("DetachTab returned %+v, want a new peer window", nw)
 	}
 	if nw.ID == "" || nw.ID == main.ID || nw.ID == tB.ID || nw.app != a {
 		t.Fatalf("detached window identity: id=%q app=%v", nw.ID, nw.app)
@@ -473,8 +465,8 @@ func TestDetachTabPreservesStateAndRegistersWindow(t *testing.T) {
 	if tB.window != nw {
 		t.Fatalf("detached tab window = %v, want new window", tB.window)
 	}
-	if got := a.BrowserWindows(); len(got) != 2 || got[0] != main || got[1] != nw || a.MainWindow() != main {
-		t.Fatalf("BrowserWindows() = %v, want [main nw] with main first", got)
+	if got := a.BrowserWindows(); len(got) != 2 || got[0] != main || got[1] != nw || a.BrowserWindows()[0] != main {
+		t.Fatalf("BrowserWindows() = %v, want [first nw] in creation order", got)
 	}
 
 	// Source window keeps t0 and tC in order; the active index now selects tC.
@@ -549,7 +541,7 @@ func TestDetachTabActiveIndexAndLegacyRebinding(t *testing.T) {
 		f := newBrowserFixture(t)
 		f.env.connectOK()
 		a := f.a
-		main := a.MainWindow()
+		main := a.BrowserWindows()[0]
 		t0 := main.ActiveTabPeek()
 		t1 := main.AddTab()
 		t2 := main.AddTab()
@@ -586,7 +578,7 @@ func TestDetachTabActiveIndexAndLegacyRebinding(t *testing.T) {
 		f := newBrowserFixture(t)
 		f.env.connectOK()
 		a := f.a
-		main := a.MainWindow()
+		main := a.BrowserWindows()[0]
 		t0 := main.ActiveTabPeek()
 		t1 := main.AddTab()
 		t2 := main.AddTab()
@@ -613,7 +605,7 @@ func TestDetachTabActiveIndexAndLegacyRebinding(t *testing.T) {
 		f := newBrowserFixture(t)
 		f.env.connectOK()
 		a := f.a
-		main := a.MainWindow()
+		main := a.BrowserWindows()[0]
 		t0 := main.ActiveTabPeek()
 		t1 := main.AddTab()
 		f.env.waitTabReady("t1 home ready", t1, f.home)
@@ -635,7 +627,7 @@ func TestDetachTabActiveIndexAndLegacyRebinding(t *testing.T) {
 		f := newBrowserFixture(t)
 		f.env.connectOK()
 		a := f.a
-		main := a.MainWindow()
+		main := a.BrowserWindows()[0]
 		t0 := main.ActiveTabPeek()
 		t1 := main.AddTab()
 		f.env.waitTabReady("t1 home ready", t1, f.home)
@@ -654,8 +646,8 @@ func TestDetachTabActiveIndexAndLegacyRebinding(t *testing.T) {
 		nw.Active.Set(0) // t1 chosen
 
 		nw2 := nw.DetachTab(t1)
-		if nw2 == nil || nw2 == nw || nw2 == main || nw2.main {
-			t.Fatalf("second DetachTab returned %+v, want another non-main window", nw2)
+		if nw2 == nil || nw2 == nw || nw2 == main {
+			t.Fatalf("second DetachTab returned %+v, want another peer window", nw2)
 		}
 		if got := nw2.Tabs.Peek(); len(got) != 1 || got[0] != t1 || nw2.Active.Peek() != 0 || t1.window != nw2 {
 			t.Fatalf("nw2 state: tabs=%v active=%d t1.window=%v", got, nw2.Active.Peek(), t1.window)
@@ -666,17 +658,17 @@ func TestDetachTabActiveIndexAndLegacyRebinding(t *testing.T) {
 		if got := a.BrowserWindows(); len(got) != 3 || got[0] != main || got[1] != nw || got[2] != nw2 {
 			t.Fatalf("BrowserWindows() = %v, want [main nw nw2]", got)
 		}
-		if a.MainWindow() != main || a.legacyTab != t0 || len(main.Tabs.Peek()) != 1 || main.Tabs.Peek()[0] != t0 {
+		if a.BrowserWindows()[0] != main || a.legacyTab != t0 || len(main.Tabs.Peek()) != 1 || main.Tabs.Peek()[0] != t0 {
 			t.Fatal("moving tabs between detached windows changed the main window or legacy binding")
 		}
 	})
 }
 
-func TestDetachOnlyTabFromMainCreatesFreshHomeTab(t *testing.T) {
+func TestDetachOnlyTabLeavesSourceEmptyAndKeepsLiveLegacyTab(t *testing.T) {
 	f := newBrowserFixture(t)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	old := main.ActiveTabPeek()
 	if err := a.OpenAddress(f.docs); err != nil {
 		t.Fatalf("OpenAddress(docs): %v", err)
@@ -692,32 +684,23 @@ func TestDetachOnlyTabFromMainCreatesFreshHomeTab(t *testing.T) {
 	if nw == nil {
 		t.Fatal("DetachTab(old) returned nil")
 	}
-	tabs := main.Tabs.Peek()
-	if len(tabs) != 1 || tabs[0] == nil || tabs[0] == old {
-		t.Fatalf("main tabs after detaching its only tab = %v, want one fresh tab", tabs)
+	if tabs := main.Tabs.Peek(); len(tabs) != 0 {
+		t.Fatalf("source tabs after detaching its only tab = %v, want empty for the UI layer to close", tabs)
 	}
-	fresh := tabs[0]
-	if fresh.ID == old.ID || fresh.window != main || old.window != nw || old.closed || fresh.closed {
-		t.Fatalf("window/identity after detach: fresh.id=%q old.window=%v fresh.window=%v old.closed=%v fresh.closed=%v", fresh.ID, old.window, fresh.window, old.closed, fresh.closed)
+	if main.Active.Peek() != 0 || main.ActiveTabPeek() != nil || main.ActiveTab() != nil {
+		t.Fatalf("empty source active state = %d (%v), want 0 (nil)", main.Active.Peek(), main.ActiveTabPeek())
 	}
-	if main.Active.Peek() != 0 || main.ActiveTabPeek() != fresh || main.ActiveTab() != fresh {
-		t.Fatalf("main active after auto replacement = %d (%v), want fresh tab at 0", main.Active.Peek(), main.ActiveTabPeek())
-	}
-	if a.legacyTab != fresh || a.CurrentPath != fresh.CurrentPath || a.Entries != fresh.Entries || a.Selected != fresh.Selected || a.CanBack != fresh.CanBack || a.CanForward != fresh.CanForward {
-		t.Fatal("legacy compatibility layer not rebound to the auto-created tab")
-	}
-	if fresh.CurrentPath.Peek() != f.home || fresh.NavPhase.Peek() != NavLoading {
-		t.Fatalf("fresh tab did not start loading home immediately: path=%q nav=%v", fresh.CurrentPath.Peek(), fresh.NavPhase.Peek())
-	}
-	f.env.waitTabReady("auto-created fresh tab home ready", fresh, f.home)
-	if got := entryNames(fresh.Entries.Peek()); !reflect.DeepEqual(got, []string{"a.txt", "b.txt", "c.txt", "clip.mp4", "docs"}) {
-		t.Fatalf("fresh tab entries = %v, want home listing", got)
+	if old.window != nw || old.closed {
+		t.Fatalf("moved tab window=%v closed=%v, want destination %v and live", old.window, old.closed, nw)
 	}
 	if got := nw.Tabs.Peek(); len(got) != 1 || got[0] != old || nw.Active.Peek() != 0 || nw.ActiveTabPeek() != old {
 		t.Fatalf("detached window state: tabs=%v active=%d", got, nw.Active.Peek())
 	}
-	if got := a.BrowserWindows(); len(got) != 2 || got[0] != main || got[1] != nw || a.MainWindow() != main {
+	if got := a.BrowserWindows(); len(got) != 2 || got[0] != main || got[1] != nw {
 		t.Fatalf("BrowserWindows() = %v, want [main nw]", got)
+	}
+	if a.legacyTab != old || a.CurrentPath != old.CurrentPath || a.Entries != old.Entries || a.Selected != old.Selected || a.CanBack != old.CanBack || a.CanForward != old.CanForward {
+		t.Fatal("legacy compatibility layer does not follow the only live tab into its new window")
 	}
 
 	// The detached tab keeps its path, selection and sort order.
@@ -731,26 +714,13 @@ func TestDetachOnlyTabFromMainCreatesFreshHomeTab(t *testing.T) {
 		t.Fatalf("detached old tab lastSelection=%v sort=%+v", old.lastSelection, old.SortOrder.Peek())
 	}
 
-	// Legacy wrappers now drive the fresh tab, not the detached one.
+	// Legacy wrappers drive the only live tab, now living in the new window.
 	if err := a.OpenAddress(f.etc); err != nil {
 		t.Fatalf("OpenAddress(/etc) via legacy wrapper: %v", err)
 	}
-	f.env.waitTabReady("legacy wrapper drives fresh tab", fresh, f.etc)
-	if fresh.CurrentPath.Peek() != f.etc || a.CurrentPath.Peek() != f.etc {
-		t.Fatalf("fresh tab path=%q legacy=%q, want /etc", fresh.CurrentPath.Peek(), a.CurrentPath.Peek())
-	}
-	if old.CurrentPath.Peek() != f.docs || old.NavPhase.Peek() != NavReady {
-		t.Fatalf("legacy navigation leaked into detached tab: path=%q nav=%v", old.CurrentPath.Peek(), old.NavPhase.Peek())
-	}
-
-	// The detached tab still refreshes independently.
-	old.Refresh()
-	if old.NavPhase.Peek() != NavLoading {
-		t.Fatalf("detached tab Refresh did not enter loading: %v", old.NavPhase.Peek())
-	}
-	f.env.waitTabReady("detached old tab refreshed", old, f.docs)
-	if fresh.CurrentPath.Peek() != f.etc || fresh.NavPhase.Peek() != NavReady {
-		t.Fatalf("detached tab Refresh changed fresh tab: path=%q nav=%v", fresh.CurrentPath.Peek(), fresh.NavPhase.Peek())
+	f.env.waitTabReady("legacy wrapper drives the moved tab", old, f.etc)
+	if old.CurrentPath.Peek() != f.etc || a.CurrentPath.Peek() != f.etc {
+		t.Fatalf("moved tab path=%q legacy=%q, want /etc", old.CurrentPath.Peek(), a.CurrentPath.Peek())
 	}
 }
 
@@ -759,7 +729,7 @@ func TestRemoveBrowserWindowCancelsPendingTabWork(t *testing.T) {
 		f := newBrowserFixture(t)
 		f.env.connectOK()
 		a := f.a
-		main := a.MainWindow()
+		main := a.BrowserWindows()[0]
 		t0 := main.ActiveTabPeek()
 		t1 := main.AddTab()
 		f.env.waitTabReady("t1 home ready", t1, f.home)
@@ -802,7 +772,7 @@ func TestRemoveBrowserWindowCancelsPendingTabWork(t *testing.T) {
 		if t1.navCancel != nil {
 			t.Fatal("RemoveBrowserWindow left navCancel set")
 		}
-		if got := a.BrowserWindows(); len(got) != 1 || got[0] != main || a.MainWindow() != main {
+		if got := a.BrowserWindows(); len(got) != 1 || got[0] != main || a.BrowserWindows()[0] != main {
 			t.Fatalf("BrowserWindows() after RemoveBrowserWindow = %v", got)
 		}
 		if t0.closed || t0.CurrentPath.Peek() != f.home || t0.NavPhase.Peek() != NavReady || a.legacyTab != t0 {
@@ -839,7 +809,7 @@ func TestRemoveBrowserWindowCancelsPendingTabWork(t *testing.T) {
 		)
 		f.env.connectOK()
 		a := f.a
-		main := a.MainWindow()
+		main := a.BrowserWindows()[0]
 		t1 := main.AddTab()
 		f.env.waitTabReady("t1 home ready with symlink", t1, f.home)
 		dw := main.DetachTab(t1)
@@ -904,7 +874,7 @@ func TestMultiTabNavigationSelectionAndSortAreIndependent(t *testing.T) {
 	f := newBrowserFixture(t)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	tB := main.AddTab()
 	f.env.waitTabReady("tB home ready", tB, f.home)
@@ -1098,7 +1068,7 @@ func TestSetShowHiddenFiltersEveryTabAndPrunesSelections(t *testing.T) {
 	)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	t1 := main.AddTab()
 	f.env.waitTabReady("t1 home ready", t1, f.home)
@@ -1207,7 +1177,7 @@ func TestMultiTabDisconnectClearsAndReconnectRestoresPaths(t *testing.T) {
 	f := newBrowserFixture(t)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	tB := main.AddTab()
 	tC := main.AddTab()
@@ -1376,7 +1346,7 @@ func TestLegacyAppWrappersStayOnLegacyTab(t *testing.T) {
 	f := newBrowserFixture(t)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	tB := main.AddTab()
 	f.env.waitTabReady("tB home ready", tB, f.home)

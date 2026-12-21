@@ -27,7 +27,7 @@ func tabsLayoutVisible(tt *mgo.Tester) []mgo.AccessInfo {
 // has loaded the remote home directory.
 func tabsLayoutAddViaPlus(t *testing.T, h *shellTestHarness, want int) {
 	t.Helper()
-	tt, win := h.tt, h.a.MainWindow()
+	tt, win := h.tt, h.a.BrowserWindows()[0]
 	if err := tt.Click("新建标签页"); err != nil {
 		t.Fatalf("click 新建标签页 with %d tabs: %v", want-1, err)
 	}
@@ -85,7 +85,7 @@ func TestTabsNewButtonBesideLastTab(t *testing.T) {
 				t.Logf("width=%.0f tabs=%d visible=%d list=%.1f..%.1f (w=%.1f) lastTab=%.1f..%.1f active=%d plus=%.1f..%.1f gap=%.1f rightSpace=%.1f",
 					width, count, len(visible),
 					list.Bounds.X, list.Bounds.X+list.Bounds.W, list.Bounds.W,
-					last.Bounds.X, lastRight, h.a.MainWindow().Active.Peek(),
+					last.Bounds.X, lastRight, h.a.BrowserWindows()[0].Active.Peek(),
 					plus.Bounds.X, plus.Bounds.X+plus.Bounds.W, gap,
 					width-(plus.Bounds.X+plus.Bounds.W))
 
@@ -149,7 +149,7 @@ func TestTabsNewButtonBesideLastTab(t *testing.T) {
 					}
 				}
 				// The tab that was just added is chosen and scrolled into view.
-				active := h.a.MainWindow().Active.Peek()
+				active := h.a.BrowserWindows()[0].Active.Peek()
 				if active != count-1 {
 					t.Fatalf("active tab = %d, want %d", active, count-1)
 				}
@@ -175,7 +175,7 @@ func TestTabsOverflowInteractions(t *testing.T) {
 	const width, height = float32(900), float32(720)
 	h := shellTestMount(t, fs, config.Default(), width, height)
 	tt := h.tt
-	win := h.a.MainWindow()
+	win := h.a.BrowserWindows()[0]
 	h.connect("h.example", "u", 22)
 	for have := 1; have < 15; have++ {
 		tabsLayoutAddViaPlus(t, h, have+1)

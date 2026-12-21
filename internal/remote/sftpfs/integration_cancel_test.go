@@ -291,7 +291,7 @@ func newAppHarness(t *testing.T, srv *testServer) *appHarness {
 }
 
 func (h *appHarness) tab() *app.BrowserTab {
-	tabs := h.a.MainWindow().Tabs.Peek()
+	tabs := h.a.BrowserWindows()[0].Tabs.Peek()
 	if len(tabs) == 0 {
 		h.t.Fatal("main window has no tab")
 	}

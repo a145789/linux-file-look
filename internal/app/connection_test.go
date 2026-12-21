@@ -57,7 +57,7 @@ func TestNewDefaultsWithoutStartingConnection(t *testing.T) {
 	if got := a.Viewers(); len(got) != 0 {
 		t.Fatalf("initial viewers = %v, want none", got)
 	}
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	if main == nil || len(a.BrowserWindows()) != 1 || a.BrowserWindows()[0] != main {
 		t.Fatalf("initial windows = %v, main=%v, want just the main window", a.BrowserWindows(), main)
 	}

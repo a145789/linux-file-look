@@ -22,7 +22,7 @@ func addressBlurConnected(t *testing.T) (*shellTestHarness, *mgo.Tester, *app.Br
 	h := shellTestMount(t, shellTestNewFS(), config.Default(), 1000, 640)
 	h.connect("h.example", "u", 22)
 	tt := h.tt
-	tab := h.a.MainWindow().ActiveTabPeek()
+	tab := h.a.BrowserWindows()[0].ActiveTabPeek()
 	if tab == nil {
 		t.Fatal("no active tab after connecting")
 	}

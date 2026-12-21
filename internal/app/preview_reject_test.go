@@ -500,7 +500,7 @@ func TestPendingPreflightCanceledWithoutNotice(t *testing.T) {
 		env, fsys, a, binaryEntry, _ := newEnv(t)
 		var opened []viewerOpenCall
 		a.SetViewerHooks(func(v *Viewer, created bool) { opened = append(opened, viewerOpenCall{v, created}) }, nil)
-		main := a.MainWindow()
+		main := a.BrowserWindows()[0]
 		tab := main.AddTab()
 		env.waitTabReady("second tab ready", tab, home)
 		entered, release := blockRead(fsys, binaryPath)
@@ -535,7 +535,7 @@ func TestPendingPreflightCanceledWithoutNotice(t *testing.T) {
 		env, fsys, a, binaryEntry, goodEntry := newEnv(t)
 		var opened []viewerOpenCall
 		a.SetViewerHooks(func(v *Viewer, created bool) { opened = append(opened, viewerOpenCall{v, created}) }, nil)
-		main := a.MainWindow()
+		main := a.BrowserWindows()[0]
 		tab := main.AddTab()
 		env.waitTabReady("batch cancel tab ready", tab, home)
 		entered, release := blockRead(fsys, binaryPath)

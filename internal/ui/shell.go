@@ -13,27 +13,32 @@ import (
 	"linux-file-look/internal/remote"
 )
 
-// Root returns the view function for Linux File Look's main browser window.
-// Each browser window (main or detached) has its own tab strip; all windows
-// share the App's single connection and viewer registry.
+// Root returns the view function for the startup browser window. Every
+// browser window has the same view, tab strip and lifecycle; all share the
+// App's single connection and viewer registry.
 //
 // The view runs once as the window opens and builds the shell from MyGo's
 // default controls. What changes afterwards is driven by bindings, mgo.Show /
 // mgo.For / mgo.DynamicOn and watches; every command goes through the app
 // model, never to SFTP directly.
 func Root(a *app.App) func() {
-	return browserRoot(a, a.MainWindow(), true)
+	windows := a.BrowserWindows()
+	if len(windows) == 0 {
+		return func() {}
+	}
+	return browserRoot(a, windows[0], true)
 }
 
-func browserRoot(a *app.App, win *app.BrowserWindow, isMain bool) func() {
+// browserRoot builds one peer browser window's view. replayStartup is true
+// only for the startup window so it shows notices published before its view
+// existed; it does not grant any ownership or closing privilege.
+func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() {
 	return func() {
 		c := mgo.Current()
 		applyExplorerTheme(c)
-		installNotices(a, win.ID, isMain)
-		if isMain {
-			a.Attach(c.Post, c.After)
-		}
+		installNotices(a, win.ID, replayStartup)
 		mgr := managerFor(a)
+		mgr.attachDispatcher(win.ID, c.Post, c.After)
 		native := mygo.CurrentWindow()
 		if native != nil {
 			mgr.attachBrowser(win, native)
@@ -42,24 +47,22 @@ func browserRoot(a *app.App, win *app.BrowserWindow, isMain bool) func() {
 		connUI := newConnectionUI(a)
 		connUI.Dialogs()
 
-		if isMain {
-			mgo.OnCleanup(func() { mgr.mainWindowClosed() })
-			// Persist the table's column order and widths as the user changes
-			// them. Only the main window owns this preference; the first run
-			// only observes the layout loaded from config.
-			layoutLoaded := false
-			mgo.WatchFunc(func() mgo.TableLayout {
-				return a.TableLayout.Get()
-			}, func(layout, _ mgo.TableLayout) {
-				if !layoutLoaded {
-					layoutLoaded = true
-					return
-				}
-				a.SaveTableLayout(layout)
-			}, mgo.TableLayout.Equal)
-		} else {
-			mgo.OnCleanup(func() { mgr.detachedBrowserClosed(win) })
-		}
+		mgo.OnCleanup(func() { mgr.browserClosed(win) })
+		// Persist the table's column order and widths as the user changes
+		// them. The layout is shared by every browser window, and every window
+		// keeps saving it while it lives; closing any one window cannot stop
+		// persistence for the others. The first callback only observes the
+		// layout loaded from config.
+		layoutLoaded := false
+		mgo.WatchFunc(func() mgo.TableLayout {
+			return a.TableLayout.Get()
+		}, func(layout, _ mgo.TableLayout) {
+			if !layoutLoaded {
+				layoutLoaded = true
+				return
+			}
+			a.SaveTableLayout(layout)
+		}, mgo.TableLayout.Equal)
 		browserShortcuts(win, mgr)
 
 		if native != nil {
@@ -146,10 +149,13 @@ func startDownloadDialogForTab(a *app.App, tab *app.BrowserTab) {
 	startDownloadDialogForEntry(a, entry)
 }
 
-// startDownloadDialog starts the dialog for the legacy primary tab.
+// startDownloadDialog starts the dialog for the legacy primary tab, using
+// the first remaining browser only as a compatibility fallback.
 func startDownloadDialog(a *app.App) {
-	if t := a.MainWindow().ActiveTabPeek(); t != nil {
-		startDownloadDialogForTab(a, t)
+	if wins := a.BrowserWindows(); len(wins) > 0 {
+		if t := wins[0].ActiveTabPeek(); t != nil {
+			startDownloadDialogForTab(a, t)
+		}
 	}
 }
 

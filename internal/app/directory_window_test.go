@@ -17,16 +17,16 @@ func directoryWindowEntryNames(tab *BrowserTab) []string {
 }
 
 // TestOpenDirectoryInNewWindowCreatesIndependentWindow covers the app-layer
-// contract of the context menu's "在新窗口打开": a new non-main BrowserWindow
-// with a single new tab loads dir on the App's existing session, while the
-// main window, its tabs and their history/selection stay untouched. Each
-// window then browses independently, survives the shared disconnect/reconnect,
-// and closing one does not disturb another.
+// contract of the context menu's "在新窗口打开": a new peer BrowserWindow with
+// a single new tab loads dir on the App's existing session, while the source
+// window, its tabs and their history/selection stay untouched. Each window
+// then browses independently, survives the shared disconnect/reconnect, and
+// closing one does not disturb another.
 func TestOpenDirectoryInNewWindowCreatesIndependentWindow(t *testing.T) {
 	f := newBrowserFixture(t)
 	f.env.connectOK()
 	a := f.a
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	t0 := main.ActiveTabPeek()
 	t0.Selected.Replace(f.docs + "/note.txt")
 	t0.SyncSelection([]string{f.docs + "/note.txt"})
@@ -48,14 +48,14 @@ func TestOpenDirectoryInNewWindowCreatesIndependentWindow(t *testing.T) {
 
 	// Open /etc in a new window through the app method the UI menu calls.
 	nw := a.OpenDirectoryInNewWindow(f.etc)
-	if nw == nil || nw == main || nw.main {
-		t.Fatalf("OpenDirectoryInNewWindow returned %+v, want a new non-main window", nw)
+	if nw == nil || nw == main {
+		t.Fatalf("OpenDirectoryInNewWindow returned %+v, want a new peer window", nw)
 	}
 	if nw.ID == "" || nw.ID == main.ID || nw.app != a {
 		t.Fatalf("new window identity: id=%q app=%v", nw.ID, nw.app)
 	}
-	if got := a.BrowserWindows(); len(got) != 2 || got[0] != main || got[1] != nw || a.MainWindow() != main {
-		t.Fatalf("BrowserWindows() = %v, want [main nw] with main first", got)
+	if got := a.BrowserWindows(); len(got) != 2 || got[0] != main || got[1] != nw || a.BrowserWindows()[0] != main {
+		t.Fatalf("BrowserWindows() = %v, want [first nw] in creation order", got)
 	}
 	newTabs := nw.Tabs.Peek()
 	if len(newTabs) != 1 || newTabs[0] == nil {
@@ -152,8 +152,8 @@ func TestOpenDirectoryInNewWindowCreatesIndependentWindow(t *testing.T) {
 	// A second directory window is a third independent window; its path is
 	// cleaned and it shares the very same session.
 	nw2 := a.OpenDirectoryInNewWindow(f.sub + "/")
-	if nw2 == nil || nw2 == main || nw2 == nw || nw2.main {
-		t.Fatalf("second OpenDirectoryInNewWindow returned %+v, want a fresh non-main window", nw2)
+	if nw2 == nil || nw2 == main || nw2 == nw {
+		t.Fatalf("second OpenDirectoryInNewWindow returned %+v, want a fresh peer window", nw2)
 	}
 	if got := a.BrowserWindows(); len(got) != 3 || got[0] != main || got[1] != nw || got[2] != nw2 {
 		t.Fatalf("BrowserWindows() = %v, want [main nw nw2]", got)
@@ -177,7 +177,7 @@ func TestOpenDirectoryInNewWindowCreatesIndependentWindow(t *testing.T) {
 	}
 
 	// Closing the second window removes only that window and cancels its tab;
-	// the main window and the first new window keep browsing.
+	// the startup window and the first new window keep browsing.
 	a.RemoveBrowserWindow(nw2)
 	if got := a.BrowserWindows(); len(got) != 2 || got[0] != main || got[1] != nw {
 		t.Fatalf("BrowserWindows() after closing nw2 = %v, want [main nw]", got)
@@ -247,5 +247,55 @@ func TestOpenDirectoryInNewWindowCreatesIndependentWindow(t *testing.T) {
 	a.Shutdown()
 	if got := a.OpenDirectoryInNewWindow(f.etc); got != nil {
 		t.Fatalf("OpenDirectoryInNewWindow after Shutdown = %v, want nil", got)
+	}
+}
+
+// TestClosingPeerKeepsViewerUntilLastWindow checks the preview boundary of
+// peer-window cleanup: closing a non-last directory window leaves the app and
+// its already-open preview alone, while closing the last directory window
+// shuts the app down and closes its viewers through the normal Shutdown path.
+func TestClosingPeerKeepsViewerUntilLastWindow(t *testing.T) {
+	f := newBrowserFixture(t)
+	f.env.connectOK()
+	a := f.a
+	initial := a.BrowserWindows()[0]
+	clipEntry, ok := findEntry(a.Entries.Peek(), f.home+"/clip.mp4")
+	if !ok {
+		t.Fatal("fixture is missing clip.mp4")
+	}
+	viewer := a.OpenViewer(clipEntry)
+	if viewer == nil || len(a.Viewers()) != 1 {
+		t.Fatalf("opening clip.mp4 created %v, want one viewer", a.Viewers())
+	}
+
+	peer := a.OpenDirectoryInNewWindow(f.etc)
+	if peer == nil {
+		t.Fatal("opening a peer window failed")
+	}
+	f.env.waitTabReady("peer ready with viewer open", peer.ActiveTabPeek(), f.etc)
+
+	a.RemoveBrowserWindow(initial)
+	if got := a.BrowserWindows(); len(got) != 1 || got[0] != peer {
+		t.Fatalf("BrowserWindows after closing startup peer = %v, want only the other peer", got)
+	}
+	if viewer.closed || a.ViewerForPath(clipEntry.Path) != viewer || len(a.Viewers()) != 1 {
+		t.Fatal("closing a non-last directory window closed its viewer")
+	}
+	if a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
+		t.Fatal("closing a non-last directory window closed the shared session")
+	}
+
+	a.RemoveBrowserWindow(peer)
+	if got := a.BrowserWindows(); len(got) != 0 {
+		t.Fatalf("BrowserWindows after closing last peer = %v, want none", got)
+	}
+	if !viewer.closed || a.ViewerForPath(clipEntry.Path) != nil || len(a.Viewers()) != 0 {
+		t.Fatalf("closing the last directory window left its viewer open: closed=%v viewers=%v", viewer.closed, a.Viewers())
+	}
+	if a.sessionFS != nil || a.sessionCloser != nil {
+		t.Fatal("closing the last directory window left the shared session open")
+	}
+	if got := a.OpenDirectoryInNewWindow(f.etc); got != nil {
+		t.Fatalf("OpenDirectoryInNewWindow after closing last peer = %v, want nil", got)
 	}
 }

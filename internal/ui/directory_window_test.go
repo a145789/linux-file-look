@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -66,7 +67,7 @@ func TestDirectoryCellMenuOpensInNewWindow(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1280, 800)
 	tt := h.tt
-	a, win := h.a, h.a.MainWindow()
+	a, win := h.a, h.a.BrowserWindows()[0]
 	h.connect("h.example", "u", 22)
 
 	// Give the main tab history home -> u and a selection.
@@ -166,8 +167,8 @@ func TestDirectoryCellMenuOpensInNewWindow(t *testing.T) {
 	if got := directoryWindowConnectorCalls(h); got != connectorCalls {
 		t.Errorf("opening the directory window opened a new connection: calls %d -> %d", connectorCalls, got)
 	}
-	if a.Phase.Peek() != app.PhaseConnected || a.MainWindow() != win {
-		t.Errorf("app phase/main window changed: phase=%v main=%v", a.Phase.Peek(), a.MainWindow())
+	if a.Phase.Peek() != app.PhaseConnected || a.BrowserWindows()[0] != win {
+		t.Errorf("app phase/main window changed: phase=%v main=%v", a.Phase.Peek(), a.BrowserWindows()[0])
 	}
 
 	// It loads to completion and lists the directory.
@@ -247,7 +248,7 @@ func TestDirectoryBlankMenuTargetsSelectedOrDefault(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1100, 720)
 	tt := h.tt
-	a, win := h.a, h.a.MainWindow()
+	a, win := h.a, h.a.BrowserWindows()[0]
 	h.connect("h.example", "u", 22)
 	mainTab := win.ActiveTabPeek()
 
@@ -426,32 +427,31 @@ func TestDirectoryBlankMenuTargetsSelectedOrDefault(t *testing.T) {
 	shellTestCheckDiagnostics(t, tt)
 }
 
-// TestDirectoryWindowCleanupWithMainWindow checks the manager's lifetime
-// rules for directory windows under the Tester: closing one detaches only its
-// own model; closing the main window runs the unified cleanup (every tab's
-// work is stopped, the app shuts down and its manager is forgotten), and no
-// more directory windows can be opened afterwards.
-func TestDirectoryWindowCleanupWithMainWindow(t *testing.T) {
+// TestDirectoryWindowCleanupUsesPeerLifecycle checks that the startup window
+// has no special closing power. Closing it removes only its model and hands
+// the dispatcher to a surviving window; closing peers in any order leaves the
+// others working, and only the last remaining window shuts the app down.
+func TestDirectoryWindowCleanupUsesPeerLifecycle(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1000, 640)
-	tt := h.tt
-	a, win := h.a, h.a.MainWindow()
+	ttInitial := h.tt
+	a, initial := h.a, h.a.BrowserWindows()[0]
 	h.connect("h.example", "u", 22)
 	mgr := managerFor(a)
 
 	openDocs := func() *app.BrowserWindow {
 		t.Helper()
-		if err := tt.RightClick("docs"); err != nil {
+		if err := ttInitial.RightClick("docs"); err != nil {
 			t.Fatalf("right-click docs: %v", err)
 		}
-		tt.Frame()
-		if err := tt.ChooseMenuItem("在新窗口打开"); err != nil {
+		ttInitial.Frame()
+		if err := ttInitial.ChooseMenuItem("在新窗口打开"); err != nil {
 			t.Fatalf("choose 在新窗口打开: %v", err)
 		}
-		tt.Frame()
+		ttInitial.Frame()
 		wins := a.BrowserWindows()
 		nw := wins[len(wins)-1]
-		if nw == nil || nw == win || len(wins) < 2 {
+		if nw == nil || nw == initial || len(wins) < 2 {
 			t.Fatalf("no new window after choosing 在新窗口打开: %v", wins)
 		}
 		tab := nw.ActiveTabPeek()
@@ -465,44 +465,128 @@ func TestDirectoryWindowCleanupWithMainWindow(t *testing.T) {
 	if first == second {
 		t.Fatalf("two opens returned the same window %v", first)
 	}
-	if got := a.BrowserWindows(); len(got) != 3 || got[0] != win || got[1] != first || got[2] != second {
-		t.Fatalf("BrowserWindows = %v, want [main first second]", got)
+	if got := a.BrowserWindows(); len(got) != 3 || got[0] != initial || got[1] != first || got[2] != second {
+		t.Fatalf("BrowserWindows = %v, want [startup first second]", got)
 	}
-	firstTab, secondTab := first.ActiveTabPeek(), second.ActiveTabPeek()
+	initialTab, firstTab, secondTab := initial.ActiveTabPeek(), first.ActiveTabPeek(), second.ActiveTabPeek()
 
-	// Closing the first directory window leaves the main window and the
-	// second directory window intact.
-	mgr.closeBrowserWindow(first)
-	tt.Frame()
-	if got := a.BrowserWindows(); len(got) != 2 || got[0] != win || got[1] != second {
-		t.Fatalf("BrowserWindows after closing first = %v, want [main second]", got)
+	// Mount a Tester for the second window so it can host app-level dispatch
+	// after the startup window's Tester closes.
+	ttSecond := mgo.NewTester(browserRoot(a, second, false), 1000, 640)
+	ttSecondClosed := false
+	t.Cleanup(func() {
+		if !ttSecondClosed {
+			ttSecond.Close()
+		}
+	})
+	ttSecond.Frame()
+
+	// Closing the startup window removes only it. The session, manager and
+	// two surviving windows remain, and dispatch moves to the surviving root.
+	ttInitial.Close()
+	h.closed = true
+	h.tt = ttSecond
+	if got := a.BrowserWindows(); len(got) != 2 || got[0] != first || got[1] != second {
+		t.Fatalf("BrowserWindows after closing startup window = %v, want [first second]", got)
 	}
-	if secondTab.CurrentPath.Peek() != "/home/u/docs" || secondTab.NavPhase.Peek() != app.NavReady {
-		t.Errorf("closing the first directory window disturbed the second: path=%q nav=%v", secondTab.CurrentPath.Peek(), secondTab.NavPhase.Peek())
+	if a.Phase.Peek() != app.PhaseConnected {
+		t.Fatalf("phase after closing startup window = %v, want connected", a.Phase.Peek())
 	}
-	if firstTab.CurrentPath.Peek() != "/home/u/docs" || a.Phase.Peek() != app.PhaseConnected {
-		t.Errorf("closing the first directory window changed the app: first=%q phase=%v", firstTab.CurrentPath.Peek(), a.Phase.Peek())
+	if _, ok := windowManagers.Load(a); !ok {
+		t.Fatal("window manager removed while peer windows remain")
+	}
+	if firstTab == nil || secondTab == nil || initialTab == nil {
+		t.Fatal("fixture windows are missing their tabs")
+	}
+	if got := directoryWindowSelected(firstTab); len(got) != 0 {
+		t.Fatalf("first window unexpectedly has a selection: %v", got)
 	}
 	firstTab.Refresh()
-	tt.Frame()
-	if firstTab.NavPhase.Peek() != app.NavReady {
-		t.Errorf("closed window's tab restarted work: nav=%v", firstTab.NavPhase.Peek())
+	h.waitFor("first peer refreshes through the surviving dispatcher", func() bool {
+		return firstTab.CurrentPath.Peek() == "/home/u/docs" && firstTab.NavPhase.Peek() == app.NavReady
+	})
+	if secondTab.CurrentPath.Peek() != "/home/u/docs" || secondTab.NavPhase.Peek() != app.NavReady {
+		t.Fatalf("closing startup window disturbed second peer: path=%q nav=%v", secondTab.CurrentPath.Peek(), secondTab.NavPhase.Peek())
+	}
+	initialTab.Refresh()
+	ttSecond.Frame()
+	if initialTab.NavPhase.Peek() != app.NavReady || initialTab.CurrentPath.Peek() != "/home/u" {
+		t.Fatalf("closed startup tab restarted work: path=%q nav=%v", initialTab.CurrentPath.Peek(), initialTab.NavPhase.Peek())
+	}
+	a.Notify(app.NoticeInfo, "同伴窗口仍收到通知", "")
+	ttSecond.Frame()
+	if !ttSecond.HasText("同伴窗口仍收到通知") {
+		t.Fatalf("surviving window missed a notice after the startup window closed; texts: %q", ttSecond.Texts())
+	}
+	layout := mgo.TableLayout{
+		Order:  []string{"size", "type", "modified", "name"},
+		Widths: map[string]float32{"name": 236, "modified": 160, "type": 100, "size": 90},
+	}
+	a.TableLayout.Set(layout)
+	ttSecond.Frame()
+	var savedLayout mgo.TableLayout
+	if err := json.Unmarshal(h.savedConfig().TableColumns, &savedLayout); err != nil || !savedLayout.Equal(layout) {
+		t.Fatalf("layout change after startup window closed was not persisted: err=%v saved=%+v want=%+v", err, savedLayout, layout)
 	}
 
-	// Closing the main window is the app's unified cleanup: the manager goes
-	// away with the app, other windows' work stops, and new windows are
-	// refused because the app has shut down.
-	tt.Close()
-	h.closed = true
+	// A new peer can still be opened and loaded after the startup window is
+	// gone; its background results reach the surviving dispatcher too.
+	third := mgr.openDirectoryInNewWindow("/var")
+	if third == nil {
+		t.Fatal("OpenDirectoryInNewWindow after closing startup window returned nil")
+	}
+	thirdTab := third.ActiveTabPeek()
+	if thirdTab == nil {
+		t.Fatal("third window has no tab")
+	}
+	h.waitFor("third window ready after startup closed", func() bool {
+		return thirdTab.CurrentPath.Peek() == "/var" && thirdTab.NavPhase.Peek() == app.NavReady
+	})
+
+	// Closing a middle peer leaves both remaining windows intact.
+	mgr.closeBrowserWindow(first)
+	ttSecond.Frame()
+	if got := a.BrowserWindows(); len(got) != 2 || got[0] != second || got[1] != third {
+		t.Fatalf("BrowserWindows after closing first peer = %v, want [second third]", got)
+	}
+	if secondTab.CurrentPath.Peek() != "/home/u/docs" || secondTab.NavPhase.Peek() != app.NavReady ||
+		thirdTab.CurrentPath.Peek() != "/var" || thirdTab.NavPhase.Peek() != app.NavReady {
+		t.Fatalf("closing first peer disturbed others: second=%q/%v third=%q/%v",
+			secondTab.CurrentPath.Peek(), secondTab.NavPhase.Peek(), thirdTab.CurrentPath.Peek(), thirdTab.NavPhase.Peek())
+	}
+	firstTab.Refresh()
+	ttSecond.Frame()
+	if firstTab.NavPhase.Peek() != app.NavReady {
+		t.Fatalf("closed peer's tab restarted work: nav=%v", firstTab.NavPhase.Peek())
+	}
+
+	// Closing the dispatcher's window still leaves the last peer and session
+	// alive; only closing that final window shuts the app down.
+	ttSecond.Close()
+	ttSecondClosed = true
+	if got := a.BrowserWindows(); len(got) != 1 || got[0] != third {
+		t.Fatalf("BrowserWindows after closing second peer = %v, want [third]", got)
+	}
+	if a.Phase.Peek() != app.PhaseConnected || thirdTab.CurrentPath.Peek() != "/var" || thirdTab.NavPhase.Peek() != app.NavReady {
+		t.Fatalf("closing second peer disturbed last window: phase=%v path=%q nav=%v", a.Phase.Peek(), thirdTab.CurrentPath.Peek(), thirdTab.NavPhase.Peek())
+	}
+	if _, ok := windowManagers.Load(a); !ok {
+		t.Fatal("window manager removed before the last directory window closed")
+	}
+
+	mgr.closeBrowserWindow(third)
+	if got := a.BrowserWindows(); len(got) != 0 {
+		t.Fatalf("BrowserWindows after closing last directory window = %v, want none", got)
+	}
 	if _, ok := windowManagers.Load(a); ok {
-		t.Errorf("window manager still registered after the main window closed")
+		t.Fatal("window manager still registered after the last directory window closed")
 	}
 	if got := a.OpenDirectoryInNewWindow("/var"); got != nil {
-		t.Errorf("OpenDirectoryInNewWindow after closing the main window = %v, want nil", got)
+		t.Fatalf("OpenDirectoryInNewWindow after closing the last window = %v, want nil", got)
 	}
-	secondTab.Refresh()
-	secondTab.NavigateTo("/var")
-	if secondTab.CurrentPath.Peek() != "/home/u/docs" || secondTab.NavPhase.Peek() != app.NavReady {
-		t.Errorf("directory window's tab still worked after the main window closed: path=%q nav=%v", secondTab.CurrentPath.Peek(), secondTab.NavPhase.Peek())
+	thirdTab.Refresh()
+	thirdTab.NavigateTo("/home/u")
+	if thirdTab.CurrentPath.Peek() != "/var" || thirdTab.NavPhase.Peek() != app.NavReady {
+		t.Fatalf("last closed tab still worked: path=%q nav=%v", thirdTab.CurrentPath.Peek(), thirdTab.NavPhase.Peek())
 	}
 }

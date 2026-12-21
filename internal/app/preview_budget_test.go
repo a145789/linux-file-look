@@ -290,7 +290,7 @@ func TestPreviewBudgetTabCloseCancelsQueuedBatch(t *testing.T) {
 	env := newTestEnv(t, fsys)
 	env.connectOK()
 	a := env.app
-	main := a.MainWindow()
+	main := a.BrowserWindows()[0]
 	tab := main.AddTab()
 	env.waitTabReady("budget cancel tab ready", tab, home)
 

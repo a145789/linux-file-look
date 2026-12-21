@@ -2,6 +2,7 @@ package ui
 
 import (
 	"sync"
+	"time"
 
 	mygo "github.com/egoist/mygo"
 	mgo "github.com/egoist/mygo/ui"
@@ -10,8 +11,8 @@ import (
 	"linux-file-look/internal/preview"
 )
 
-// windowManager owns the native windows created for an App: one main browser
-// window, detached browser windows, and independent preview viewer windows.
+// windowManager owns the native windows created for an App: peer browser
+// windows and independent preview viewer windows.
 // It lives beside the root view so handlers deep in the tree can open, focus
 // and close windows without threading a manager through every component.
 //
@@ -21,11 +22,21 @@ import (
 type windowManager struct {
 	a *app.App
 
-	mu       sync.Mutex
-	native   bool
-	browsers map[string]*mygo.Window
-	viewers  map[string]*mygo.Window
-	cascade  int
+	mu           sync.Mutex
+	native       bool
+	browsers     map[string]*mygo.Window
+	viewers      map[string]*mygo.Window
+	dispatchers  map[string]windowDispatcher
+	dispatcherID string
+	cascade      int
+}
+
+// windowDispatcher carries one live browser window's main-thread scheduler.
+// The manager keeps the scheduler on a surviving window when its host closes,
+// so background results never depend on the startup window staying open.
+type windowDispatcher struct {
+	post  func(func())
+	after func(time.Duration, func()) func()
 }
 
 var windowManagers sync.Map // *app.App -> *windowManager
@@ -37,9 +48,10 @@ func managerFor(a *app.App) *windowManager {
 		return existing.(*windowManager)
 	}
 	m := &windowManager{
-		a:        a,
-		browsers: make(map[string]*mygo.Window),
-		viewers:  make(map[string]*mygo.Window),
+		a:           a,
+		browsers:    make(map[string]*mygo.Window),
+		viewers:     make(map[string]*mygo.Window),
+		dispatchers: make(map[string]windowDispatcher),
 	}
 	actual, loaded := windowManagers.LoadOrStore(a, m)
 	if loaded {
@@ -47,6 +59,25 @@ func managerFor(a *app.App) *windowManager {
 	}
 	a.SetViewerHooks(m.onViewerOpened, m.onViewerClosed)
 	return m
+}
+
+// attachDispatcher records a browser root's main-thread scheduler. The first
+// registered window (or the next survivor after its host closes) becomes the
+// app's dispatcher; already registered peers stay available as fallbacks.
+func (m *windowManager) attachDispatcher(windowID string, post func(func()), after func(time.Duration, func()) func()) {
+	if m == nil || windowID == "" || post == nil || after == nil {
+		return
+	}
+	m.mu.Lock()
+	m.dispatchers[windowID] = windowDispatcher{post: post, after: after}
+	attach := m.dispatcherID == "" || m.dispatcherID == windowID
+	if attach {
+		m.dispatcherID = windowID
+	}
+	m.mu.Unlock()
+	if attach {
+		m.a.Attach(post, after)
+	}
 }
 
 // attachBrowser registers the native window that is currently building the
@@ -68,16 +99,23 @@ func (m *windowManager) browserNative(win *app.BrowserWindow) *mygo.Window {
 	return m.browsers[win.ID]
 }
 
-// originLocked returns a screen position near the main window for cascading
-// new windows. Callers hold m.mu.
+// originLocked returns a screen position near the browser that initiated a
+// new window, falling back to the first live native browser. There is no
+// privileged main window. Callers hold m.mu.
 func (m *windowManager) originLocked() (int, int) {
-	if main := m.browsers[m.a.MainWindow().ID]; main != nil {
-		b := main.Bounds()
-		return b.X + 48, b.Y + 48
-	}
 	if cur := mygo.CurrentWindow(); cur != nil {
-		x, y := cur.Position()
-		return x + 48, y + 48
+		for _, browser := range m.browsers {
+			if browser == cur {
+				x, y := cur.Position()
+				return x + 48, y + 48
+			}
+		}
+	}
+	for _, win := range m.a.BrowserWindows() {
+		if native := m.browsers[win.ID]; native != nil {
+			b := native.Bounds()
+			return b.X + 48, b.Y + 48
+		}
 	}
 	return 120, 90
 }
@@ -92,8 +130,8 @@ func focusNative(w *mygo.Window) {
 	w.Focus()
 }
 
-// openBrowserWindow shows a detached browser window at pos (or cascaded from
-// the main window when pos is nil). It is a no-op without a native window.
+// openBrowserWindow shows a new browser window at pos (or cascaded from its
+// initiator when pos is nil). It is a no-op without a native window.
 func (m *windowManager) openBrowserWindow(win *app.BrowserWindow, pos *mygo.Point) {
 	if m == nil || win == nil {
 		return
@@ -174,7 +212,7 @@ func (m *windowManager) detachTab(win *app.BrowserWindow, tab *app.BrowserTab, a
 	if newWin == nil {
 		return
 	}
-	if win != m.a.MainWindow() && len(win.Tabs.Peek()) == 0 {
+	if len(win.Tabs.Peek()) == 0 {
 		m.closeBrowserWindow(win)
 	}
 	m.openBrowserWindow(newWin, pos)
@@ -205,22 +243,21 @@ func (m *windowManager) moveTabToEnd(win *app.BrowserWindow, tab *app.BrowserTab
 	win.Active.Set(len(tabs) - 1)
 }
 
-// closeTab removes a tab from win. The main window replaces its last tab with
-// a fresh one inside Win.CloseTab; a detached window whose last tab closes is
-// closed here (its cleanup removes the model from the app).
+// closeTab removes a tab from win. Every browser window follows the same rule:
+// closing its last tab closes that window, and its cleanup removes the model.
 func (m *windowManager) closeTab(win *app.BrowserWindow, i int) {
 	if m == nil || win == nil {
 		return
 	}
 	win.CloseTab(i)
-	if win != m.a.MainWindow() && len(win.Tabs.Peek()) == 0 {
+	if len(win.Tabs.Peek()) == 0 {
 		m.closeBrowserWindow(win)
 	}
 }
 
-// closeBrowserWindow closes one detached browser window and its tabs.
+// closeBrowserWindow closes one browser window and its tabs.
 func (m *windowManager) closeBrowserWindow(win *app.BrowserWindow) {
-	if m == nil || win == nil || win == m.a.MainWindow() {
+	if m == nil || win == nil {
 		return
 	}
 	m.mu.Lock()
@@ -231,18 +268,37 @@ func (m *windowManager) closeBrowserWindow(win *app.BrowserWindow) {
 		native.Close()
 		return
 	}
-	m.a.RemoveBrowserWindow(win)
+	m.browserClosed(win)
 }
 
-// detachedBrowserClosed is the cleanup of a detached browser window root.
-func (m *windowManager) detachedBrowserClosed(win *app.BrowserWindow) {
-	if m == nil || win == nil || win == m.a.MainWindow() {
+// browserClosed is the cleanup of any browser window root: the user closed it,
+// the manager closed it, or its last tab went away. It removes only that
+// window, handing the app-level dispatcher to a surviving peer if necessary.
+// Removing the last browser window shuts down the app and its previews.
+func (m *windowManager) browserClosed(win *app.BrowserWindow) {
+	if m == nil || win == nil {
 		return
 	}
 	m.mu.Lock()
 	delete(m.browsers, win.ID)
+	delete(m.dispatchers, win.ID)
+	var next windowDispatcher
+	nextID := ""
+	if m.dispatcherID == win.ID {
+		for id, dispatcher := range m.dispatchers {
+			nextID, next = id, dispatcher
+			break
+		}
+		m.dispatcherID = nextID
+	}
 	m.mu.Unlock()
+	if nextID != "" {
+		m.a.Attach(next.post, next.after)
+	}
 	m.a.RemoveBrowserWindow(win)
+	if len(m.a.BrowserWindows()) == 0 {
+		windowManagers.Delete(m.a)
+	}
 }
 
 // focusBrowserWindow brings an existing browser window to the front.
@@ -339,37 +395,4 @@ func (m *windowManager) closeAllViewerWindows() {
 	for _, w := range wins {
 		w.Close()
 	}
-}
-
-// mainWindowClosed runs when the main browser window closes: every other
-// window belongs to it, so they are closed and the app shuts down (cancelling
-// work, revoking stream tokens and releasing the SFTP session).
-func (m *windowManager) mainWindowClosed() {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	detached := make([]*mygo.Window, 0, len(m.browsers))
-	for id, w := range m.browsers {
-		if id == m.a.MainWindow().ID {
-			continue
-		}
-		detached = append(detached, w)
-	}
-	viewers := make([]*mygo.Window, 0, len(m.viewers))
-	for _, w := range m.viewers {
-		viewers = append(viewers, w)
-	}
-	m.browsers = make(map[string]*mygo.Window)
-	m.viewers = make(map[string]*mygo.Window)
-	m.mu.Unlock()
-
-	for _, w := range detached {
-		w.Close()
-	}
-	for _, w := range viewers {
-		w.Close()
-	}
-	m.a.Shutdown()
-	windowManagers.Delete(m.a)
 }

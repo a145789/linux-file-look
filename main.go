@@ -111,5 +111,5 @@ func start() {
 		StateKey:  "main",
 		Content:   mgo.View(ui.Root(a)),
 	})
-	logger.Printf("main window created")
+	logger.Printf("startup browser window created")
 }

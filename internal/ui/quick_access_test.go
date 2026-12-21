@@ -44,7 +44,7 @@ func quickAccessConnect(t *testing.T, h *shellTestHarness, id string) {
 	h.waitFor("connected as "+id, func() bool {
 		ap := h.a.ActiveProfile.Peek()
 		return h.a.Phase.Peek() == app.PhaseConnected && ap != nil && ap.ID == id &&
-			h.a.MainWindow().ActiveTabPeek().NavPhase.Peek() == app.NavReady
+			h.a.BrowserWindows()[0].ActiveTabPeek().NavPhase.Peek() == app.NavReady
 	})
 }
 
@@ -128,7 +128,7 @@ func TestQuickAccessSidebarLoadsFromConfigNavigatesAndIsolatesProfiles(t *testin
 	// directory's row.
 	tt.ClickAt(logBtn.Bounds.Center())
 	h.waitFor("/var/log ready", func() bool {
-		tab := h.a.MainWindow().ActiveTabPeek()
+		tab := h.a.BrowserWindows()[0].ActiveTabPeek()
 		return tab.CurrentPath.Peek() == "/var/log" && tab.NavPhase.Peek() == app.NavReady
 	})
 	logBtn, ok = quickAccessSidebarButton(tt, "log")
@@ -145,7 +145,7 @@ func TestQuickAccessSidebarLoadsFromConfigNavigatesAndIsolatesProfiles(t *testin
 		t.Fatalf("click 家目录: %v", err)
 	}
 	h.waitFor("home ready", func() bool {
-		tab := h.a.MainWindow().ActiveTabPeek()
+		tab := h.a.BrowserWindows()[0].ActiveTabPeek()
 		return tab.CurrentPath.Peek() == "/home/u" && tab.NavPhase.Peek() == app.NavReady
 	})
 	if logBtn, _ := quickAccessSidebarButton(tt, "log"); logBtn.Checked {
@@ -186,7 +186,7 @@ func TestQuickAccessSidebarLoadsFromConfigNavigatesAndIsolatesProfiles(t *testin
 	}
 	tt.ClickAt(docsBtn.Bounds.Center())
 	h.waitFor("/home/u/docs ready", func() bool {
-		tab := h.a.MainWindow().ActiveTabPeek()
+		tab := h.a.BrowserWindows()[0].ActiveTabPeek()
 		return tab.CurrentPath.Peek() == "/home/u/docs" && tab.NavPhase.Peek() == app.NavReady
 	})
 	if docsBtn, _ := quickAccessSidebarButton(tt, "docs"); !docsBtn.Checked {
@@ -457,7 +457,7 @@ func TestQuickAccessSidebarAfterDropAndReconnect(t *testing.T) {
 	}
 	h.waitFor("reconnected", func() bool {
 		return h.a.Phase.Peek() == app.PhaseConnected &&
-			h.a.MainWindow().ActiveTabPeek().NavPhase.Peek() == app.NavReady
+			h.a.BrowserWindows()[0].ActiveTabPeek().NavPhase.Peek() == app.NavReady
 	})
 	logBtn, ok = quickAccessSidebarButton(tt, "log")
 	if !ok || logBtn.Disabled {
@@ -465,7 +465,7 @@ func TestQuickAccessSidebarAfterDropAndReconnect(t *testing.T) {
 	}
 	tt.ClickAt(logBtn.Bounds.Center())
 	h.waitFor("/var/log after reconnect", func() bool {
-		tab := h.a.MainWindow().ActiveTabPeek()
+		tab := h.a.BrowserWindows()[0].ActiveTabPeek()
 		return tab.CurrentPath.Peek() == "/var/log" && tab.NavPhase.Peek() == app.NavReady
 	})
 	shellTestCheckDiagnostics(t, tt)

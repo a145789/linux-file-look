@@ -323,7 +323,7 @@ func TestCopyRemotePathsPublishesNotice(t *testing.T) {
 	h.a.Selected.Replace("/home/u/app.log", "/home/u/docs")
 	tt.Frame()
 
-	copySelectedPaths(h.a, h.a.MainWindow().ActiveTabPeek())
+	copySelectedPaths(h.a, h.a.BrowserWindows()[0].ActiveTabPeek())
 	tt.Frame()
 
 	if copied != "/home/u/app.log\n/home/u/docs" {
@@ -346,7 +346,7 @@ func TestCopyRemotePathsPublishesNotice(t *testing.T) {
 
 	// Copying again is a new event: it replaces the same visible toast ID
 	// rather than stacking duplicate cards in this window.
-	copySelectedPaths(h.a, h.a.MainWindow().ActiveTabPeek())
+	copySelectedPaths(h.a, h.a.BrowserWindows()[0].ActiveTabPeek())
 	tt.Frame()
 	if got := len(noticeStatusList(tt, "已复制远程路径")); got != 1 {
 		t.Errorf("repeat copy shows %d notice cards, want 1", got)
@@ -411,10 +411,10 @@ func TestNoticesReachEachWindowOnceWithoutReplay(t *testing.T) {
 	checkNoticeAtBottomRight(t, ttMain, "第一条通知", 1000, 640)
 
 	// A window opened after the first notice must not replay it.
-	mainWin := h.a.MainWindow()
-	tab := mainWin.ActiveTabPeek()
-	if tab == nil {
-		t.Fatal("main window has no active tab to detach")
+	mainWin := h.a.BrowserWindows()[0]
+	tab := mainWin.AddTab()
+	if mainWin.ActiveTabPeek() != tab {
+		t.Fatal("new tab is not active")
 	}
 	det := mainWin.DetachTab(tab)
 	if det == nil {

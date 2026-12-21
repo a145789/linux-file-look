@@ -93,7 +93,7 @@ func tabsDragTab(tt *mgo.Tester, from, to mgo.Point) {
 // loading the remote home directory.
 func tabsNewTabAtHome(t *testing.T, h *shellTestHarness) *app.BrowserTab {
 	t.Helper()
-	tt, win := h.tt, h.a.MainWindow()
+	tt, win := h.tt, h.a.BrowserWindows()[0]
 	tt.Key(mgo.Ctrl, mgo.KeyT)
 	h.waitFor("new tab ready at home", func() bool {
 		tabs := win.Tabs.Peek()
@@ -113,7 +113,7 @@ func tabsNewTabAtHome(t *testing.T, h *shellTestHarness) *app.BrowserTab {
 // tabsNavigateToRoot selects 根目录 / in the sidebar for the active tab.
 func tabsNavigateToRoot(t *testing.T, h *shellTestHarness, tab *app.BrowserTab) {
 	t.Helper()
-	tt, win := h.tt, h.a.MainWindow()
+	tt, win := h.tt, h.a.BrowserWindows()[0]
 	if err := tt.Click("根目录 /"); err != nil {
 		t.Fatalf("click 根目录 /: %v", err)
 	}
@@ -126,7 +126,7 @@ func tabsNavigateToRoot(t *testing.T, h *shellTestHarness, tab *app.BrowserTab) 
 // sidebar 根目录 /, then double-clicking the var row.
 func tabsOpenAtVar(t *testing.T, h *shellTestHarness) *app.BrowserTab {
 	t.Helper()
-	tt, win := h.tt, h.a.MainWindow()
+	tt, win := h.tt, h.a.BrowserWindows()[0]
 	tab := tabsNewTabAtHome(t, h)
 	tabsNavigateToRoot(t, h, tab)
 	row, ok := tt.Find("var")
@@ -153,7 +153,7 @@ func TestTabsStripAndNewTabActions(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1000, 640)
 	tt := h.tt
-	win := h.a.MainWindow()
+	win := h.a.BrowserWindows()[0]
 
 	// Disconnected: one fresh tab, titled neutrally and chosen.
 	list, ok := tt.AccessByRole(mgo.RoleTabList, "标签页")
@@ -285,13 +285,13 @@ func TestTabsStripAndNewTabActions(t *testing.T) {
 
 // Tabs close through Ctrl+W, Delete on the focused tab, and the (label-less)
 // close button on a tab. Each route selects the same neighbour the app model
-// chooses, and closing the main window's last tab replaces it with a fresh
-// tab at the home directory.
+// chooses, and closing the only remaining tab of the last directory window
+// closes that window and shuts the app down.
 func TestTabsCloseByShortcutDeleteAndButton(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1100, 700)
 	tt := h.tt
-	win := h.a.MainWindow()
+	win := h.a.BrowserWindows()[0]
 	h.connect("h.example", "u", 22)
 
 	tab0 := win.Tabs.Peek()[0]  // u at /home/u
@@ -400,25 +400,25 @@ func TestTabsCloseByShortcutDeleteAndButton(t *testing.T) {
 		t.Errorf("list/status not restored to var after closing the active tab; texts: %q", tt.Texts())
 	}
 
-	// Closing the only tab of the main window replaces it with a fresh tab at
-	// the home directory instead of leaving the window empty.
+	// Closing the only tab of a window closes that window. Here it is the
+	// last directory window, so its tab stops and the app shuts down.
 	old := win.Tabs.Peek()[0]
 	tt.Key(mgo.Ctrl, mgo.KeyW)
-	h.waitFor("fresh tab after closing the last tab", func() bool {
-		tabs := win.Tabs.Peek()
-		if len(tabs) != 1 || win.Active.Peek() != 0 || tabs[0] == old {
-			return false
-		}
-		return tabs[0].CurrentPath.Peek() == "/home/u" && tabs[0].NavPhase.Peek() == app.NavReady
-	})
-	if got := tabsTitles(tt); !slices.Equal(got, []string{"u"}) {
-		t.Errorf("visible tab titles after closing the last tab = %q, want [u]", got)
+	tt.Frame()
+	if got := h.a.BrowserWindows(); len(got) != 0 {
+		t.Fatalf("BrowserWindows after closing the last tab = %v, want none", got)
 	}
-	if info, ok := tt.AccessByRole(mgo.RoleTab, "u"); !ok || !info.Selected {
-		t.Errorf("fresh replacement tab should be chosen; info=%+v ok=%v", info, ok)
+	if got := win.Tabs.Peek(); len(got) != 0 || win.ActiveTabPeek() != nil {
+		t.Fatalf("closed window tabs = %v active=%v, want empty", got, win.ActiveTabPeek())
 	}
-	if !tt.HasExactText("app.log") || !tt.HasText("3 项") {
-		t.Errorf("fresh replacement tab did not load /home/u; texts: %q", tt.Texts())
+	old.Refresh()
+	old.NavigateTo("/home/u")
+	tt.Frame()
+	if old.CurrentPath.Peek() != "/var" || old.NavPhase.Peek() != app.NavReady {
+		t.Errorf("closed last window's tab still worked: path=%q nav=%v", old.CurrentPath.Peek(), old.NavPhase.Peek())
+	}
+	if got := h.a.OpenDirectoryInNewWindow("/var"); got != nil {
+		t.Errorf("OpenDirectoryInNewWindow after closing last tab = %v, want nil", got)
 	}
 	shellTestCheckDiagnostics(t, tt)
 }
@@ -430,7 +430,7 @@ func TestTabsKeepIndependentStateAndBindings(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1280, 800)
 	tt := h.tt
-	win := h.a.MainWindow()
+	win := h.a.BrowserWindows()[0]
 	h.connect("h.example", "u", 22)
 
 	tabU := win.Tabs.Peek()[0]
@@ -566,7 +566,7 @@ func TestTabsDragReorder(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1100, 700)
 	tt := h.tt
-	win := h.a.MainWindow()
+	win := h.a.BrowserWindows()[0]
 	h.connect("h.example", "u", 22)
 
 	t0 := win.Tabs.Peek()[0] // u at /home/u
@@ -656,17 +656,16 @@ func TestTabsDragReorder(t *testing.T) {
 	shellTestCheckDiagnostics(t, tt)
 }
 
-// Dragging a tab outside the window tears it out into a detached browser
-// window: the manager removes it from the source window, appends a window
-// holding just that tab with its path and listing intact, and a main window
-// left empty gets a fresh tab at home. Under a Tester no native window is
-// created; the model and manager are still updated, and closing the detached
-// window's last tab through the manager removes the detached window.
+// Dragging a tab outside the window tears it into a peer browser window: the
+// manager removes it from the source, preserves its path and listing in the
+// destination, and closes any source left empty, including the startup window.
+// Closing a peer's last tab removes only that window; the same rule reaches
+// the last directory window, which shuts the app down.
 func TestTabsDragOutCreatesBrowserWindow(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1000, 640)
 	tt := h.tt
-	a, win := h.a, h.a.MainWindow()
+	a, win := h.a, h.a.BrowserWindows()[0]
 	h.connect("h.example", "u", 22)
 
 	t0 := win.Tabs.Peek()[0]  // u at /home/u
@@ -746,19 +745,19 @@ func TestTabsDragOutCreatesBrowserWindow(t *testing.T) {
 	}
 	_ = t0
 
-	// Now the main window has a single tab. Dragging that tab out leaves the
-	// main window empty, so it automatically gets a fresh tab at home, while
-	// the dragged tab keeps its own path and listing in the new window.
+	// The startup window now has one tab. Dragging that sole tab out closes
+	// the empty source and leaves only the destination holding the same live
+	// tab with its state intact; no replacement tab is created.
 	only := win.Tabs.Peek()[0]
 	rect = tabsRect(t, tt, "u")
 	outside = mgo.Point{X: 1030, Y: rect.Y + rect.H/2}
 	tabsDragTab(tt, rect.Center(), outside)
 
 	wins = a.BrowserWindows()
-	if len(wins) != 2 {
-		t.Fatalf("BrowserWindows after dragging the sole main tab out = %d, want 2", len(wins))
+	if len(wins) != 1 {
+		t.Fatalf("BrowserWindows after dragging the sole startup tab out = %v, want only the destination", wins)
 	}
-	det2 := wins[1]
+	det2 := wins[0]
 	if det2 == nil || det2 == win || det2 == det {
 		t.Fatalf("second detached window invalid: %v", det2)
 	}
@@ -768,99 +767,110 @@ func TestTabsDragOutCreatesBrowserWindow(t *testing.T) {
 	if only.CurrentPath.Peek() != "/home/u" || only.NavPhase.Peek() != app.NavReady || len(only.Entries.Peek()) == 0 {
 		t.Errorf("dragged-out sole tab lost its state: path=%q nav=%v entries=%d", only.CurrentPath.Peek(), only.NavPhase.Peek(), len(only.Entries.Peek()))
 	}
-	mainTabs := win.Tabs.Peek()
-	if len(mainTabs) != 1 || mainTabs[0] == only {
-		t.Fatalf("main window did not get a fresh replacement tab: %v", mainTabs)
+	if got := win.Tabs.Peek(); len(got) != 0 || win.ActiveTabPeek() != nil {
+		t.Fatalf("empty source window after drag-out = tabs %v active=%v, want empty", got, win.ActiveTabPeek())
 	}
-	fresh := mainTabs[0]
-	h.waitFor("fresh main tab ready at home", func() bool {
-		return fresh.CurrentPath.Peek() == "/home/u" && fresh.NavPhase.Peek() == app.NavReady
-	})
-	if win.Active.Peek() != 0 || win.ActiveTabPeek() != fresh {
-		t.Errorf("main window active = %d (%v), want 0 (fresh)", win.Active.Peek(), win.ActiveTabPeek())
-	}
-	if got := tabsTitles(tt); !slices.Equal(got, []string{"u"}) {
-		t.Errorf("main window visible tabs after dragging out its only tab = %q, want [u]", got)
-	}
-	if !tt.HasExactText("app.log") || !tt.HasText("3 项") {
-		t.Errorf("fresh main tab did not load /home/u; texts: %q", tt.Texts())
+	if a.Phase.Peek() != app.PhaseConnected {
+		t.Errorf("dragging the solely held tab out shut the shared session down: phase=%v", a.Phase.Peek())
 	}
 
-	// Closing the second detached window removes it and leaves the main.
+	// Closing the destination's only tab closes the last directory window and
+	// shuts the app down; the closed tab cannot resume work.
 	mgr.closeTab(det2, 0)
-	if got := a.BrowserWindows(); len(got) != 1 || got[0] != win {
-		t.Errorf("BrowserWindows after closing the second detached window = %v, want [main]", got)
+	if got := a.BrowserWindows(); len(got) != 0 {
+		t.Errorf("BrowserWindows after closing the last window's tab = %v, want none", got)
 	}
-	if len(win.Tabs.Peek()) != 1 || win.Tabs.Peek()[0] != fresh {
-		t.Errorf("main window changed by closing the second detached window: %v", win.Tabs.Peek())
+	only.Refresh()
+	if only.CurrentPath.Peek() != "/home/u" || only.NavPhase.Peek() != app.NavReady {
+		t.Errorf("closed last tab restarted work: path=%q nav=%v", only.CurrentPath.Peek(), only.NavPhase.Peek())
+	}
+	if got := a.OpenDirectoryInNewWindow("/var"); got != nil {
+		t.Errorf("OpenDirectoryInNewWindow after last window closed = %v, want nil", got)
 	}
 	shellTestCheckDiagnostics(t, tt)
 }
 
-// The window manager's guards: a nil window or tab, a tab not in the window,
-// closing the main window, and closing the last tab of a detached window
-// holding no native window are all no-ops or model-only updates that keep the
-// main window and its tabs intact.
+// The window manager's guards: nil and invalid arguments are no-ops, while
+// valid closes apply to every window alike. Closing the startup window leaves
+// a peer and the session alive; closing the last peer through the manager
+// removes the model-only window and shuts the app down.
 func TestWindowManagerGuardsWithoutNativeWindow(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1000, 640)
 	tt := h.tt
-	a, win := h.a, h.a.MainWindow()
+	a, win := h.a, h.a.BrowserWindows()[0]
 	h.connect("h.example", "u", 22)
 	mgr := managerFor(a)
 	t0 := win.Tabs.Peek()[0]
 
-	// Nil arguments and tabs that are not in the window change nothing.
+	// Nil arguments, invalid indexes and tabs that are not in the window
+	// change nothing.
 	mgr.detachTab(nil, t0, mgo.Point{})
 	mgr.detachTab(win, nil, mgo.Point{})
-	mgr.detachTab(win, nil, mgo.Point{X: 20, Y: 20})
-	if got := a.BrowserWindows(); len(got) != 1 || got[0] != win {
-		t.Errorf("invalid detachTab changed windows: %v", got)
-	}
-	if len(win.Tabs.Peek()) != 1 || win.Tabs.Peek()[0] != t0 {
-		t.Errorf("invalid detachTab changed main tabs: %v", win.Tabs.Peek())
-	}
-	// The main window is never closed or removed by the manager helpers.
-	mgr.closeBrowserWindow(win)
-	mgr.detachedBrowserClosed(win)
 	mgr.closeTab(win, 99)
 	mgr.closeTab(win, -1)
 	mgr.closeTab(nil, 0)
+	mgr.closeBrowserWindow(nil)
+	mgr.browserClosed(nil)
 	if got := a.BrowserWindows(); len(got) != 1 || got[0] != win {
-		t.Errorf("guarded manager calls removed the main window: %v", got)
+		t.Errorf("invalid manager calls changed windows: %v", got)
 	}
 	if got := win.Tabs.Peek(); len(got) != 1 || got[0] != t0 || win.Active.Peek() != 0 {
-		t.Errorf("invalid closeTab changed main tabs: %v active=%d", got, win.Active.Peek())
+		t.Errorf("invalid manager calls changed tabs: %v active=%d", got, win.Active.Peek())
 	}
 
-	// A detached window made directly by the manager: the main window keeps
-	// t0, the new window holds t0, and closing that window directly removes
-	// it from the app without touching the main.
+	// Detaching the startup window's only tab leaves it empty and moves the
+	// live tab to a peer. Closing the empty startup window removes only it:
+	// the peer stays connected and the app can still open another window.
 	det := win.DetachTab(t0)
 	if det == nil {
-		t.Fatalf("DetachTab returned nil for the main window's tab")
+		t.Fatalf("DetachTab returned nil for the startup window's tab")
 	}
-	// DetachTab registers the new window with the app itself; the manager's
-	// openBrowserWindow is a no-op under a Tester, so no native window exists.
 	if got := a.BrowserWindows(); len(got) != 2 || got[1] != det {
 		t.Fatalf("windows after manual detach = %v", got)
 	}
-	if got := win.Tabs.Peek(); len(got) != 1 || got[0] == t0 || win.Active.Peek() != 0 {
-		t.Fatalf("main window should hold a fresh tab after losing its only tab: %v active=%d", got, win.Active.Peek())
+	if got := win.Tabs.Peek(); len(got) != 0 || win.ActiveTabPeek() != nil {
+		t.Fatalf("empty source window after losing its only tab: %v active=%v", got, win.ActiveTabPeek())
 	}
-	fresh := win.Tabs.Peek()[0]
-	h.waitFor("fresh main tab ready", func() bool {
-		return fresh.CurrentPath.Peek() == "/home/u" && fresh.NavPhase.Peek() == app.NavReady
-	})
+	if got := det.Tabs.Peek(); len(got) != 1 || got[0] != t0 || det.ActiveTabPeek() != t0 {
+		t.Fatalf("destination window = tabs %v active=%v, want [t0]", got, det.ActiveTabPeek())
+	}
+	mgr.closeBrowserWindow(win)
+	if got := a.BrowserWindows(); len(got) != 1 || got[0] != det {
+		t.Fatalf("closing the empty startup window left %v, want only its peer", got)
+	}
+	if a.Phase.Peek() != app.PhaseConnected {
+		t.Fatalf("closing the startup window changed the shared phase to %v", a.Phase.Peek())
+	}
+	extra := mgr.openDirectoryInNewWindow("/var")
+	if extra == nil {
+		t.Fatal("app refused a new window after its startup window was closed")
+	}
+	if got := a.BrowserWindows(); len(got) != 2 || got[0] != det || got[1] != extra {
+		t.Fatalf("windows after opening a peer post-close = %v, want [det extra]", got)
+	}
+	mgr.closeBrowserWindow(extra)
+	if got := a.BrowserWindows(); len(got) != 1 || got[0] != det {
+		t.Fatalf("closing the extra peer changed surviving windows: %v", got)
+	}
+
+	// The last window is removable too. Its tabs stop and the app refuses new
+	// windows, with no manager left registered for the closed app.
 	mgr.closeBrowserWindow(det)
-	if got := a.BrowserWindows(); len(got) != 1 || got[0] != win {
-		t.Errorf("closeBrowserWindow(detached) did not remove only the detached window: %v", got)
+	if got := a.BrowserWindows(); len(got) != 0 {
+		t.Fatalf("BrowserWindows after closing last window = %v, want none", got)
 	}
-	if len(det.Tabs.Peek()) != 1 || det.Tabs.Peek()[0] != t0 {
-		t.Errorf("closeBrowserWindow cleared the detached window's tabs directly (expected app.RemoveBrowserWindow to cancel them): %v", det.Tabs.Peek())
+	if _, ok := windowManagers.Load(a); ok {
+		t.Fatal("window manager still registered after last window closed")
 	}
-	if got := win.Tabs.Peek(); len(got) != 1 || got[0] != fresh {
-		t.Errorf("closing the detached window changed the main window: %v", got)
+	t0.Refresh()
+	if t0.CurrentPath.Peek() != "/home/u" || t0.NavPhase.Peek() != app.NavReady {
+		t.Fatalf("closed last window's tab still worked: path=%q nav=%v", t0.CurrentPath.Peek(), t0.NavPhase.Peek())
+	}
+	if got := a.OpenDirectoryInNewWindow("/var"); got != nil {
+		t.Fatalf("OpenDirectoryInNewWindow after closing last window = %v, want nil", got)
 	}
 	shellTestCheckDiagnostics(t, tt)
+	tt.Close()
+	h.closed = true
 }

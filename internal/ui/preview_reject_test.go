@@ -68,7 +68,7 @@ func TestUnsupportedPreviewInteractionsShowToastWithoutViewer(t *testing.T) {
 	tt := h.tt
 	tt.MoveTo(mgo.Point{X: 4, Y: 4})
 	h.connect("h.example", "u", 22)
-	mainID := h.a.MainWindow().ID
+	mainID := h.a.BrowserWindows()[0].ID
 
 	// Double-click a known binary: immediate targeted info toast, no viewer.
 	row, ok := tt.Find("archive.zip")
@@ -261,7 +261,7 @@ func TestMultiSelectionPreviewReportsSkippedCountOnceInOriginWindow(t *testing.T
 
 		n := a.Notice.Peek()
 		wantTitle := "已跳过 2 个不支持预览的文件"
-		if n == nil || n.Kind != app.NoticeInfo || n.Title != wantTitle || n.Description != "其余文件已在新窗口中打开或聚焦。" || n.WindowID != a.MainWindow().ID {
+		if n == nil || n.Kind != app.NoticeInfo || n.Title != wantTitle || n.Description != "其余文件已在新窗口中打开或聚焦。" || n.WindowID != a.BrowserWindows()[0].ID {
 			t.Fatalf("mixed batch Notice = %#v", n)
 		}
 		if got := len(a.Viewers()); got != 1 || a.ViewerForPath("/home/u/note.txt") == nil || a.ViewerForPath("/home/u/archive.zip") != nil || a.ViewerForPath("/home/u/fake.txt") != nil {
@@ -305,7 +305,7 @@ func TestMultiSelectionPreviewReportsSkippedCountOnceInOriginWindow(t *testing.T
 
 		n := a.Notice.Peek()
 		wantTitle := "已跳过 2 个不支持预览的文件"
-		if n == nil || n.Kind != app.NoticeInfo || n.Title != wantTitle || n.Description != "所选文件均不支持预览，未打开新窗口。" || n.WindowID != a.MainWindow().ID {
+		if n == nil || n.Kind != app.NoticeInfo || n.Title != wantTitle || n.Description != "所选文件均不支持预览，未打开新窗口。" || n.WindowID != a.BrowserWindows()[0].ID {
 			t.Fatalf("all-unsupported Notice = %#v", n)
 		}
 		if got := len(a.Viewers()); got != 0 {
@@ -328,11 +328,17 @@ func TestPreviewRejectionToastIsTargetedToInitiatingDetachedWindow(t *testing.T)
 	ttMain.MoveTo(mgo.Point{X: 4, Y: 4})
 	h.connect("h.example", "u", 22)
 	a := h.a
-	mainWin := a.MainWindow()
+	mainWin := a.BrowserWindows()[0]
 	tab := mainWin.ActiveTabPeek()
 	if tab == nil {
 		t.Fatal("main window has no active tab to detach")
 	}
+	// Keep a peer tab in the source window: every window is now removable
+	// when its last tab goes away, while this test needs both windows alive.
+	kept := mainWin.AddTab()
+	h.waitFor("source window keeps a ready peer tab", func() bool {
+		return kept.CurrentPath.Peek() == "/home/u" && kept.NavPhase.Peek() == app.NavReady
+	})
 	det := mainWin.DetachTab(tab)
 	if det == nil {
 		t.Fatal("DetachTab returned nil")
@@ -341,10 +347,6 @@ func TestPreviewRejectionToastIsTargetedToInitiatingDetachedWindow(t *testing.T)
 	t.Cleanup(ttDet.Close)
 	ttDet.MoveTo(mgo.Point{X: 4, Y: 4})
 	ttDet.Frame()
-	h.waitFor("fresh main tab after detach", func() bool {
-		cur := mainWin.ActiveTabPeek()
-		return cur != nil && cur != tab && cur.CurrentPath.Peek() == "/home/u" && cur.NavPhase.Peek() == app.NavReady
-	})
 	ttMain.Frame()
 
 	row, ok := ttDet.Find("archive.zip")

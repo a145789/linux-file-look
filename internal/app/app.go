@@ -262,10 +262,10 @@ type App struct {
 	downloadID     uint64
 	noticeSeq      uint64
 
-	// Browser windows and tabs. mainWindow is the first window created by
-	// New; windows holds every open browser window (main first).
+	// Browser windows and tabs. windows holds every open browser window in
+	// creation order. All browser windows are peers; the first one exists so
+	// the application always starts with somewhere to browse.
 	windows       []*BrowserWindow
-	mainWindow    *BrowserWindow
 	legacyTab     *BrowserTab
 	lastSelection []string
 	// quickAccessProfile is the ID of the profile whose Quick Access pins
@@ -371,13 +371,12 @@ func New(opts Options) (*App, error) {
 			a.publishQuickAccess()
 		}
 	}
-	main := newBrowserWindow(a, true)
+	firstWindow := newBrowserWindow(a)
 	first := newBrowserTab(a)
-	first.window = main
-	main.Tabs.Set([]*BrowserTab{first})
-	main.Active.Set(0)
-	a.mainWindow = main
-	a.windows = append(a.windows, main)
+	first.window = firstWindow
+	firstWindow.Tabs.Set([]*BrowserTab{first})
+	firstWindow.Active.Set(0)
+	a.windows = append(a.windows, firstWindow)
 	a.bindLegacyTab(first)
 	a.post = func(fn func()) { fn() }
 	a.after = func(d time.Duration, fn func()) func() {
@@ -426,8 +425,9 @@ func parseTableLayout(raw json.RawMessage) ui.TableLayout {
 	return layout
 }
 
-// Attach installs the UI's main-thread dispatcher and timer. Production passes
-// ui.Context.Post and ui.Context.After. Call before any user interaction.
+// Attach installs the UI's main-thread dispatcher and timer. Production uses
+// the window manager to keep them on a live browser window and calls this
+// again with a survivor when that host closes. Call before user interaction.
 func (a *App) Attach(post func(func()), after func(time.Duration, func()) func()) {
 	a.dispatchMu.Lock()
 	defer a.dispatchMu.Unlock()

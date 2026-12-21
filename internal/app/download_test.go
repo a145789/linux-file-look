@@ -1043,3 +1043,92 @@ func TestOldDownloadCallbacksCannotPolluteNewDownload(t *testing.T) {
 		t.Fatal("reader left open after stale-callback scenario")
 	}
 }
+
+// TestClosingDownloadInitiatorWindowLeavesSharedDownloadRunning verifies that
+// closing one directory window cancels only that window's tabs. The shared
+// session and an already-running app-level download keep going for peer
+// windows, and the completion notice is still published.
+func TestClosingDownloadInitiatorWindowLeavesSharedDownloadRunning(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC)
+	srcPath := home + "/shared.bin"
+	data := bytes.Repeat([]byte("0123456789abcdef"), (128<<10)/16)
+	fsys := newFakeFS(home)
+	fsys.setFile(srcPath, data)
+	fsys.setDir(home, fileEntry(srcPath, data, mod))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	defer closeChannelOnce(release, &releaseOnce)
+	var reads atomic.Int32
+	fsys.setReaderHook(srcPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
+		if reads.Add(1) == 2 {
+			closeChannelOnce(entered, &enterOnce)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		return readAtBytes(r.data, p, off)
+	})
+
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+	initial := a.BrowserWindows()[0]
+	a.Selected.Replace(srcPath)
+	dest := filepath.Join(t.TempDir(), "shared.out")
+	part := dest + ".part"
+	if err := a.StartDownload(dest); err != nil {
+		t.Fatalf("StartDownload: %v", err)
+	}
+	waitClosed(t, entered, "shared download blocks on its second read")
+	env.pumpUntil("first chunk of shared download", func() bool {
+		d := a.Download.Peek()
+		return d != nil && d.Name == "shared.bin" && d.Dest == dest && d.Written == 64<<10 && !d.Canceling
+	})
+
+	peer := a.OpenDirectoryInNewWindow(home)
+	if peer == nil {
+		t.Fatal("opening a peer window failed")
+	}
+	peerTab := peer.ActiveTabPeek()
+	env.pumpUntil("peer window ready while download is blocked", func() bool {
+		return peerTab != nil && peerTab.CurrentPath.Peek() == home && peerTab.NavPhase.Peek() == NavReady
+	})
+	session := a.sessionFS
+
+	a.RemoveBrowserWindow(initial)
+	if got := a.BrowserWindows(); len(got) != 1 || got[0] != peer {
+		t.Fatalf("BrowserWindows after closing the initiating window = %v, want only the peer", got)
+	}
+	if a.Phase.Peek() != PhaseConnected || a.sessionFS != session {
+		t.Fatalf("closing the initiating window changed the shared session: phase=%v", a.Phase.Peek())
+	}
+	if a.legacyTab != peerTab {
+		t.Fatal("compatibility tab did not move to the surviving peer")
+	}
+	if d := a.Download.Peek(); d == nil || d.Dest != dest || d.Written != 64<<10 || d.Canceling {
+		t.Fatalf("closing the initiating window disturbed the download: %#v", d)
+	}
+	if !pathExists(part) {
+		t.Fatal("partial download disappeared when only its initiator window closed")
+	}
+
+	closeChannelOnce(release, &releaseOnce)
+	notice := downloadWaitNotice(env, NoticeSuccess, "shared download completes after window close")
+	if notice.Title != "下载完成" || notice.Description != "已保存到 "+dest {
+		t.Fatalf("completion notice = %#v", notice)
+	}
+	if got := fileText(t, dest); !bytes.Equal([]byte(got), data) {
+		t.Fatalf("shared download output differs: got %d bytes, want %d", len(got), len(data))
+	}
+	if pathExists(part) {
+		t.Fatal("partial file remains after completion")
+	}
+	if !fsys.allReadersClosed() {
+		t.Fatal("download reader remains open after completion")
+	}
+}
