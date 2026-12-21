@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sort"
+	"sync/atomic"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/richtext"
@@ -73,6 +74,7 @@ type Viewer struct {
 	gen    uint64
 	req    uint64
 	cancel context.CancelFunc
+	gate   *previewGate
 	token  string
 	closed bool
 }
@@ -199,6 +201,10 @@ func (v *Viewer) Close() {
 	a := v.app
 	v.closed = true
 	v.req++
+	if v.gate != nil {
+		v.gate.invalidate()
+		v.gate = nil
+	}
 	if v.cancel != nil {
 		v.cancel()
 		v.cancel = nil
@@ -254,6 +260,10 @@ func (v *Viewer) reload(announce bool) {
 	}
 	v.req++
 	req := v.req
+	if v.gate != nil {
+		v.gate.invalidate()
+		v.gate = nil
+	}
 	if v.cancel != nil {
 		v.cancel()
 		v.cancel = nil
@@ -316,18 +326,22 @@ func (v *Viewer) reload(announce bool) {
 	v.Preview.Set(&m)
 
 	ctx, cancel := context.WithCancel(a.connCtx)
+	gate := &previewGate{}
+	epoch := a.previewEpoch.Load()
+	v.gate = gate
 	v.cancel = cancel
 	a.logf("viewer start id=%s path=%q kind=%s size=%d", v.ID, entry.Path, kindName(kind), entry.Size)
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		result, err := a.runPreviewTask(ctx, fs, entry, kind)
+		result, err := a.runPreviewTask(ctx, gate, epoch, fs, entry, kind)
 		cancel()
 		a.dispatch(func() {
 			if a.closed || v.closed || gen != a.gen || req != v.req || a.Phase.Peek() != PhaseConnected {
 				return
 			}
 			v.cancel = nil
+			v.gate = nil
 			v.finish(kind, result, err)
 		})
 	}()
@@ -342,14 +356,45 @@ func (v *Viewer) reload(announce bool) {
 // hold a slot while a retried or reopened viewer needs one.
 const previewTaskSlots = 2
 
+// previewGate is one preview task attempt's invalidation flag. Cancellation
+// marks the gate invalid before it cancels contexts, because cancelling a
+// shared parent cancels child contexts one at a time: a running task can wake
+// and free a slot before its queued siblings are canceled. A queued task
+// rechecks its gate and the app epoch after acquiring a slot, so once
+// invalidation has begun it exits without starting I/O.
+type previewGate struct {
+	invalid atomic.Bool
+}
+
+func (g *previewGate) invalidate() {
+	if g != nil {
+		g.invalid.Store(true)
+	}
+}
+
+func (g *previewGate) isValid() bool {
+	return g == nil || !g.invalid.Load()
+}
+
+// invalidatePreviewWork advances the app preview epoch before a bulk
+// cancellation cancels shared contexts. Tasks created before this point fail
+// their post-slot epoch check and return without starting I/O; tasks created
+// afterwards (a retry, a reopened viewer or work on a new connection) capture
+// the new epoch and still run.
+func (a *App) invalidatePreviewWork() {
+	a.previewEpoch.Add(1)
+}
+
 // acquirePreviewSlot reserves one bounded preview work slot. It returns
-// ok=false when ctx ends first, so work canceled while queued by a closed tab,
-// a superseded activation, disconnect or shutdown exits without starting I/O.
-// release must be called exactly once after a successful acquire.
-func (a *App) acquirePreviewSlot(ctx context.Context) (release func(), ok bool) {
+// ok=false when ctx, the task's gate or the app epoch is already invalid once
+// the slot is acquired, so queued work invalidated by a closed tab, a
+// superseded activation, a batch cancellation, disconnect or shutdown exits
+// without starting I/O. release must be called exactly once after a successful
+// acquire.
+func (a *App) acquirePreviewSlot(ctx context.Context, gate *previewGate, epoch uint64) (release func(), ok bool) {
 	select {
 	case a.previewSlots <- struct{}{}:
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !gate.isValid() || a.previewEpoch.Load() != epoch {
 			<-a.previewSlots
 			return nil, false
 		}
@@ -359,10 +404,13 @@ func (a *App) acquirePreviewSlot(ctx context.Context) (release func(), ok bool) 
 	}
 }
 
-func (a *App) runPreviewTask(ctx context.Context, fs remote.FS, entry remote.Entry, kind preview.Kind) (*previewTaskResult, error) {
-	release, ok := a.acquirePreviewSlot(ctx)
+func (a *App) runPreviewTask(ctx context.Context, gate *previewGate, epoch uint64, fs remote.FS, entry remote.Entry, kind preview.Kind) (*previewTaskResult, error) {
+	release, ok := a.acquirePreviewSlot(ctx, gate, epoch)
 	if !ok {
-		return nil, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
 	}
 	defer release()
 

@@ -264,6 +264,7 @@ func (a *App) beginConnect(profile config.Connection, creds sessionCreds, resume
 	}
 	a.gen++
 	gen := a.gen
+	a.invalidatePreviewWork()
 	if a.connCancel != nil {
 		a.connCancel()
 		a.connCancel = nil
@@ -467,6 +468,7 @@ func (a *App) failConnect(gen uint64, err error, profile config.Connection, cred
 		return
 	}
 	a.gen++
+	a.invalidatePreviewWork()
 	if a.connCancel != nil {
 		a.connCancel()
 		a.connCancel = nil
@@ -528,6 +530,7 @@ func (a *App) Disconnect() {
 		return
 	}
 	a.gen++
+	a.invalidatePreviewWork()
 	if a.connCancel != nil {
 		a.connCancel()
 		a.connCancel = nil
@@ -573,6 +576,7 @@ func (a *App) handleTransportError(gen uint64, err error) {
 	keptCreds := a.activeCreds
 
 	a.gen++ // invalidate every operation of the lost connection
+	a.invalidatePreviewWork()
 	if a.connCancel != nil {
 		a.connCancel()
 		a.connCancel = nil

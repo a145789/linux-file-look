@@ -8,6 +8,7 @@ import (
 	"log"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -279,6 +280,7 @@ type App struct {
 	previewPending map[string]*previewProbe
 	previewBatches map[*previewBatch]struct{}
 	previewSlots   chan struct{}
+	previewEpoch   atomic.Uint64
 	viewerSeq      int
 	viewerOpened   func(v *Viewer, created bool)
 	viewerClosed   func(v *Viewer)
@@ -583,6 +585,7 @@ func (a *App) Shutdown() {
 	a.shutdownOnce.Do(func() {
 		a.closed = true
 		a.gen++
+		a.invalidatePreviewWork()
 		a.rootCancel()
 		if a.connCancel != nil {
 			a.connCancel()

@@ -18,6 +18,7 @@ type previewProbe struct {
 	ordinary  bool
 	kind      preview.Kind
 	cancel    context.CancelFunc
+	gate      previewGate
 	listeners []*previewListener
 	done      bool
 }
@@ -169,10 +170,11 @@ func (a *App) startPreviewProbe(entry remote.Entry, ordinary bool) *previewProbe
 	a.previewPending[entry.Path] = probe
 	fs := a.sessionFS
 	gen := a.gen
+	epoch := a.previewEpoch.Load()
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		result, err := a.runPreviewTask(ctx, fs, entry, preview.KindText)
+		result, err := a.runPreviewTask(ctx, &probe.gate, epoch, fs, entry, preview.KindText)
 		cancel()
 		a.dispatch(func() { a.resolvePreviewProbe(probe, gen, result, err) })
 	}()
@@ -206,6 +208,9 @@ func (a *App) resolvePreviewProbe(probe *previewProbe, gen uint64, result *previ
 		return
 	}
 	if remote.IsDisconnect(err) || errors.Is(err, context.DeadlineExceeded) {
+		// The connection is gone: invalidate all queued preview work before
+		// abandoning this probe's batch frees a slot for an old-generation task.
+		a.invalidatePreviewWork()
 		a.abandonPreviewListeners(listeners)
 		a.handleTransportError(gen, err)
 		return
@@ -307,6 +312,7 @@ func (a *App) cancelPreviewProbe(probe *previewProbe) {
 		return
 	}
 	probe.done = true
+	probe.gate.invalidate()
 	if probe.cancel != nil {
 		probe.cancel()
 		probe.cancel = nil
@@ -327,11 +333,86 @@ func (a *App) cancelPreviewProbe(probe *previewProbe) {
 	}
 }
 
+// invalidateProbesForBatches marks, before any context is canceled, every
+// probe that will lose its last active listener when batches are canceled.
+// Canceling one probe can wake its running task and free a slot while a queued
+// sibling's context has not been canceled yet; the invalidated gate makes that
+// sibling return without starting I/O. Probes that still have an active
+// listener outside the canceled batches are left untouched.
+func (a *App) invalidateProbesForBatches(batches []*previewBatch) {
+	if len(batches) == 0 {
+		return
+	}
+	canceling := make(map[*previewBatch]struct{}, len(batches))
+	for _, batch := range batches {
+		if batch != nil {
+			canceling[batch] = struct{}{}
+		}
+	}
+	seen := make(map[*previewProbe]struct{})
+	for _, batch := range batches {
+		if batch == nil {
+			continue
+		}
+		for _, listener := range batch.listeners {
+			if !listener.active || listener.probe == nil {
+				continue
+			}
+			probe := listener.probe
+			if _, ok := seen[probe]; ok {
+				continue
+			}
+			seen[probe] = struct{}{}
+			remaining := false
+			for _, other := range probe.listeners {
+				if !other.active {
+					continue
+				}
+				if other.batch != nil {
+					if _, canceled := canceling[other.batch]; canceled {
+						continue
+					}
+				}
+				remaining = true
+				break
+			}
+			if !remaining {
+				probe.gate.invalidate()
+			}
+		}
+	}
+}
+
+// invalidateProbesForTab marks queued probes owned only by tab before closing
+// cancels the tab's batches and pending activation. A probe shared with
+// another tab, a direct request or a surviving batch keeps its gate valid.
+func (a *App) invalidateProbesForTab(tab *BrowserTab) {
+	for _, probe := range a.previewPending {
+		owned := false
+		kept := false
+		for _, listener := range probe.listeners {
+			if !listener.active {
+				continue
+			}
+			if listener.tab == tab {
+				owned = true
+			} else {
+				kept = true
+				break
+			}
+		}
+		if owned && !kept {
+			probe.gate.invalidate()
+		}
+	}
+}
+
 // cancelPreviewBatch cancels a whole multi-selection request without notice.
 func (a *App) cancelPreviewBatch(batch *previewBatch) {
 	if batch == nil || batch.finished {
 		return
 	}
+	a.invalidateProbesForBatches([]*previewBatch{batch})
 	batch.finished = true
 	delete(a.previewBatches, batch)
 	listeners := batch.listeners
@@ -348,12 +429,14 @@ func (a *App) cancelPreviewBatchesForTab(tab *BrowserTab) {
 	if tab == nil {
 		return
 	}
+	a.invalidateProbesForTab(tab)
 	var batches []*previewBatch
 	for batch := range a.previewBatches {
 		if batch.tab == tab {
 			batches = append(batches, batch)
 		}
 	}
+	a.invalidateProbesForBatches(batches)
 	for _, batch := range batches {
 		a.cancelPreviewBatch(batch)
 	}
@@ -363,6 +446,9 @@ func (a *App) cancelPreviewBatchesForTab(tab *BrowserTab) {
 // before viewer teardown on disconnect, reconnect and shutdown, so stale
 // probes cannot show skip notices or create viewers after the session ends.
 func (a *App) cancelAllPreviewWork() {
+	for _, probe := range a.previewPending {
+		probe.gate.invalidate()
+	}
 	var batches []*previewBatch
 	for batch := range a.previewBatches {
 		batches = append(batches, batch)

@@ -264,7 +264,7 @@ func TestRunPreviewTaskPreparesImageBitmap(t *testing.T) {
 	// The task is CPU-bound preparation, as in Viewer.reload's background goroutine.
 	a := &App{previewSlots: make(chan struct{}, previewTaskSlots)}
 	go func() {
-		result, err := a.runPreviewTask(context.Background(), fsys, entry, preview.KindImage)
+		result, err := a.runPreviewTask(context.Background(), &previewGate{}, 0, fsys, entry, preview.KindImage)
 		done <- outcome{result: result, err: err}
 	}()
 
