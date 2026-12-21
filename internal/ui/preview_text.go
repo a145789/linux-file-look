@@ -110,18 +110,24 @@ func previewSourceEditor(st *editor.State) mgo.Element {
 // the rendered view.
 func previewMarkdownView(text richtext.Text, name, raw string) {
 	mode := mgo.NewSignal(markdownRendered)
-	// Both sides are prepared once here, on the main thread, and reused when
-	// the switch returns to them, so toggling rebuilds neither document nor
-	// source buffer.
+	// The rendered document is prepared once here, on the main thread, and
+	// reused when the switch returns to it. The source editor is built on
+	// the first switch to 源码 and then reused, so a preview that stays on
+	// 预览 does not hold a second copy of the raw text.
 	doc := richtext.NewDocument(text)
-	source := previewSourceState(name, raw, true)
+	var source *editor.State
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(colPreviewBg),
 	).Children(func() {
 		previewMarkdownToolbar(mode)
 		mgo.TabPanels(mode,
 			func() { previewMarkdownArea(doc) },
-			func() { previewSourceEditor(source) },
+			func() {
+				if source == nil {
+					source = previewSourceState(name, raw, true)
+				}
+				previewSourceEditor(source)
+			},
 		)
 	})
 }
