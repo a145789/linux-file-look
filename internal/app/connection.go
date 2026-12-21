@@ -650,6 +650,20 @@ func (a *App) stopActiveWork() {
 	}
 	a.downloadID++
 	a.Download.Set(nil)
+	if a.uploadActive != nil {
+		a.uploadActive.cancel()
+		a.uploadActive = nil
+	}
+	for _, b := range a.uploadQueue {
+		b.cancel()
+	}
+	a.uploadQueue = nil
+	if a.UploadPrompt != nil {
+		a.UploadPrompt.Set(nil)
+	}
+	if a.Upload != nil {
+		a.Upload.Set(nil)
+	}
 	a.stopThumbnailRuntime(true, false)
 	a.sessionKeyBytes = nil
 	a.sessionKeyType = ""

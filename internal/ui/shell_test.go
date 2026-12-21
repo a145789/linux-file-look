@@ -77,6 +77,9 @@ type shellTestFS struct {
 	blockListDir string
 	blockListCh  chan struct{}
 	listStarted  chan struct{}
+
+	// Optional hook for remote upload writes (drag-in tests).
+	uploadWriteHook func(ctx context.Context, p string, b []byte) (int, error)
 }
 
 func shellTestNewFS() *shellTestFS {

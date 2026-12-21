@@ -4,19 +4,24 @@
 
 ## 项目是什么
 
-Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH/SFTP **只读**浏览 Linux 主机文件。
+Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH/SFTP 浏览 Linux 主机文件；普通浏览只读，唯一的主连接写路径是用户显式把本地文件/文件夹拖进窗口上传到当前显示的目录。
 
 - 唯一活动连接；多个同级的浏览窗口 / 标签页共享同一连接，没有主窗口；标签可重排、拖出为独立浏览窗；目录可在新浏览窗打开。
 - 预览在独立只读查看窗：文本 / 代码（行号、软折行、语法高亮）、Markdown（默认只读富文本，可切源码、带行号与高亮）、图片、视频；同一路径只开一个查看窗，再次激活只聚焦。
-- 其他：Quick Access（按连接固定目录）、单文件下载到本地、复制远程路径、右下角被动通知与顶部横幅。
+- 其他：Quick Access（按连接固定目录）、单文件下载到本地、复制远程路径、右下角被动通知与顶部横幅、拖拽（滑动框选、拖出复制到资源管理器/桌面、从资源管理器/桌面拖入上传）。
 - 可选缩略图 helper（默认关闭，按连接显式启用）：详情列表的普通图片行在 20–24 DIP 固定槽位显示 128 px 以内的小缩略图；首版只有 `list` 档。它使用独立 Rust Linux helper、独立伴随 SSH 连接与账号私有服务端缓存，不改动主 SFTP 浏览路径。
-- 明确不做：任何用户文件远程写操作（上传 / 删除 / 重命名 / 编辑保存 / 新建）、远程命令或终端；大图标/网格视图、视频缩略图、文件夹拼图、文件搜索、多连接并发、分栏、文件夹或批量下载、断点续传、PDF / Office / 压缩包 / 十六进制预览、插件、本机持久缩略图缓存、自动更新、多语言、自定义主题、托盘 / 开机启动 / 系统右键集成、SSH config / agent / ProxyJump / 端口转发 / 键盘交互认证、非 Windows x64 平台。不要为“顺手”加需求。
+- 明确不做：除拖入上传外的远程写操作（远程删除 / 重命名 / 编辑保存 / 新建空文件或目录）、远程命令或终端；大图标/网格视图、视频缩略图、文件夹拼图、文件搜索、多连接并发、分栏、文件夹或批量下载、断点续传、PDF / Office / 压缩包 / 十六进制预览、插件、本机持久缩略图缓存、自动更新、多语言、自定义主题、托盘 / 开机启动 / 系统右键集成、SSH config / agent / ProxyJump / 端口转发 / 键盘交互认证、非 Windows x64 平台。不要为“顺手”加需求。
 
 ## 硬性不变量（改动必须保持）
 
 **只读与安全**
 
-- 主 SFTP 远程层只实现读：`RealPath / List(ReadDir) / Stat / Open(只读) / Close`。不得在主 SFTP 路径导入或调用任何 SFTP 写 API，不执行远程命令，不把远程路径拼进 shell。远程路径一律用 `path`（POSIX），禁止 `filepath`。
+- 主 SFTP 浏览层保持只读：`remote.FS` 仍只有 `RealPath / List(ReadDir) / Stat / Open(只读) / Close`。浏览、预览、下载、拖出暂存、缩略图主路径不得导入或调用任何 SFTP 写 API；不执行远程命令，不把远程路径拼进 shell。远程路径一律用 `path`（POSIX），禁止 `filepath`。
+- **拖入上传是唯一的主连接写路径**（`internal/app/upload.go`、`internal/remote/upload.go`、`internal/remote/sftpfs/upload.go`）：只在用户把本地文件/文件夹从资源管理器或桌面拖进已连接的浏览窗口并松手后触发，目标固定为该窗口当前活动标签正在显示的目录（要求 `Phase==Connected`、`NavPhase==NavReady`、绝对 POSIX 路径），不接受任意远程目标路径或远程命令。写接口单独定义为可选 `remote.UploadFS`（`MkdirAll / Create / Remove / Rename`），由 `sftpfs.Client` 通过 SFTP 实现；所有调用沿用 `callWithContext` 取消隔离，取消只关闭本次上传句柄、绝不关闭共享会话；`fileWriter` 写缓冲私有拷贝，取消后立即返回 `KindCanceled`，关闭/失败后的远端清理用独立的 5 秒超时上下文尽力删除临时文件。
+- 上传规则：本地只接受普通文件和文件夹（递归；符号链接、设备、FIFO 等跳过并计数；名字必须是安全 basename，拒绝空、`.`、`..`、含 `/` 或 NUL）；本地扫描与远端检查都在后台 goroutine 进行。每个文件先写入目标目录下的隐藏临时名 `.lfl-upload-<16hex>.part`，完整写入并 `Close` 成功后才 `Rename` 到最终名（优先 POSIX rename，扩展不支持时回退标准 rename）；取消、失败或断线必须关闭句柄并尽力删除临时文件，未完成的上传不得破坏已存在的目标文件。远端已存在同名文件（或目录/文件类型冲突）时，必须在后台预检后通过 `UploadPrompt` 让发起窗口弹出确认（「覆盖并上传」/「取消」）；未确认前不得创建临时文件或改动目标；用户取消、关闭确认框或关闭发起窗口都按取消处理；已存在的同名目录静默合并，覆盖目录为文件或文件为目录时先删除冲突目标再创建。上传批次串行执行并支持 FIFO 排队；状态通过 `Upload` 信号显示在状态栏（当前文件名/目标/已写/总大小/序号/可取消），`CancelUpload` 取消当前批次并清空队列；上传成功后刷新所有正在显示目标目录的就绪标签并保留其选区，完成/部分失败/失败/取消用 `Notice` 汇报；断线/退出取消全部上传并清理状态，不自动重试。
+- **拖出到资源管理器/桌面**（`internal/app/dragout.go`、`internal/ui/filedrag.go`）：只允许普通文件（`IsOrdinaryFile`）；选中的普通文件集合在按下的行属于选区时生效，否则只拖该文件；目录/符号链接不参与。系统拖源只能提供本地真实路径（`transfer.FileData`，Windows 上为 `CF_HDROP`），因此先把远程文件以只读方式暂存到应用私有的本地临时目录（`os.MkdirTemp` 会话目录，`os.Shutdown` 时 `RemoveAll`）：缓存键为 `path + size + mtime.UnixNano`，命中直接复用；单次 `ReadAt` ≤512 KiB，全局最多 2 个文件并发暂存；先写 `.part`、核对已写字节数与列出的 `Size` 一致后改名；文件名按 Windows 规则清洗（非法字符替换 `_`、去尾部点/空格、避开 `CON` 等保留名），暂存副本在应用退出前保留供资源管理器异步复制。拖出只允许 `transfer.Copy`（禁止 Move/删除源）；若暂存未就绪，拖拽阈值触发时立即返回空数据让本次系统拖拽快速失败并后台暂存，完成后仅当主鼠标键仍按下（Windows `GetAsyncKeyState(VK_LBUTTON)`）才用 `Window.StartDataDrag` 在光标处启动真正的系统拖拽，否则只发「文件已准备好」提示、下次拖拽命中缓存；暂存失败/取消发相应提示或静默忽略，断线取消在途暂存并丢弃失败缓存项。应用自己的暂存目录路径被拖回本应用窗口时必须忽略（`IsStagedDragPath`），不得把暂存副本再上传。
+- **滑动框选与拖出手柄**（`internal/ui/shell_filelist.go`）：文件表启用 MyGo `Table.DragSelect()`，在文件名文字以外的行区域（短文件名后面的空白或其他列）按住滑动按 Shift-click 语义选择连续行（支持 Ctrl 追加、边缘自动滚动）；普通文件行的**图标与文件名文字**是拖出句柄，只在图标 Box 与名称 Text 上挂 `DragDataFrom`，其他元素/单元格不得挂拖源（否则会抢占 DragSelect 手势）。名称 Text 必须 `Shrink(1)` 而不是 `Grow(1)`：短文件名保持内容宽度、让名称列空白仍可框选；超长文件名才收缩并在列内裁切，不得撑破列宽或挤动后续列。鼠标悬停图标/文件名显示抓手光标，图标 tooltip 与文件名 tooltip 都提示可拖出；行高、列、缩略图槽位、排序、右键菜单、双击预览保持不变。
+- 拖入放置目标（`internal/ui/shell.go`、`internal/ui/upload.go`）：`OnDataDrop`（`transfer.FileList`，只允许 Copy）+ `OnDataDragOver` 挂在窗口根内容列上，另挂 `OnFileDrop` / `OnFileDragOver` 兼容旧式文件拖放；放置点使用该窗口 `ActiveTabPeek()` 的当前目录。拖入悬停时通过 `dropOver` 信号在列表窗格显示“松开以上传到当前目录”覆盖层（仅已连接且目录就绪时显示），离开/放下即隐藏。覆盖确认对话框（`uploadUI`）只由发起窗口弹出，每个窗口一个 watcher，关闭/取消/窗口清理都回答拒绝，避免 worker 永久等待。状态栏上传卡片（文件名、字节数、进度条「上传进度」、按钮「取消上传」/「取消中…」）与下载卡片并存且互不干扰。
 - **可选 helper 的唯一写/执行例外**（仅 `internal/thumbhelper` 伴随连接与 Rust helper）：必须默认关闭、用户按连接显式同意后才部署；主连接已确认的服务器公钥（`sftpfs.Client.ServerKey()`）原样钉定伴随连接，禁止再次询问、跳过校验或接受不同密钥；拒绝 `root`（客户端用户名与 helper `geteuid()==0` 双重拒绝）。只允许向新建的私有会话目录上传固定内置二进制（`O_EXCL`、目录 `0700`、文件 `0700`，回读 SHA-256 与内嵌清单一致），再执行固定安全字符路径与固定参数 `--stdio`（exec 字符串不得包含列表路径或任何用户输入；架构探测只用固定 `/bin/uname -m` / `/usr/bin/uname -m`）。不安装 daemon/systemd/cron、不监听端口、不 fork/exec 其他程序、不联网、不改用户文件。helper 唯一允许的远端写入是本次临时安装和账号私有缓存/临时文件；关闭、断线、重连、退出时终止进程并精确清理本次安装（不删其它会话目录）。
 - 内嵌 helper 清单固定 Rust 工具链、`Cargo.lock`、版本、build id、协议、能力与两个架构的 SHA-256；运行时绝不联网下载二进制。伴随 SSH、上传、握手或运行失败只停用 helper 并恢复图标，不关闭/影响主 SFTP，不自动重试形成风暴；重连若仍有有效启用偏好最多自动尝试一次，失败后需用户显式重试。
 - helper 仅走 stdin/stdout 版本化二进制协议 v1（`docs/THUMBNAIL_HELPER_PROTOCOL.md`）：帧硬上限 65536 字节，固定请求 id/序号，信用流控（未消费 ThumbData payload ≤2 MiB），支持取消、缓存查询/清空、握手自证版本/build/摘要/协议/能力；畸形帧、协议错误、超时或崩溃只关闭伴随会话并回退。不提供通用读取/任意命令/RPC。源路径必须是规范绝对 POSIX（无 NUL、空段、`.`、`..`、尾斜杠），只读 `O_NOFOLLOW|O_CLOEXEC` 打开普通文件，拒绝最终符号链接/目录/设备/FIFO，核对 listing 的 size/mtime 秒与打开前后 `dev/ino/size/mtime_ns/ctime_ns`，变化返回 `source_changed` 且不返回旧图。
@@ -47,7 +52,7 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - 取消隔离（`sftpfs`）：单个操作取消绝不关闭共享 SSH/SFTP 客户端。无 context 的 `pkg/sftp` 阻塞调用放 worker goroutine，`ctx.Done()` 时立即返回 `KindCanceled` 并丢弃迟到结果（迟到 `Open` 句柄异步关闭）；`List` 在 worker 内用后台 ctx 让 worker 自行收尾；reader 的取消 / `Close` 只标记自身并让阻塞的 `ReadAt` 返回取消，在途读取退出后异步 CLOSE 自己的句柄。只有显式断开、退出或真实传输丢失才 `Client.Close` 并归类 `KindDisconnected`。
 - 错误分类：只有**裸露的** `io.EOF` 是正常文件结尾；被分类远程错误包装的 `io.EOF` 必须原样传播，不得当 EOF / 截断（`ReadText`、图片整读、`readAtFull`、reader 都遵守）。
 - 通知 vs 横幅：被动提示 → `App.Notify` / `notifyWindow`（`Notice` 不可变快照，`Seq` 单调；每窗按 `Seq` 至多显示一次；5 秒超时、可关闭、悬停或聚焦关闭按钮时暂停；`WindowID` 非空只送匹配浏览窗，空则送所有窗；新窗不回放旧通知，仅启动时的首个窗口回放启动告警）。断线 +「重连」、连接失败 +「重试」、仍需处理的操作错误 → 顶部 `Banner`（不自动消失）。配置损坏、凭据 / 主机密钥 / 偏好保存失败、复制路径、下载完成或取消、预览拒绝与批量汇总都走 `Notice`。
-- 断线 / 重连 / 退出：取消全部预检与批次、取消下载、关闭全部查看窗（停播放器、撤销 token）、清空标签目录状态；重连后各标签按 `lastPath`（默认家目录）恢复，不重放下载、不重开查看窗。所有目录窗口地位相同，没有主窗口：关闭任一目录窗只取消该窗标签的工作并移除该窗，不关闭共享会话、其他目录窗、全局下载或已打开的预览窗。任意目录窗（包括启动窗）失去最后一个标签或被拖出最后一个标签时关闭该空窗，不自动补标签。仅最后一个目录窗口关闭时调用 `Shutdown()`（幂等），同时关闭全部预览窗并释放连接；不留无窗口进程。旧单标签兼容指针随关闭/拖出回退到存活标签；后台调度必须交给存活窗口，表格布局保存和通知接收不得依赖启动窗。
+- 断线 / 重连 / 退出：取消全部预检与批次、取消下载与上传（含清空上传队列与覆盖确认）、取消拖出暂存、关闭全部查看窗（停播放器、撤销 token）、清空标签目录状态；重连后各标签按 `lastPath`（默认家目录）恢复，不重放下载/上传、不重开查看窗。所有目录窗口地位相同，没有主窗口：关闭任一目录窗只取消该窗标签的工作并移除该窗，不关闭共享会话、其他目录窗、全局下载或已打开的预览窗。任意目录窗（包括启动窗）失去最后一个标签或被拖出最后一个标签时关闭该空窗，不自动补标签。仅最后一个目录窗口关闭时调用 `Shutdown()`（幂等），同时关闭全部预览窗并释放连接；不留无窗口进程。旧单标签兼容指针随关闭/拖出回退到存活标签；后台调度必须交给存活窗口，表格布局保存和通知接收不得依赖启动窗。
 - 标签右键菜单（`tab_menu.go`）：菜单固定为「复制标签页／在新窗口打开／独立窗口打开／关闭其他标签页／关闭左侧标签页／关闭右侧标签页」，所有动作以右键的标签为目标，不要求它是当前标签，右键本身不切换活动标签。复制生成独立副本：就绪态复制路径、已加载列表（只读共享）、历史、选区快照与排序并插在原标签右侧；加载中的标签副本独立发起同路径加载，不能共享取消或结果。新窗口副本不改变源窗口；独立窗口打开移动原标签本身，源窗失去最后标签时按统一空窗规则关闭。批量关闭永远保留目标标签、不关窗口，活动标签被关时改选目标；关闭的每个标签仍走独立 `close()` 取消工作，兼容指针失效时回退到存活标签。复制到新窗口不得新建连接。
 - 表格：`ui.Table` 虚拟化；列 ID 固定 `name / modified / type / size`；文件夹始终排在文件之前（升序降序都是）；列宽 / 顺序存 `table_columns`；选中存完整路径（`ui.Set[string]`）。隐藏文件默认不显示，开关关闭时从所有标签选中集合剔除。
 - 缩略图不得改变表格布局、列宽、38 DIP 行高、排序、选择、右键菜单、复制路径、下载、双击/Enter 预览与无障碍行标签；图片槽位固定 22×22 DIP（原图标 19 DIP 居中于同槽），行标签仍是文件名，缩略图装饰 `AccessHidden(true)`。
@@ -138,8 +143,9 @@ go tool mygo build .                   # 生产构建 → build/windows-amd64/�
 ```text
 main.go                入口；MyGo 生命周期、启动时首个同级浏览窗（StateKey "main" 仅记忆其几何与状态，不赋予主窗特权）、生产适配器 mygoSecrets / sftpConnector、app.log
 internal/config/       Config / Connection 模型、Normalize / Validate、quick_access 规范化、原子写、损坏备份降级
-internal/remote/       Entry、只读 FS / Reader 接口、ErrorKind 分类与 Friendly 中文映射（不依赖 UI）
-internal/remote/sftpfs 密码 / OpenSSH 私钥（含口令）认证、严格 known_hosts、取消安全的 Client / fileReader
+internal/remote/       Entry、只读 FS / Reader 接口、可选 UploadFS / Writer 接口、ErrorKind 分类与 Friendly 中文映射（不依赖 UI）
+internal/remote/sftpfs 密码 / OpenSSH 私钥（含口令）认证、严格 known_hosts、取消安全的 Client / fileReader；
+                       upload.go 的 MkdirAll / Create(fileWriter 取消隔离) / Remove / Rename（仅拖入上传使用）
 internal/preview/      扩展名分类（含 .ts 歧义视频扩展名判定）、二进制嗅探、文本前缀截断（ReadText 单内容缓冲）、图片限制 / DownscaleImage(≤4096 显示)（不依赖 UI）
 internal/stream/       127.0.0.1 回环 HTTP Range 服务、多 token 独立撤销（不依赖 UI）；
                        prefetch.go 内容层有界预读 / Range span 截断 / 全局预读预算
@@ -150,11 +156,14 @@ helper/                独立 Rust Linux 静态 helper：协议、只读安全�
 internal/app/          App 状态机：连接 / 凭据 / 主机指纹、BrowserWindow / BrowserTab、Viewer / previewProbe / previewBatch、
                        previewSlots(2) / previewGate / previewEpoch、readAtFull(4 MiB 分块)、导航 / 历史 / 排序（零分配比较）/
                        隐藏文件（无过滤只读借用）/ 选区所有权、下载（512 KiB x 2 在途流水线）、Quick Access、Notice 序列；
+                       dragout.go 拖出本地暂存（会话临时目录 / 缓存 / ≤2 并发 / 取消与清理 / IsStagedDragPath）；
+                       upload.go 拖入上传（后台本地扫描、远端预检与 UploadPrompt、临时名+改名、覆盖确认、队列/取消/刷新/通知）；
                        thumbnails.go 管 opt-in/重新确认、
                        可见行调度(≤2)/去重/取消/迟到丢弃、有界 LRU、helper 失败隔离与缓存统计/清空；只在 UI 线程改信号
-internal/ui/           原生视图：Root / browserRoot、标签条与 tab_menu.go 右键菜单、同级目录窗管理 windowManager（清理与调度交接）、工具栏 / 地址栏、侧栏、
-                       文件表（选区 watch 接管新 Keys 切片；thumbnails.go 22 DIP 占位/缩略图回退）/ 右键菜单 / 状态栏、
-                       顶部横幅 / 右下角通知、thumbnails.go 显式同意/状态/缓存用量与清空对话框、
+internal/ui/           原生视图：Root / browserRoot（根内容列挂拖入放置目标）、标签条与 tab_menu.go 右键菜单、同级目录窗管理 windowManager（清理与调度交接）、工具栏 / 地址栏、侧栏、
+                       文件表（DragSelect 滑动框选；选区 watch 接管新 Keys 切片；图标/文件名文字为拖出手柄、名称 Text 用 Shrink(1)；thumbnails.go 22 DIP 占位/缩略图回退）/ 右键菜单 / 状态栏（下载与上传卡片）、
+                       顶部横幅 / 右下角通知、thumbnails.go 显式同意/状态/缓存用量与清空对话框、upload.go 覆盖确认对话框与放置处理、
+                       filedrag.go 拖出控制器（暂存就绪后按鼠标键状态启动原生拖拽；filedrag_windows.go GetAsyncKeyState）、
                        独立查看窗 preview_*（preview_language.go 补充脚本语言与识别；preview_text.go 懒建 Markdown 源码编辑器）、
                        连接与指纹弹窗、theme / icons
 tools/testsftp/        本地只读 SFTP 验收夹具（不参与产品逻辑）
@@ -163,7 +172,7 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 
 - `remote`、`remote/sftpfs`、`preview`、`stream`、`config` 不导入 MyGo UI；`internal/ui` 不直接调用 SFTP，只调 `app` 命令与读信号。
 - `internal/thumbhelper` 不导入 `app`/`ui`；`app` 通过 `thumbhelper.Provider/Session` 接口使用它（测试用 fake provider），`main.go` 注入 `thumbhelper.NewProvider()`。UI 只调用 `App` 的缩略图命令/信号，不直接接触 helper 协议或 SSH。
-- 真实边界有四个：远程数据源（只读主 SFTP + 可选 helper 伴随连接）、预览分类 / 处理、视频流代理、可选缩略图 helper 传输/服务端缓存。其余用具体、直接的代码，不造通用框架 / 事件总线 / 缓存层 / 插件系统。
+- 真实边界有四个：远程数据源（只读主 SFTP + 拖入上传的 SFTP 写接口 + 可选 helper 伴随连接）、预览分类 / 处理、视频流代理、可选缩略图 helper 传输/服务端缓存。其余用具体、直接的代码，不造通用框架 / 事件总线 / 缓存层 / 插件系统。
 - 新增行为放对应层：远程语义进 `remote` / `sftpfs`，分类与限制进 `preview`，流协议进 `stream`，状态机进 `app`，只有视图与交互进 `ui`。
 
 ## MyGo v1.0.0-beta.14 要点
@@ -179,7 +188,7 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 
 - 路径全部走 `mygo.App.Path`：`PathUserData`（`config.json`、`known_hosts`）、`PathDownloads`（保存对话框默认目录）、`PathLogs`（`app.log`）；不硬编码 `%APPDATA%`。
 - `config.json`：`schema_version(1)`、`last_connection_id`、`show_hidden`、`preview_visible`（v0.1 遗留，保留读写但界面不用）、`table_columns`（`ui.TableLayout` JSON 形态）、`quick_access`（`omitempty`）、可选 `thumbnail`（`max_side / source_max_bytes / source_max_pixels / timeout_ms / cache_max_bytes / cache_ttl_hours / jpeg_quality`，全零字段用内置默认，非法值记日志并回退默认）、`connections[]`（`id / name / host / port / username / auth_method("password"|"key") / key_path / start_path / remember_secret`，可选 `thumbnails_enabled` / `thumbnails_build_id` 按连接保存显式 opt-in 与已确认构建）。没有任何秘密字段；helper 连接复用内存中的会话凭据，不另存密码。启动不自动连接；损坏配置备份为 `config.json.corrupt-*`，以默认配置启动并警告。
-- 日志记录连接、列目录、打开、预览、下载与错误分类；不记密码、口令、私钥内容、token URL、文件内容。
+- 日志记录连接、列目录、打开、预览、下载、拖出暂存与上传（路径/字节数）与错误分类；不记密码、口令、私钥内容、token URL、文件内容。
 
 ## 测试与验证现状
 
@@ -190,6 +199,7 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 - 除上述无主目录窗离线冒烟外，未实机验证，不要宣称已验证：真实 MP4 / 系统解码器与多视频同播、下载保存对话框、真实 OS 符号链接、真实远程 Linux / WAN 链路、真实右键菜单（automation 限制，仅组件测试）、带真实连接的正常退出路径；本机无 C 编译器，`-race` 未跑。改动后重新跑测试并如实报告实测范围。
 - 除非用户明确要求，不执行 git commit / push。
 - 可选缩略图本轮新增自动化：`internal/thumbhelper/protocol_test.go`（帧/载荷/畸形/信用分块/取消后迟到帧/超时/摘要致命）、`loopback_test.go`（独立回环 SSH+SFTP+exec 夹具：钉定主机密钥/root 拒绝/架构探测/O_EXCL 上传/0700 回读/仅 SFTP 拒绝/损坏回读/崩溃/精确清理）、`internal/app/thumbnails_test.go`（默认关闭/显式同意/保存偏好/构建变化重确认/重连自动启动/可见顺序/去重/≤2 并发/滚走取消/迟到丢弃/损坏与 source_changed 回退/致命失败隔离/启动失败/root/cache 统计清空/LRU 界）、`internal/ui/thumbnails_test.go`（`ui.Tester` 像素断言占位→缩略图→失败回退、显式同意/取消/关闭、虚拟化仅可见请求及滚动、排序/选择/右键/38 DIP 行高/双击预览不变、诊断零告警）；`helper/` 自带 Rust 测试（见该目录与 `docs/THUMBNAIL_HELPER_PROTOCOL.md`）。现有 `tools/testsftp` 的写/exec 拒绝约束未放宽、未改动。
+- 拖拽本轮新增自动化：`internal/remote/sftpfs/upload_test.go` + `testvfs_test.go` 的可写内存 VFS（`writable` 模式，默认仍只读并记录违规）覆盖 MkdirAll/Create 多块写入/截断/PosixRename 覆盖/Remove、取消在途写入后会话仍可用与句柄释放、只读服务器拒绝写；`internal/app/fake_upload_test.go` 扩展 fakeFS 实现 UploadFS，`dragout_test.go` 覆盖暂存内容/缓存命中/身份变化重暂存/失败重试/断线取消/Shutdown 清理/Windows 文件名清洗，`upload_test.go` 覆盖文件与文件夹递归上传、覆盖确认与拒绝、取消清理临时文件且保留目标、写入失败清理、FIFO 队列与守卫、发起窗口关闭时取消提示；`internal/ui/filedrag_test.go` 用 `ui.Tester` 覆盖名称列空白处 DragSelect 范围选择、图标与文件名拖出异步暂存→原生拖拽启动、缓存后同步拖出、多选拖出、松键过早提示、暂存失败提示；`internal/ui/drop_upload_test.go` 覆盖悬停覆盖层显示/隐藏、文件与文件夹拖入上传并刷新列表、忽略自身暂存副本、冲突对话框「覆盖并上传」/「取消」、状态栏上传进度与取消（`leftMouseButtonDown` / `startFallbackDataDrag` 为测试钩子）。未在真实桌面验证 OLE 拖入/拖出（Windows 资源管理器/桌面实际复制、`StartDataDrag` 在松手前的接管、跨进程 `CF_HDROP`），不要宣称已实机验证。
 - 验证边界：本机为 Windows，无 Docker/WSL/可用 Linux 主机，**未执行** Linux 实机验收（只读家目录、无写权限、`noexec`、仅 SFTP、异常图片、helper 被杀/断线清理、真实跨客户端缓存复用、首屏耗时/网络字节/远端 CPU/峰值内存/WAN 实测）；不得宣称已实机验证。Go 侧以 fake provider 与独立回环协议夹具覆盖，Rust 测试在 Windows 上运行，Linux 静态二进制由 musl 交叉构建产出但未在本机执行。
 
 ## 文档约定

@@ -19,6 +19,11 @@ func isOrdinaryFile(entry remote.Entry) bool {
 	return !entry.IsDir && !entry.IsSymlink && (entry.Mode == 0 || entry.Mode.IsRegular())
 }
 
+// IsOrdinaryFile reports whether entry is a regular remote file (not a
+// directory, symlink or special file). It is the only entry kind that can be
+// dragged out to Windows Explorer or uploaded as a file.
+func IsOrdinaryFile(entry remote.Entry) bool { return isOrdinaryFile(entry) }
+
 // IsPreviewableEntry reports whether entry is a regular file whose extension
 // names a potentially previewable type (text candidate, image or video). It
 // excludes known-binary extensions but does not sniff file content. Actual

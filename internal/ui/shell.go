@@ -7,6 +7,7 @@ import (
 
 	mygo "github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
@@ -48,8 +49,16 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 		connUI.Dialogs()
 		thumbUI := newThumbnailUI(a)
 		thumbUI.Dialogs()
+		uploadUI := newUploadUI(a, win.ID)
+		uploadUI.Dialogs()
+		dragCtl := newFileDragController(a, win, native)
+		dropOver := mgo.NewSignal(false)
 
-		mgo.OnCleanup(func() { mgr.browserClosed(win) })
+		mgo.OnCleanup(func() {
+			dragCtl.close()
+			uploadUI.close()
+			mgr.browserClosed(win)
+		})
 		// Persist the table's column order and widths as the user changes
 		// them. The layout is shared by every browser window, and every window
 		// keeps saving it while it lives; closing any one window cannot stop
@@ -75,9 +84,31 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 			})
 		}
 
-		mgo.Column().Style(
+		root := mgo.Column().Style(
 			s.Width(s.Fill), s.Height(s.Fill), s.Background(colPreviewBg),
-		).Children(func() {
+		)
+		// Files dragged in from Windows Explorer or the desktop are uploaded
+		// to the active tab's currently displayed directory. The handlers sit
+		// on the window root so a drop anywhere in the content area counts.
+		root.OnDataDragOver(func(offer transfer.Offer, over bool) {
+			dropOver.Set(over && a.Phase.Peek() == app.PhaseConnected && win.ActiveTabPeek() != nil)
+		}).OnDataDrop(transfer.DropOptions{
+			Formats:    []transfer.Format{transfer.FileList},
+			Operations: transfer.Copy,
+		}, func(drop transfer.Drop) {
+			dropOver.Set(false)
+			files, err := drop.Data.Files()
+			if err != nil || len(files) == 0 {
+				return
+			}
+			handleBrowserDrop(a, win, files)
+		}).OnFileDragOver(func(over bool) {
+			dropOver.Set(over && a.Phase.Peek() == app.PhaseConnected && win.ActiveTabPeek() != nil)
+		}).OnFileDrop(func(files []string) {
+			dropOver.Set(false)
+			handleBrowserDrop(a, win, files)
+		})
+		root.Children(func() {
 			browserTabBar(a, win, mgr)
 			shellBanner(a)
 			mgo.DynamicOn(func() *app.BrowserTab {
@@ -94,7 +125,7 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 					).Children(func() {
 						shellSidebar(a, tab, connUI)
 						mgo.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
-							shellListPane(a, tab, connUI)
+							shellListPane(a, tab, connUI, dropOver, dragCtl)
 						})
 					})
 					shellStatusBar(a, tab)

@@ -466,6 +466,9 @@ func (t *BrowserTab) close() {
 	t.cancelWork()
 }
 
+// Closed reports whether the tab has been closed (or is nil).
+func (t *BrowserTab) Closed() bool { return t == nil || t.closed }
+
 // cancelWork stops navigation and symlink resolution for this tab and
 // invalidates any result still in flight.
 func (t *BrowserTab) cancelWork() {

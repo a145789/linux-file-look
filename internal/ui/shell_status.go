@@ -43,6 +43,63 @@ func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 		mgo.Text(func() string { return shellCountsText(a, tab) }).
 			Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
 		mgo.Row().Style(s.Grow(1), s.Justify(s.End), s.Align(s.Center), s.Gap(8)).Children(func() {
+			mgo.Show(func() bool { return a.Upload.Get() != nil }, func() {
+				mgo.Row().Style(
+					s.Height(24), s.Padding(0, 8), s.Gap(7), s.Align(s.Center), s.NoShrink(true),
+					s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(6),
+				).Children(func() {
+					mgo.Icon(icoUpload).Style(s.FontSize(13), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+					mgo.Text(func() string {
+						if u := a.Upload.Get(); u != nil {
+							if u.Name == "" {
+								return "正在准备上传…"
+							}
+							return shellEllipsizeMiddle(u.Name, 18)
+						}
+						return ""
+					}).Style(
+						s.NoShrink(true), s.NoWrap(true), s.SingleLine(true), s.FontWeight(s.Medium),
+					).Tooltip(func() string {
+						if u := a.Upload.Get(); u != nil {
+							if u.Dest != "" {
+								return u.Dest
+							}
+							return "上传到 " + u.Dir
+						}
+						return ""
+					})
+					mgo.Text(func() string {
+						u := a.Upload.Get()
+						if u != nil && u.Name != "" {
+							return shellByteAmount(u.Written, u.Total, false)
+						}
+						return ""
+					}).Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
+					mgo.ProgressBar(func() float64 {
+						u := a.Upload.Get()
+						if u == nil || u.Name == "" {
+							return -1
+						}
+						return shellByteProgress(u.Written, u.Total, false)
+					}).Label("上传进度").Style(s.Width(72), s.Shrink(0))
+					mgo.Button(func() string {
+						if u := a.Upload.Get(); u != nil && u.Canceling {
+							return "取消中…"
+						}
+						return "取消上传"
+					}).Tooltip("取消当前上传").
+						Disabled(func() bool {
+							u := a.Upload.Get()
+							return u == nil || u.Canceling
+						}).
+						OnClick(a.CancelUpload).
+						Style(
+							s.NoWrap(true), s.Shrink(0), s.Height(20), s.Padding(0, 7), s.Radius(5),
+							s.Background(s.Transparent), s.BorderWidth(0),
+							s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
+						)
+				})
+			})
 			mgo.Show(func() bool { return a.Download.Get() != nil }, func() {
 				mgo.Row().Style(
 					s.Height(24), s.Padding(0, 8), s.Gap(7), s.Align(s.Center), s.NoShrink(true),
@@ -138,11 +195,15 @@ func shellCountsText(a *app.App, tab *app.BrowserTab) string {
 }
 
 func shellDownloadAmount(d *app.DownloadState) string {
-	written := app.FormatSize(d.Written, false)
-	if d.UnknownTotal || d.Total <= 0 {
-		return written + " / 未知大小"
+	return shellByteAmount(d.Written, d.Total, d.UnknownTotal)
+}
+
+func shellByteAmount(written, total int64, unknown bool) string {
+	writtenText := app.FormatSize(written, false)
+	if unknown || total <= 0 {
+		return writtenText + " / 未知大小"
 	}
-	return written + " / " + app.FormatSize(d.Total, false)
+	return writtenText + " / " + app.FormatSize(total, false)
 }
 
 // shellEllipsizeMiddle shortens a long file name while keeping both the
@@ -159,16 +220,20 @@ func shellEllipsizeMiddle(text string, maxRunes int) string {
 }
 
 func shellDownloadProgress(d *app.DownloadState) float64 {
-	if d.UnknownTotal {
+	return shellByteProgress(d.Written, d.Total, d.UnknownTotal)
+}
+
+func shellByteProgress(written, total int64, unknown bool) float64 {
+	if unknown {
 		return -1
 	}
-	if d.Total <= 0 {
-		if d.Written > 0 {
+	if total <= 0 {
+		if written > 0 {
 			return 1
 		}
 		return 0
 	}
-	ratio := float64(d.Written) / float64(d.Total)
+	ratio := float64(written) / float64(total)
 	if ratio < 0 {
 		return 0
 	}

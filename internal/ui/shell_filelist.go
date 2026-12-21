@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
@@ -22,8 +23,9 @@ type shellListState struct {
 // shellListPane is the middle pane for one tab: one state driven by the
 // connection phase, the tab's navigation phase and whether the folder is
 // empty. The context menu on the pane covers its blank areas; the table's
-// cells have the same menu.
-func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
+// cells have the same menu. While files are dragged over the window a
+// translucent overlay marks the pane as the upload target.
+func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dropOver *mgo.Signal[bool], dragCtl *fileDragController) {
 	// Mirror the table's selection into the tab. Selected is the source of
 	// truth, and Keys returns a fresh slice owned by this watch. SyncSelection
 	// sorts that slice once and adopts it as the normalized snapshot; the
@@ -34,10 +36,12 @@ func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 		tab.SyncSelection(keys)
 	}, nil)
 
-	mgo.Column().Style(
+	pane := mgo.Column().Style(
 		s.Width(s.Fill), s.Height(s.Fill),
 		s.Background(s.Palette.Surface),
-	).ContextMenu(shellMenuBuilder(a, tab, connUI, nil)).Children(func() {
+	)
+	pane.ContextMenu(shellMenuBuilder(a, tab, connUI, nil))
+	pane.Children(func() {
 		mgo.DynamicOn(func() shellListState {
 			st := shellListState{phase: a.Phase.Get()}
 			switch st.phase {
@@ -64,7 +68,7 @@ func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 					if st.empty {
 						shellEmptyFolderPane()
 					} else {
-						shellFileTable(a, tab, connUI)
+						shellFileTable(a, tab, connUI, dragCtl)
 					}
 				default:
 					// Idle and Loading: never keep the old folder's rows.
@@ -73,6 +77,31 @@ func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 			default:
 				shellDisconnectedPane(a, connUI, st.retry)
 			}
+		})
+		if dropOver != nil {
+			mgo.Show(func() bool {
+				return dropOver.Get() && a.Phase.Get() == app.PhaseConnected && tab.NavPhase.Get() == app.NavReady
+			}, func() { shellDropOverlay(tab) })
+		}
+	})
+}
+
+// shellDropOverlay covers the list pane while local files are dragged over
+// the window, showing where they will be uploaded.
+func shellDropOverlay(tab *app.BrowserTab) {
+	mgo.Box().Style(
+		s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+		s.Align(s.Center), s.Justify(s.Center), s.Background(colAccentTint),
+	).Children(func() {
+		mgo.Column().Style(
+			s.Padding(14, 22), s.Gap(6), s.Align(s.Center),
+			s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(10),
+		).Children(func() {
+			mgo.Icon(icoUpload).Style(s.FontSize(22), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+			mgo.Text("松开以上传到当前目录").Style(s.FontSize(14), s.FontWeight(s.Semibold))
+			mgo.Text(func() string { return tab.CurrentPath.Get() }).Style(
+				s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.MaxWidth(420),
+			)
 		})
 	})
 }
@@ -155,7 +184,12 @@ func shellNavErrorPane(a *app.App, tab *app.BrowserTab) {
 }
 
 // shellFileTable is the virtualized details table for the active tab's folder.
-func shellFileTable(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
+// Pressing and sliding over rows selects a range (DragSelect). The file icon
+// and file name of an ordinary file row are the drag handles for dragging
+// files out to Windows Explorer or the desktop; the name text hugs short
+// names and shrinks only when it is too long for the column, so the blank
+// space after a short name still drag-selects.
+func shellFileTable(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dragCtl *fileDragController) {
 	sorted := mgo.NewMemoFunc(func() []remote.Entry {
 		return app.SortEntries(tab.Entries.Get(), tab.SortOrder.Get())
 	}, slices.Equal)
@@ -170,10 +204,41 @@ func shellFileTable(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 	cell := func(e remote.Entry, col int) {
 		switch col {
 		case 0:
-			mgo.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
-				fileVisualForCell(a, tab, e)
-				mgo.Text(e.Name).Tooltip(e.Name).
-					Style(s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.SingleLine(true))
+			// The file icon and the file name are drag handles for dragging
+			// ordinary files out to Explorer or the desktop. The rest of the
+			// row keeps the table's drag-select gesture for choosing a range;
+			// the name text hugs short names and shrinks only when the name
+			// is too long for the column.
+			draggable := dragCtl != nil && app.IsOrdinaryFile(e)
+			asHandle := func(el mgo.Element) mgo.Element {
+				if !draggable {
+					return el
+				}
+				return el.Style(s.Cursor(s.CursorGrab)).
+					DragDataFrom(dragCtl.dragDataFor(tab, e), transfer.DragOptions{
+						Operations: transfer.Copy,
+						Done:       dragCtl.done,
+					})
+			}
+			mgo.Row().Style(
+				s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Align(s.Center), s.Gap(4),
+			).Children(func() {
+				icon := mgo.Box().Style(
+					s.Padding(2), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center),
+				)
+				if draggable {
+					icon = icon.Tooltip("按住拖动到资源管理器或桌面可复制")
+				}
+				icon = asHandle(icon)
+				icon.Children(func() { fileVisualForCell(a, tab, e) })
+				name := mgo.Text(e.Name).
+					Style(s.MinWidth(0), s.Shrink(1), s.NoWrap(true), s.SingleLine(true))
+				if draggable {
+					name = name.Tooltip(e.Name + "（按住拖动可复制到本地）")
+				} else {
+					name = name.Tooltip(e.Name)
+				}
+				asHandle(name)
 			})
 		case 1:
 			mgo.Text(app.FormatModified(e.ModTime)).Style(s.NoWrap(true), s.SingleLine(true), s.Opacity(0.82))
@@ -191,6 +256,7 @@ func shellFileTable(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 		tb := mgo.Table(sorted, func(e remote.Entry) string { return e.Path }, cols, cell).
 			Sort(tab.SortOrder).
 			SelectMany(tab.Selected).
+			DragSelect().
 			Columns(a.TableLayout).
 			RoundRows().
 			RowHeight(38).

@@ -245,6 +245,8 @@ type App struct {
 	TableLayout       *ui.Signal[ui.TableLayout]
 	Selected          *ui.Set[string]
 	Download          *ui.Signal[*DownloadState]
+	Upload            *ui.Signal[*UploadState]
+	UploadPrompt      *ui.Signal[*UploadPrompt]
 	Banner            *ui.Signal[*Banner]
 	Notice            *ui.Signal[*Notice]
 	ThumbnailState    *ui.Signal[ThumbnailStatus]
@@ -289,6 +291,13 @@ type App struct {
 	thumbNextView   uint64
 	thumbRunning    int
 	thumbRevision   uint64
+
+	// Drag-out staging (remote files copied to a private local temp dir) and
+	// drag-in upload state (owned by the UI thread).
+	dragStage    *dragStager
+	uploadActive *uploadBatch
+	uploadQueue  []*uploadBatch
+	uploadSeq    uint64
 
 	// Browser windows and tabs. windows holds every open browser window in
 	// creation order. All browser windows are peers; the first one exists so
@@ -378,6 +387,8 @@ func New(opts Options) (*App, error) {
 		TableLayout:       ui.NewSignalFunc(layout, ui.TableLayout.Equal),
 		Selected:          ui.NewSet[string](),
 		Download:          ui.NewSignal[*DownloadState](nil),
+		Upload:            ui.NewSignal[*UploadState](nil),
+		UploadPrompt:      ui.NewSignal[*UploadPrompt](nil),
 		Banner:            ui.NewSignal[*Banner](nil),
 		Notice:            ui.NewSignal[*Notice](nil),
 		ThumbnailState:    ui.NewSignal(ThumbnailStatus{}),
@@ -394,6 +405,7 @@ func New(opts Options) (*App, error) {
 	a.previewBatches = make(map[*previewBatch]struct{})
 	a.previewSlots = make(chan struct{}, previewTaskSlots)
 	a.thumbProvider = opts.Thumbnails
+	a.dragStage = newDragStager()
 	thumbSettings, thumbErr := thumbnailSettingsFromConfig(cfg.Thumbnail, opts.ThumbnailSettings)
 	if thumbErr != nil {
 		thumbSettings = thumbhelper.DefaultSettings()
@@ -654,6 +666,7 @@ func (a *App) Shutdown() {
 		case <-time.After(3 * time.Second):
 			a.logf("shutdown: background cleanup timed out")
 		}
+		a.cleanupDragStaging()
 		if err := a.stream.Close(); err != nil {
 			a.logf("stream close: %v", err)
 		}

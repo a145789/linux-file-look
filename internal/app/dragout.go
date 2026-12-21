@@ -1,0 +1,396 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"linux-file-look/internal/remote"
+)
+
+// Drag-out staging downloads selected remote files to a private local
+// temporary directory so the system drag source can offer real local paths
+// (CF_HDROP) to Windows Explorer or the desktop. Remote access stays
+// read-only. Staged copies live until the app shuts down; the same remote
+// path and identity (size + modification time) is copied only once.
+
+const (
+	// dragStageChunk bounds one local staging read and the temporary buffer.
+	dragStageChunk = 512 << 10
+	// dragStageSlots bounds how many remote files are staged at once.
+	dragStageSlots = 2
+)
+
+// DragOutFile is one staged local copy of a remote ordinary file.
+type DragOutFile struct {
+	Entry     remote.Entry
+	LocalPath string
+}
+
+type dragStageItem struct {
+	key       string
+	entry     remote.Entry
+	localPath string
+	done      chan struct{}
+
+	// finished and err are written under dragStager.mu before done closes.
+	finished bool
+	err      error
+}
+
+type dragStager struct {
+	mu    sync.Mutex
+	root  string
+	items map[string]*dragStageItem
+	sem   chan struct{}
+	next  uint64
+}
+
+func newDragStager() *dragStager {
+	return &dragStager{
+		items: make(map[string]*dragStageItem),
+		sem:   make(chan struct{}, dragStageSlots),
+	}
+}
+
+func dragStageKey(e remote.Entry) string {
+	return fmt.Sprintf("%s\x00%d\x00%d", e.Path, e.Size, e.ModTime.UnixNano())
+}
+
+// EnsureDragOut returns local staged copies of entries for a native drag to
+// other applications. When every entry is already staged it returns the files
+// immediately. Otherwise it starts bounded background copies and returns
+// pending=true, calling onReady on the UI thread once all copies finish
+// (files nil and err non-nil on failure). Entries must be ordinary files.
+func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOutFile, err error)) (files []DragOutFile, err error, pending bool) {
+	if len(entries) == 0 {
+		return nil, nil, false
+	}
+	for _, e := range entries {
+		if !isOrdinaryFile(e) {
+			return nil, errors.New("只能拖出普通文件"), false
+		}
+	}
+	if a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
+		return nil, errors.New("当前未连接"), false
+	}
+	fs := a.sessionFS
+	ctx := a.connCtx
+	gen := a.gen
+	s := a.dragStage
+	if s == nil {
+		return nil, errors.New("无法准备拖出文件"), false
+	}
+
+	s.mu.Lock()
+	if s.root == "" {
+		root, rootErr := os.MkdirTemp("", "linux-file-look-drag-")
+		if rootErr != nil {
+			s.mu.Unlock()
+			return nil, rootErr, false
+		}
+		s.root = root
+	}
+	items := make([]*dragStageItem, len(entries))
+	var start []*dragStageItem
+	allDone := true
+	for i, e := range entries {
+		key := dragStageKey(e)
+		it := s.items[key]
+		if it == nil {
+			s.next++
+			dir := filepath.Join(s.root, fmt.Sprintf("f%d", s.next))
+			it = &dragStageItem{
+				key:       key,
+				entry:     e,
+				localPath: filepath.Join(dir, stagedLocalName(e.Name)),
+				done:      make(chan struct{}),
+			}
+			s.items[key] = it
+			start = append(start, it)
+		}
+		if !it.finished {
+			allDone = false
+		}
+		items[i] = it
+	}
+	if allDone {
+		out := make([]DragOutFile, len(items))
+		for i, it := range items {
+			if it.err != nil {
+				err := it.err
+				s.mu.Unlock()
+				return nil, err, false
+			}
+			out[i] = DragOutFile{Entry: entries[i], LocalPath: it.localPath}
+		}
+		s.mu.Unlock()
+		return out, nil, false
+	}
+	s.mu.Unlock()
+
+	for _, it := range start {
+		a.background.Add(1)
+		go func(item *dragStageItem) {
+			defer a.background.Done()
+			copyErr := a.stageDragFile(ctx, fs, item)
+			if copyErr != nil {
+				_ = os.RemoveAll(filepath.Dir(item.localPath))
+				if remote.IsDisconnect(copyErr) {
+					a.dispatch(func() {
+						if !a.closed && gen == a.gen {
+							a.handleTransportError(gen, copyErr)
+						}
+					})
+				}
+			}
+			s.mu.Lock()
+			item.err = copyErr
+			item.finished = true
+			if copyErr != nil && s.items[item.key] == item {
+				delete(s.items, item.key)
+			}
+			s.mu.Unlock()
+			close(item.done)
+		}(it)
+	}
+
+	a.background.Add(1)
+	go func() {
+		defer a.background.Done()
+		for _, it := range items {
+			select {
+			case <-it.done:
+			case <-ctx.Done():
+				if onReady != nil {
+					canceled := ctx.Err()
+					a.dispatch(func() {
+						if !a.closed {
+							onReady(nil, canceled)
+						}
+					})
+				}
+				return
+			}
+		}
+		out := make([]DragOutFile, len(items))
+		var firstErr error
+		for i, it := range items {
+			s.mu.Lock()
+			finished, itemErr := it.finished, it.err
+			s.mu.Unlock()
+			switch {
+			case finished && itemErr == nil:
+				out[i] = DragOutFile{Entry: entries[i], LocalPath: it.localPath}
+			case itemErr != nil:
+				if firstErr == nil {
+					firstErr = itemErr
+				}
+			default:
+				if firstErr == nil {
+					firstErr = context.Canceled
+				}
+			}
+		}
+		if onReady == nil {
+			return
+		}
+		a.dispatch(func() {
+			if a.closed {
+				return
+			}
+			if firstErr != nil {
+				onReady(nil, firstErr)
+				return
+			}
+			onReady(out, nil)
+		})
+	}()
+	return nil, nil, true
+}
+
+// stageDragFile copies one remote file into its staging path. Bytes go to a
+// private .part file that is renamed into place only after a complete read;
+// any failure or cancellation removes the partial file.
+func (a *App) stageDragFile(ctx context.Context, fs remote.FS, item *dragStageItem) error {
+	select {
+	case a.dragStage.sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-a.dragStage.sem }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir := filepath.Dir(item.localPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	part := item.localPath + ".part"
+	local, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	closed := false
+	removePart := func() {
+		if !closed {
+			_ = local.Close()
+			closed = true
+		}
+		_ = os.Remove(part)
+	}
+	rr, err := fs.Open(ctx, item.entry.Path)
+	if err != nil {
+		removePart()
+		return err
+	}
+	defer func() { _ = rr.Close() }()
+
+	buf := make([]byte, dragStageChunk)
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			removePart()
+			return err
+		}
+		n, rerr := rr.ReadAt(buf, written)
+		if n < 0 {
+			n = 0
+		}
+		if n > len(buf) {
+			n = len(buf)
+		}
+		if n > 0 {
+			wn, werr := local.Write(buf[:n])
+			if wn > 0 {
+				written += int64(wn)
+			}
+			if werr != nil {
+				removePart()
+				return werr
+			}
+			if wn != n {
+				removePart()
+				return io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			removePart()
+			return rerr
+		}
+		if n == 0 {
+			removePart()
+			return io.ErrNoProgress
+		}
+	}
+	if item.entry.Size >= 0 && written != item.entry.Size {
+		removePart()
+		return fmt.Errorf("远程文件大小已变化（期望 %d 字节，实际读取 %d 字节）", item.entry.Size, written)
+	}
+	if err := ctx.Err(); err != nil {
+		removePart()
+		return err
+	}
+	if err := local.Sync(); err != nil {
+		removePart()
+		return err
+	}
+	if err := local.Close(); err != nil {
+		closed = true
+		_ = os.Remove(part)
+		return err
+	}
+	closed = true
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(part)
+		return err
+	}
+	if err := os.Rename(part, item.localPath); err != nil {
+		_ = os.Remove(part)
+		return err
+	}
+	a.logf("drag stage ready path=%q bytes=%d", item.entry.Path, written)
+	return nil
+}
+
+// IsStagedDragPath reports whether p is inside the app's drag-out staging
+// directory. Drops of the app's own staged copies back onto its windows are
+// ignored so a remote file is never re-uploaded from the temporary copy.
+func (a *App) IsStagedDragPath(p string) bool {
+	if a == nil || a.dragStage == nil || p == "" {
+		return false
+	}
+	s := a.dragStage
+	s.mu.Lock()
+	root := s.root
+	s.mu.Unlock()
+	if root == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, p)
+	if err != nil || rel == "." || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// cleanupDragStaging removes the session staging directory. Called on
+// shutdown after background work has stopped.
+func (a *App) cleanupDragStaging() {
+	s := a.dragStage
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	root := s.root
+	s.root = ""
+	s.items = make(map[string]*dragStageItem)
+	s.mu.Unlock()
+	if root != "" {
+		_ = os.RemoveAll(root)
+	}
+}
+
+var reservedWindowsNames = map[string]bool{
+	"CON": true, "PRN": true, "AUX": true, "NUL": true,
+	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true,
+	"COM6": true, "COM7": true, "COM8": true, "COM9": true,
+	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true,
+	"LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+}
+
+// stagedLocalName turns a remote base name into a valid Windows file name
+// for the local staged copy. Explorer copies the staged file under this
+// name, so characters Windows forbids are replaced with '_'.
+func stagedLocalName(name string) string {
+	base := path.Base(name)
+	var b strings.Builder
+	for _, r := range base {
+		if r < 0x20 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			b.WriteRune('_')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimRight(b.String(), ". ")
+	if out == "" || out == "." || out == ".." {
+		out = "file"
+	}
+	stem := strings.ToUpper(out)
+	if i := strings.IndexByte(stem, '.'); i >= 0 {
+		stem = stem[:i]
+	}
+	if reservedWindowsNames[stem] {
+		out = "_" + out
+	}
+	return out
+}

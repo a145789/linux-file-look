@@ -64,6 +64,10 @@ type memVFS struct {
 	readers    []*trackedReader
 	violations []string
 	opens      []openRecord
+	// writable turns on the in-memory write handlers used by the upload
+	// tests. The default zero value stays strictly read-only and records any
+	// write-like request as a violation.
+	writable bool
 }
 
 func newMemVFS() *memVFS {
@@ -363,16 +367,226 @@ func (v *memVFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	return tr, nil
 }
 
-// Filewrite implements sftp.FileWriter and records any forbidden write path.
+// Filewrite implements sftp.FileWriter. In read-only mode it records any
+// forbidden write path; in writable mode it serves Put/Open-with-write.
 func (v *memVFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
-	v.recordViolation("Filewrite " + r.Method + " " + r.Filepath)
-	return nil, sftp.ErrSSHFxOpUnsupported
+	if !v.writable {
+		v.recordViolation("Filewrite " + r.Method + " " + r.Filepath)
+		return nil, sftp.ErrSSHFxOpUnsupported
+	}
+	flags := r.Pflags()
+	if !flags.Write {
+		return nil, sftp.ErrSSHFxOpUnsupported
+	}
+	if isDeniedPath(r.Filepath) {
+		return nil, sftp.ErrSSHFxPermissionDenied
+	}
+	v.waitHook("Filewrite", r.Filepath)
+	cleaned := path.Clean(r.Filepath)
+	if !path.IsAbs(cleaned) {
+		cleaned = "/" + cleaned
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	parent := v.nodes[path.Dir(cleaned)]
+	if parent == nil {
+		return nil, os.ErrNotExist
+	}
+	if parent.mode&fs.ModeDir == 0 {
+		return nil, syscall.ENOTDIR
+	}
+	node := v.nodes[cleaned]
+	if node != nil {
+		if node.mode&fs.ModeDir != 0 {
+			return nil, syscall.EISDIR
+		}
+		if flags.Excl {
+			return nil, os.ErrExist
+		}
+		if flags.Trunc {
+			node.data = nil
+		}
+	} else {
+		if !flags.Creat {
+			return nil, os.ErrNotExist
+		}
+		node = &vnode{mode: 0o644, modTime: time.Unix(1700000000, 0).UTC()}
+		v.nodes[cleaned] = node
+	}
+	return &vfsWriter{vfs: v, path: cleaned}, nil
 }
 
-// Filecmd implements sftp.FileCmder and records any forbidden mutation path.
+// vfsWriter stores bytes written by SFTP WRITE requests in the node's data.
+type vfsWriter struct {
+	vfs  *memVFS
+	path string
+}
+
+func (w *vfsWriter) WriteAt(p []byte, off int64) (int, error) {
+	w.vfs.waitHook("WriteAt", w.path)
+	if off < 0 {
+		return 0, errors.New("negative offset")
+	}
+	w.vfs.mu.Lock()
+	defer w.vfs.mu.Unlock()
+	node := w.vfs.nodes[w.path]
+	if node == nil {
+		return 0, os.ErrNotExist
+	}
+	end := off + int64(len(p))
+	if end > int64(len(node.data)) {
+		grown := make([]byte, end)
+		copy(grown, node.data)
+		node.data = grown
+	}
+	copy(node.data[off:], p)
+	return len(p), nil
+}
+
+func (w *vfsWriter) Close() error { return nil }
+
+// Filecmd implements sftp.FileCmder. In read-only mode it records any
+// forbidden mutation path; in writable mode it serves Mkdir, Remove, Rmdir
+// and Rename.
 func (v *memVFS) Filecmd(r *sftp.Request) error {
-	v.recordViolation("Filecmd " + r.Method + " " + r.Filepath)
-	return sftp.ErrSSHFxOpUnsupported
+	if !v.writable {
+		v.recordViolation("Filecmd " + r.Method + " " + r.Filepath)
+		return sftp.ErrSSHFxOpUnsupported
+	}
+	if isDeniedPath(r.Filepath) {
+		return sftp.ErrSSHFxPermissionDenied
+	}
+	v.waitHook("Filecmd "+r.Method, r.Filepath)
+	switch r.Method {
+	case "Mkdir":
+		return v.mkdir(r.Filepath)
+	case "Remove":
+		return v.remove(r.Filepath)
+	case "Rmdir":
+		return v.rmdir(r.Filepath)
+	case "Rename":
+		return v.rename(r.Filepath, r.Target, false)
+	case "Setstat":
+		return nil
+	default:
+		return sftp.ErrSSHFxOpUnsupported
+	}
+}
+
+// PosixRename implements sftp.PosixRenameFileCmder: rename that replaces an
+// existing target file.
+func (v *memVFS) PosixRename(r *sftp.Request) error {
+	if !v.writable {
+		v.recordViolation("Filecmd PosixRename " + r.Filepath)
+		return sftp.ErrSSHFxOpUnsupported
+	}
+	if isDeniedPath(r.Filepath) || isDeniedPath(r.Target) {
+		return sftp.ErrSSHFxPermissionDenied
+	}
+	v.waitHook("Filecmd PosixRename", r.Filepath)
+	return v.rename(r.Filepath, r.Target, true)
+}
+
+func cleanVPath(p string) string {
+	cleaned := path.Clean(p)
+	if !path.IsAbs(cleaned) {
+		cleaned = "/" + cleaned
+	}
+	return cleaned
+}
+
+func (v *memVFS) mkdir(p string) error {
+	p = cleanVPath(p)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.nodes[p] != nil {
+		return os.ErrExist
+	}
+	parent := v.nodes[path.Dir(p)]
+	if parent == nil {
+		return os.ErrNotExist
+	}
+	if parent.mode&fs.ModeDir == 0 {
+		return syscall.ENOTDIR
+	}
+	v.nodes[p] = &vnode{mode: fs.ModeDir | 0o755, modTime: time.Unix(1700000000, 0).UTC()}
+	return nil
+}
+
+func (v *memVFS) remove(p string) error {
+	p = cleanVPath(p)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	node := v.nodes[p]
+	if node == nil {
+		return os.ErrNotExist
+	}
+	if node.mode&fs.ModeDir != 0 {
+		return syscall.EISDIR
+	}
+	delete(v.nodes, p)
+	return nil
+}
+
+func (v *memVFS) rmdir(p string) error {
+	p = cleanVPath(p)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	node := v.nodes[p]
+	if node == nil {
+		return os.ErrNotExist
+	}
+	if node.mode&fs.ModeDir == 0 {
+		return syscall.ENOTDIR
+	}
+	for other := range v.nodes {
+		if other != p && path.Dir(other) == p {
+			return syscall.ENOTEMPTY
+		}
+	}
+	delete(v.nodes, p)
+	return nil
+}
+
+func (v *memVFS) rename(oldPath, newPath string, replace bool) error {
+	oldPath, newPath = cleanVPath(oldPath), cleanVPath(newPath)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	node := v.nodes[oldPath]
+	if node == nil {
+		return os.ErrNotExist
+	}
+	parent := v.nodes[path.Dir(newPath)]
+	if parent == nil {
+		return os.ErrNotExist
+	}
+	if parent.mode&fs.ModeDir == 0 {
+		return syscall.ENOTDIR
+	}
+	if existing := v.nodes[newPath]; existing != nil {
+		if !replace {
+			return os.ErrExist
+		}
+		if existing.mode&fs.ModeDir != 0 {
+			return syscall.EISDIR
+		}
+		delete(v.nodes, newPath)
+	}
+	// Move the node and, for a directory, its descendants.
+	moved := make(map[string]*vnode)
+	for p, n := range v.nodes {
+		if p == oldPath {
+			moved[newPath] = n
+			continue
+		}
+		if node.mode&fs.ModeDir != 0 && strings.HasPrefix(p, oldPath+"/") {
+			moved[newPath+strings.TrimPrefix(p, oldPath)] = n
+			continue
+		}
+		moved[p] = n
+	}
+	v.nodes = moved
+	return nil
 }
 
 // Filelist implements sftp.FileLister.

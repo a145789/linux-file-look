@@ -454,6 +454,13 @@ type fakeFS struct {
 	statCalls   []string
 	openCalls   []string
 	readers     []*fakeReader
+
+	// Upload bookkeeping (fakeFS also implements remote.UploadFS).
+	mkdirCalls      []string
+	createCalls     []string
+	removeCalls     []string
+	renameCalls     [][2]string
+	uploadWriteHook func(ctx context.Context, p string, b []byte) (int, error)
 }
 
 func newFakeFS(home string) *fakeFS {
