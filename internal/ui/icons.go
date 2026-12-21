@@ -32,6 +32,7 @@ var (
 	icoServer         = lineIcon(`<rect x="4" y="4" width="16" height="6.5" rx="2"/><rect x="4" y="13.5" width="16" height="6.5" rx="2"/><circle cx="8" cy="7.25" r="0.8" fill="currentColor" stroke="none"/><circle cx="8" cy="16.75" r="0.8" fill="currentColor" stroke="none"/><path d="M12 7.25h4"/><path d="M12 16.75h4"/>`)
 	icoSliders        = lineIcon(`<path d="M4 7h8"/><path d="M17 7h3"/><circle cx="14.5" cy="7" r="2.2"/><path d="M4 17h3"/><path d="M12 17h8"/><circle cx="9.5" cy="17" r="2.2"/>`)
 	icoEye            = lineIcon(`<path d="M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.6"/>`)
+	icoPhoto          = lineIcon(`<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M4.5 17l4.6-4.6 3.2 3.2 2.6-2.8 4.6 4.2"/>`)
 	icoPanelRight     = lineIcon(`<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M14.5 4v16"/><path d="M17.6 8h1"/><path d="M17.6 11h1"/>`)
 	icoDownload       = lineIcon(`<path d="M12 4v11"/><path d="M7.5 10.5L12 15l4.5-4.5"/><path d="M4.5 19.5h15"/>`)
 	icoPlug           = lineIcon(`<path d="M9 3v4"/><path d="M15 3v4"/><path d="M7 7h10v3.5a5 5 0 0 1-10 0z"/><path d="M12 15.5V21"/>`)

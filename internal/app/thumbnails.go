@@ -1,0 +1,887 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"path"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"linux-file-look/internal/config"
+	"linux-file-look/internal/preview"
+	"linux-file-look/internal/remote"
+	"linux-file-look/internal/thumbhelper"
+)
+
+const (
+	thumbnailConcurrency  = 2
+	thumbnailGrace        = 800 * time.Millisecond
+	thumbnailStatsTimeout = 3 * time.Second
+)
+
+// ThumbnailCacheInfo mirrors the helper's server-cache counters for the UI.
+type ThumbnailCacheInfo struct {
+	UsedBytes uint64
+	MaxBytes  uint64
+	Entries   uint64
+	Hits      uint64
+	Misses    uint64
+	Evictions uint64
+	Writes    uint64
+	Errors    uint64
+	Enabled   bool
+	Safe      bool
+}
+
+// ThumbnailStatus is the immutable snapshot shown by the thumbnail dialog.
+type ThumbnailStatus struct {
+	Supported  bool
+	Enabled    bool
+	Active     bool
+	Starting   bool
+	BuildID    string
+	Version    string
+	Message    string
+	CacheKnown bool
+	Cache      ThumbnailCacheInfo
+}
+
+// ThumbnailView is what a list cell binds to: a small prepared bitmap or nil
+// (show the original file-type icon).
+type ThumbnailView struct {
+	Bitmap *ui.Bitmap
+	Width  int
+	Height int
+}
+
+type thumbCacheKey struct {
+	path         string
+	size         int64
+	mtimeSeconds int64
+}
+
+type thumbCached struct {
+	bitmap   *ui.Bitmap
+	width    int
+	height   int
+	bytes    int64
+	lastUsed uint64
+}
+
+type thumbVisibleRow struct {
+	token uint64
+	tab   *BrowserTab
+	entry remote.Entry
+	order uint64
+}
+
+type thumbJob struct {
+	key     thumbCacheKey
+	req     thumbhelper.Request
+	ctx     context.Context
+	cancel  context.CancelFunc
+	running bool
+	retired bool
+}
+
+// IsThumbnailEntry reports whether entry is a regular image file eligible
+// for the optional list-thumbnail helper. Symlinks and directories are never
+// requested.
+func IsThumbnailEntry(entry remote.Entry) bool {
+	return isOrdinaryFile(entry) && preview.IsImageExt(entry.Name)
+}
+
+func thumbnailKey(entry remote.Entry) thumbCacheKey {
+	return thumbCacheKey{path: entry.Path, size: entry.Size, mtimeSeconds: entry.ModTime.Unix()}
+}
+
+func thumbnailSettingsFromConfig(cfg *config.ThumbnailConfig, override thumbhelper.Settings) (thumbhelper.Settings, error) {
+	if override != (thumbhelper.Settings{}) {
+		return override.Normalize()
+	}
+	s := thumbhelper.DefaultSettings()
+	if cfg != nil {
+		if cfg.MaxSide != 0 {
+			s.MaxSide = cfg.MaxSide
+		}
+		if cfg.SourceMaxBytes != 0 {
+			s.SourceMaxBytes = cfg.SourceMaxBytes
+		}
+		if cfg.SourceMaxPixels != 0 {
+			s.SourceMaxPixels = cfg.SourceMaxPixels
+		}
+		if cfg.TimeoutMS != 0 {
+			s.Timeout = time.Duration(cfg.TimeoutMS) * time.Millisecond
+		}
+		if cfg.CacheMaxBytes != 0 {
+			s.CacheMaxBytes = cfg.CacheMaxBytes
+		}
+		if cfg.CacheTTLHours != 0 {
+			s.CacheTTL = time.Duration(cfg.CacheTTLHours) * time.Hour
+		}
+		if cfg.JPEGQuality != 0 {
+			s.JPEGQuality = cfg.JPEGQuality
+		}
+	}
+	return s.Normalize()
+}
+
+func (a *App) initThumbnails() {
+	a.thumbVisible = make(map[uint64]*thumbVisibleRow)
+	a.thumbJobs = make(map[thumbCacheKey]*thumbJob)
+	a.thumbCache = make(map[thumbCacheKey]*thumbCached)
+	a.thumbFailed = make(map[thumbCacheKey]uint64)
+	a.thumbSettings = thumbhelper.DefaultSettings()
+	if a.thumbProvider != nil {
+		a.thumbStatus.Supported = a.thumbProvider.Available()
+		a.thumbStatus.BuildID = a.thumbProvider.BuildID()
+		a.thumbStatus.Version = a.thumbProvider.Version()
+	}
+	if !a.thumbStatus.Supported {
+		a.thumbStatus.Message = "当前版本未提供可用的缩略图助手。"
+	} else {
+		a.thumbStatus.Message = "缩略图助手默认关闭；连接后可在此显式启用。"
+	}
+	a.ThumbnailState.Set(a.thumbStatus)
+}
+
+// thumbnailProfileEnabled reports whether the saved profile has a valid
+// opt-in for the currently embedded helper build.
+func (a *App) thumbnailProfileEnabled(profile config.Connection) bool {
+	if a.thumbProvider == nil || !a.thumbProvider.Available() {
+		return false
+	}
+	return profile.ThumbnailsEnabled && profile.ThumbnailsBuildID != "" && profile.ThumbnailsBuildID == a.thumbProvider.BuildID()
+}
+
+func (a *App) setThumbStatus(fn func(*ThumbnailStatus)) {
+	st := a.thumbStatus
+	fn(&st)
+	a.thumbStatus = st
+	a.ThumbnailState.Set(st)
+}
+
+func (a *App) bumpThumbnailRevision() {
+	a.thumbRevision++
+	a.ThumbnailRevision.Set(a.thumbRevision)
+}
+
+// ThumbnailRowVisible registers a mounted image row and returns its token.
+// The table's virtualization calls this only while a row's first cell is
+// mounted, so only currently visible rows become eligible for requests.
+func (a *App) ThumbnailRowVisible(tab *BrowserTab, entry remote.Entry) uint64 {
+	a.thumbNextView++
+	token := a.thumbNextView
+	if a == nil || a.closed || tab == nil || tab.closed || !IsThumbnailEntry(entry) {
+		return token
+	}
+	if a.thumbVisible == nil {
+		a.thumbVisible = make(map[uint64]*thumbVisibleRow)
+	}
+	a.thumbUseSeq++
+	a.thumbVisible[token] = &thumbVisibleRow{token: token, tab: tab, entry: entry, order: a.thumbUseSeq}
+	if a.thumbActive && a.thumbSession != nil && a.Phase.Peek() == PhaseConnected {
+		a.scheduleThumbnails()
+	}
+	return token
+}
+
+// ThumbnailRowHidden unregisters a row that scrolled out, closed or changed
+// directory, canceling any request no longer backed by a visible row.
+func (a *App) ThumbnailRowHidden(tab *BrowserTab, token uint64) {
+	if a == nil || token == 0 {
+		return
+	}
+	row, ok := a.thumbVisible[token]
+	if !ok || (tab != nil && row.tab != tab) {
+		return
+	}
+	delete(a.thumbVisible, token)
+	if a.thumbActive {
+		a.reconcileThumbnailJobs()
+	}
+}
+
+// ThumbnailFor returns the prepared small bitmap matching entry's current
+// listing identity. The UI calls it inside a binding that also reads
+// ThumbnailRevision.
+func (a *App) ThumbnailFor(tab *BrowserTab, entry remote.Entry) ThumbnailView {
+	if a == nil || a.closed || !a.thumbActive || a.thumbSession == nil || tab == nil || tab.closed {
+		return ThumbnailView{}
+	}
+	if a.Phase.Peek() != PhaseConnected || !IsThumbnailEntry(entry) {
+		return ThumbnailView{}
+	}
+	if c := a.thumbCache[thumbnailKey(entry)]; c != nil && c.bitmap != nil {
+		a.thumbUseSeq++
+		c.lastUsed = a.thumbUseSeq
+		return ThumbnailView{Bitmap: c.bitmap, Width: c.width, Height: c.height}
+	}
+	return ThumbnailView{}
+}
+
+func (a *App) clearThumbnailViewsForTab(tab *BrowserTab) {
+	if a == nil || tab == nil {
+		return
+	}
+	removed := false
+	for token, row := range a.thumbVisible {
+		if row.tab == tab {
+			delete(a.thumbVisible, token)
+			removed = true
+		}
+	}
+	if removed && a.thumbActive {
+		a.reconcileThumbnailJobs()
+	}
+}
+
+func (a *App) wantedThumbnailRows() []*thumbVisibleRow {
+	if !a.thumbActive || a.thumbSession == nil || a.Phase.Peek() != PhaseConnected {
+		return nil
+	}
+	rows := make([]*thumbVisibleRow, 0, len(a.thumbVisible))
+	for _, row := range a.thumbVisible {
+		if row.tab == nil || row.tab.closed || !IsThumbnailEntry(row.entry) {
+			continue
+		}
+		key := thumbnailKey(row.entry)
+		if _, done := a.thumbCache[key]; done {
+			continue
+		}
+		if _, failed := a.thumbFailed[key]; failed {
+			continue
+		}
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].order < rows[j].order })
+	return rows
+}
+
+// reconcileThumbnailJobs cancels jobs that no longer have any visible row
+// backing them (for example after scrolling the row away).
+func (a *App) reconcileThumbnailJobs() {
+	if a == nil || !a.thumbActive {
+		return
+	}
+	wanted := make(map[thumbCacheKey]struct{})
+	for _, row := range a.wantedThumbnailRows() {
+		wanted[thumbnailKey(row.entry)] = struct{}{}
+	}
+	for key, job := range a.thumbJobs {
+		if _, ok := wanted[key]; !ok {
+			a.retireThumbJob(job)
+		}
+	}
+	a.scheduleThumbnails()
+}
+
+func (a *App) retireThumbJob(job *thumbJob) {
+	if job == nil || job.retired {
+		return
+	}
+	job.retired = true
+	if job.cancel != nil {
+		job.cancel()
+	}
+	if job.running {
+		job.running = false
+		if a.thumbRunning > 0 {
+			a.thumbRunning--
+		}
+	}
+	if a.thumbJobs[job.key] == job {
+		delete(a.thumbJobs, job.key)
+	}
+}
+
+func (a *App) scheduleThumbnails() {
+	if a == nil || a.closed || !a.thumbActive || a.thumbSession == nil || a.Phase.Peek() != PhaseConnected {
+		return
+	}
+	if a.thumbRunning >= thumbnailConcurrency {
+		return
+	}
+	rows := a.wantedThumbnailRows()
+	for _, row := range rows {
+		if a.thumbRunning >= thumbnailConcurrency {
+			return
+		}
+		key := thumbnailKey(row.entry)
+		if _, exists := a.thumbJobs[key]; exists {
+			continue
+		}
+		a.startThumbJob(key, row.entry)
+	}
+}
+
+func (a *App) startThumbJob(key thumbCacheKey, entry remote.Entry) {
+	sess := a.thumbSession
+	if sess == nil {
+		return
+	}
+	gen := a.gen
+	epoch := a.thumbEpoch
+	ctx, cancel := context.WithTimeout(a.connCtx, a.thumbSettings.Timeout+thumbnailGrace)
+	job := &thumbJob{
+		key:    key,
+		req:    thumbhelper.Request{Path: entry.Path, Size: uint64(max64(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix()},
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	a.thumbJobs[key] = job
+	job.running = true
+	a.thumbRunning++
+	a.background.Add(1)
+	go func() {
+		defer a.background.Done()
+		res, err := sess.Thumbnail(ctx, job.req)
+		var bmp *ui.Bitmap
+		var width, height int
+		var decodeErr error
+		if err == nil && res.Status == thumbhelper.StatusOK {
+			bmp, width, height, decodeErr = decodeThumbnail(res)
+		}
+		a.dispatch(func() {
+			a.finishThumbJob(gen, epoch, job, res, err, bmp, width, height, decodeErr)
+		})
+	}()
+}
+
+func max64(v, floor int64) int64 {
+	if v < floor {
+		return floor
+	}
+	return v
+}
+
+// decodeThumbnail runs off the UI thread and only accepts the tiny JPEG/PNG
+// outputs produced by the helper. The encoded bytes and decoded bounds are
+// checked before decoding so a misbehaving helper cannot allocate a full-size
+// image in the client.
+func decodeThumbnail(res thumbhelper.Result) (*ui.Bitmap, int, int, error) {
+	if len(res.Data) == 0 || len(res.Data) > thumbhelper.MaxThumbnailBytes {
+		return nil, 0, 0, errors.New("thumbnail bytes outside limit")
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(res.Data))
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if format != "jpeg" && format != "png" {
+		return nil, 0, 0, fmt.Errorf("unexpected thumbnail format %q", format)
+	}
+	if res.Format == thumbhelper.FormatJPEG && format != "jpeg" || res.Format == thumbhelper.FormatPNG && format != "png" {
+		return nil, 0, 0, errors.New("thumbnail encoding does not match reported format")
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 256 || cfg.Height > 256 || cfg.Width*cfg.Height > 256*256 {
+		return nil, 0, 0, errors.New("thumbnail dimensions outside small-image bound")
+	}
+	img, _, err := image.Decode(bytes.NewReader(res.Data))
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return ui.NewBitmap(img), cfg.Width, cfg.Height, nil
+}
+
+func (a *App) finishThumbJob(gen, epoch uint64, job *thumbJob, res thumbhelper.Result, err error, bmp *ui.Bitmap, width, height int, decodeErr error) {
+	if job == nil || job.retired {
+		return
+	}
+	job.retired = true
+	if job.cancel != nil {
+		job.cancel()
+	}
+	if a.thumbJobs[job.key] == job {
+		delete(a.thumbJobs, job.key)
+	}
+	if job.running {
+		job.running = false
+		if a.thumbRunning > 0 {
+			a.thumbRunning--
+		}
+	}
+	if a.closed || gen != a.gen || epoch != a.thumbEpoch || !a.thumbActive || a.Phase.Peek() != PhaseConnected {
+		a.scheduleThumbnails()
+		return
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			a.scheduleThumbnails()
+			return
+		}
+		if thumbhelper.IsFatal(err) || errors.Is(err, context.DeadlineExceeded) {
+			a.handleThumbnailFatal(epoch, err)
+			return
+		}
+		a.markThumbFailed(job.key)
+		a.logf("thumbnail request failed path=%q err=%v", job.req.Path, err)
+		a.scheduleThumbnails()
+		return
+	}
+	if res.Status != thumbhelper.StatusOK {
+		a.markThumbFailed(job.key)
+		a.logf("thumbnail unavailable path=%q status=%s", job.req.Path, res.Status)
+		a.scheduleThumbnails()
+		return
+	}
+	if decodeErr != nil || bmp == nil {
+		a.markThumbFailed(job.key)
+		a.logf("thumbnail decode failed path=%q err=%v", job.req.Path, decodeErr)
+		a.scheduleThumbnails()
+		return
+	}
+	a.storeThumbnail(job.key, bmp, width, height)
+	a.bumpThumbnailRevision()
+	a.scheduleThumbnails()
+}
+
+func (a *App) storeThumbnail(key thumbCacheKey, bmp *ui.Bitmap, width, height int) {
+	bytes := int64(width) * int64(height) * 4
+	if bytes <= 0 {
+		bytes = 1
+	}
+	a.thumbUseSeq++
+	a.thumbCache[key] = &thumbCached{bitmap: bmp, width: width, height: height, bytes: bytes, lastUsed: a.thumbUseSeq}
+	a.thumbCacheBytes += bytes
+	a.evictThumbnailCache()
+}
+
+const thumbnailFailureCacheLimit = 512
+
+func (a *App) markThumbFailed(key thumbCacheKey) {
+	if len(a.thumbFailed) >= thumbnailFailureCacheLimit {
+		var oldestKey thumbCacheKey
+		oldest := ^uint64(0)
+		for k, seq := range a.thumbFailed {
+			if seq < oldest {
+				oldestKey, oldest = k, seq
+			}
+		}
+		delete(a.thumbFailed, oldestKey)
+	}
+	a.thumbUseSeq++
+	a.thumbFailed[key] = a.thumbUseSeq
+}
+
+func (a *App) evictThumbnailCache() {
+	for len(a.thumbCache) > thumbhelper.DefaultClientCacheItems || a.thumbCacheBytes > thumbhelper.DefaultClientCacheBytes {
+		var oldestKey thumbCacheKey
+		var oldest *thumbCached
+		for k, c := range a.thumbCache {
+			if oldest == nil || c.lastUsed < oldest.lastUsed {
+				oldestKey, oldest = k, c
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		delete(a.thumbCache, oldestKey)
+		a.thumbCacheBytes -= oldest.bytes
+		if a.thumbCacheBytes < 0 {
+			a.thumbCacheBytes = 0
+		}
+	}
+}
+
+func (a *App) clearThumbnailClientCache() {
+	a.thumbCache = make(map[thumbCacheKey]*thumbCached)
+	a.thumbFailed = make(map[thumbCacheKey]uint64)
+	a.thumbCacheBytes = 0
+}
+
+// invalidateThumbnailDirectory drops cached/failed results for a directory
+// that is being reloaded. Jobs in flight are already canceled by the tab's
+// view cleanup; other tabs will request the fresh identity if needed.
+func (a *App) invalidateThumbnailDirectory(dir string) {
+	if a == nil || dir == "" {
+		return
+	}
+	changed := false
+	for k := range a.thumbCache {
+		if path.Dir(k.path) == dir {
+			a.thumbCacheBytes -= a.thumbCache[k].bytes
+			delete(a.thumbCache, k)
+			changed = true
+		}
+	}
+	for k := range a.thumbFailed {
+		if path.Dir(k.path) == dir {
+			delete(a.thumbFailed, k)
+			changed = true
+		}
+	}
+	if a.thumbCacheBytes < 0 {
+		a.thumbCacheBytes = 0
+	}
+	if changed {
+		a.bumpThumbnailRevision()
+		if a.thumbActive {
+			a.scheduleThumbnails()
+		}
+	}
+}
+
+// onSessionConnected prepares thumbnail state for a fresh main connection.
+func (a *App) onSessionConnected(gen uint64, profile config.Connection) {
+	a.stopThumbnailRuntime(true, false)
+	supported := a.thumbProvider != nil && a.thumbProvider.Available()
+	buildID, version := "", ""
+	if a.thumbProvider != nil {
+		buildID = a.thumbProvider.BuildID()
+		version = a.thumbProvider.Version()
+	}
+	enabled := a.thumbnailProfileEnabled(profile)
+	message := "缩略图助手默认关闭；可点击“缩略图”显式启用。"
+	if !supported {
+		message = "当前版本未提供可用的缩略图助手。"
+	} else if profile.ThumbnailsEnabled && profile.ThumbnailsBuildID != "" && profile.ThumbnailsBuildID != buildID {
+		message = "缩略图助手构建已更新，请重新确认启用。"
+	}
+	a.setThumbStatus(func(st *ThumbnailStatus) {
+		*st = ThumbnailStatus{Supported: supported, Enabled: enabled, BuildID: buildID, Version: version, Message: message}
+	})
+	if enabled {
+		a.startThumbnailHelper(gen)
+	}
+}
+
+func (a *App) startThumbnailHelper(gen uint64) {
+	if a.closed || gen != a.gen || a.Phase.Peek() != PhaseConnected || a.activeProfile == nil {
+		return
+	}
+	if a.thumbProvider == nil || !a.thumbProvider.Available() || a.thumbStarting || a.thumbActive {
+		return
+	}
+	profile := *a.activeProfile
+	creds := a.activeCreds
+	keyBytes := append([]byte(nil), a.sessionKeyBytes...)
+	keyType := a.sessionKeyType
+	a.thumbEpoch++
+	epoch := a.thumbEpoch
+	a.thumbStarting = true
+	a.setThumbStatus(func(st *ThumbnailStatus) {
+		st.Enabled = true
+		st.Active = false
+		st.Starting = true
+		st.Message = "正在通过独立 SSH 连接准备缩略图助手…"
+	})
+	cfg := thumbhelper.ConnectConfig{
+		Host:          profile.Host,
+		Port:          profile.Port,
+		Username:      profile.Username,
+		AuthMethod:    profile.AuthMethod,
+		Password:      creds.password,
+		KeyPath:       profile.KeyPath,
+		KeyPassphrase: creds.passphrase,
+		Timeout:       a.dialTimeout,
+		PinnedHostKey: keyBytes,
+		PinnedKeyType: keyType,
+		Settings:      a.thumbSettings,
+	}
+	ctx := a.connCtx
+	a.logf("thumbnail helper start host=%s port=%d user=%s build=%s", profile.Host, profile.Port, profile.Username, a.thumbProvider.BuildID())
+	a.background.Add(1)
+	go func() {
+		defer a.background.Done()
+		sess, err := a.thumbProvider.Start(ctx, cfg)
+		a.dispatch(func() {
+			if a.closed || gen != a.gen || epoch != a.thumbEpoch || a.Phase.Peek() != PhaseConnected || !a.thumbStarting {
+				if sess != nil {
+					a.background.Add(1)
+					go func() {
+						defer a.background.Done()
+						_ = sess.Close()
+					}()
+				}
+				return
+			}
+			a.thumbStarting = false
+			if err != nil {
+				a.logf("thumbnail helper unavailable: %v", err)
+				a.setThumbStatus(func(st *ThumbnailStatus) {
+					st.Active = false
+					st.Starting = false
+					st.Message = "缩略图助手不可用，已恢复文件图标。"
+				})
+				a.Notify(NoticeWarning, "缩略图助手不可用，已恢复文件图标。", "")
+				return
+			}
+			a.thumbSession = sess
+			a.thumbActive = true
+			a.setThumbStatus(func(st *ThumbnailStatus) {
+				st.Active = true
+				st.Starting = false
+				st.Message = "缩略图助手已启用；只请求当前可见的图片。"
+			})
+			a.logf("thumbnail helper active build=%s", a.thumbProvider.BuildID())
+			a.scheduleThumbnails()
+			a.RefreshThumbnailCache()
+		})
+	}()
+}
+
+// handleThumbnailFatal disables only the helper session after a protocol,
+// timeout or transport failure. The main SFTP connection is untouched.
+func (a *App) handleThumbnailFatal(epoch uint64, err error) {
+	if a.closed || epoch != a.thumbEpoch || !a.thumbActive {
+		return
+	}
+	a.logf("thumbnail helper disabled after fatal error: %v", err)
+	a.stopThumbnailRuntime(false, true)
+	a.setThumbStatus(func(st *ThumbnailStatus) {
+		st.Active = false
+		st.Starting = false
+		st.Message = "缩略图助手已停用，已恢复文件图标；主 SFTP 连接不受影响。"
+	})
+	a.Notify(NoticeWarning, "缩略图助手已停用，已恢复文件图标。", "")
+}
+
+// stopThumbnailRuntime invalidates helper callbacks, cancels queued/running
+// jobs, clears client thumbnails and closes the companion session off the UI
+// thread. It never touches the main SFTP session.
+func (a *App) stopThumbnailRuntime(clearViews bool, keepEnabled bool) {
+	if a == nil {
+		return
+	}
+	a.thumbEpoch++
+	a.thumbStarting = false
+	a.thumbActive = false
+	for _, job := range a.thumbJobs {
+		a.retireThumbJob(job)
+	}
+	a.thumbJobs = make(map[thumbCacheKey]*thumbJob)
+	a.thumbRunning = 0
+	sess := a.thumbSession
+	a.thumbSession = nil
+	a.clearThumbnailClientCache()
+	if clearViews {
+		a.thumbVisible = make(map[uint64]*thumbVisibleRow)
+	}
+	if a.ThumbnailRevision != nil {
+		a.bumpThumbnailRevision()
+	}
+	if sess != nil {
+		a.background.Add(1)
+		go func() {
+			defer a.background.Done()
+			_ = sess.Close()
+		}()
+	}
+	if a.ThumbnailState != nil {
+		a.setThumbStatus(func(st *ThumbnailStatus) {
+			st.Active = false
+			st.Starting = false
+			st.CacheKnown = false
+			st.Cache = ThumbnailCacheInfo{}
+			if !keepEnabled {
+				st.Enabled = false
+			}
+		})
+	}
+}
+
+// shutdownThumbnailRuntime is the signal-free shutdown variant: it cancels
+// helper work, closes the companion session and drops all client bitmaps.
+func (a *App) shutdownThumbnailRuntime() {
+	if a == nil {
+		return
+	}
+	a.thumbEpoch++
+	a.thumbStarting = false
+	a.thumbActive = false
+	for _, job := range a.thumbJobs {
+		a.retireThumbJob(job)
+	}
+	a.thumbJobs = make(map[thumbCacheKey]*thumbJob)
+	a.thumbRunning = 0
+	sess := a.thumbSession
+	a.thumbSession = nil
+	a.clearThumbnailClientCache()
+	a.thumbVisible = make(map[uint64]*thumbVisibleRow)
+	if sess != nil {
+		a.background.Add(1)
+		go func() {
+			defer a.background.Done()
+			_ = sess.Close()
+		}()
+	}
+}
+
+// EnableThumbnails records the user's explicit consent for the current
+// connection and embedded helper build, then starts the optional helper.
+func (a *App) EnableThumbnails() error {
+	if a.closed || a.Phase.Peek() != PhaseConnected || a.activeProfile == nil {
+		return errors.New("请先连接到 Linux 主机")
+	}
+	if a.thumbProvider == nil || !a.thumbProvider.Available() {
+		return errors.New("当前版本未提供可用的缩略图助手")
+	}
+	if strings.EqualFold(strings.TrimSpace(a.activeProfile.Username), "root") {
+		return errors.New("缩略图助手不支持 root 账号，请使用普通用户")
+	}
+	profile := *a.activeProfile
+	buildID := a.thumbProvider.BuildID()
+	idx := -1
+	for i := range a.cfg.Connections {
+		if a.cfg.Connections[i].ID == profile.ID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return errors.New("当前连接资料不存在")
+	}
+	next := a.cfg
+	next.Connections = append([]config.Connection(nil), a.cfg.Connections...)
+	next.Connections[idx].ThumbnailsEnabled = true
+	next.Connections[idx].ThumbnailsBuildID = buildID
+	a.cfg = next
+	a.publishProfiles()
+	if err := a.persistConfig(); err != nil {
+		a.logf("save thumbnail preference: %v", err)
+		a.Notify(NoticeWarning, "无法保存缩略图设置："+err.Error(), "")
+	}
+	updated := next.Connections[idx]
+	a.activeProfile = &updated
+	a.ActiveProfile.Set(&updated)
+	a.setThumbStatus(func(st *ThumbnailStatus) {
+		st.Enabled = true
+		st.Supported = true
+		st.BuildID = buildID
+		st.Version = a.thumbProvider.Version()
+	})
+	if !a.thumbActive && !a.thumbStarting {
+		a.startThumbnailHelper(a.gen)
+	}
+	return nil
+}
+
+// DisableThumbnails revokes the preference and immediately clears thumbnail
+// cells and pending work, then closes the helper process.
+func (a *App) DisableThumbnails() {
+	if a == nil || a.closed {
+		return
+	}
+	if a.activeProfile != nil {
+		id := a.activeProfile.ID
+		idx := -1
+		for i := range a.cfg.Connections {
+			if a.cfg.Connections[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			next := a.cfg
+			next.Connections = append([]config.Connection(nil), a.cfg.Connections...)
+			next.Connections[idx].ThumbnailsEnabled = false
+			next.Connections[idx].ThumbnailsBuildID = ""
+			a.cfg = next
+			a.publishProfiles()
+			if err := a.persistConfig(); err != nil {
+				a.logf("save thumbnail preference: %v", err)
+				a.Notify(NoticeWarning, "无法保存缩略图设置："+err.Error(), "")
+			}
+			updated := next.Connections[idx]
+			a.activeProfile = &updated
+			a.ActiveProfile.Set(&updated)
+		}
+	}
+	a.stopThumbnailRuntime(false, false)
+	a.setThumbStatus(func(st *ThumbnailStatus) {
+		st.Enabled = false
+		st.Active = false
+		st.Starting = false
+		st.Message = "缩略图助手已关闭，列表恢复原文件图标。"
+	})
+	a.logf("thumbnail helper disabled by user")
+}
+
+// RefreshThumbnailCache queries the active helper's cache counters.
+func (a *App) RefreshThumbnailCache() {
+	sess := a.thumbSession
+	if a.closed || sess == nil || !a.thumbActive {
+		return
+	}
+	epoch := a.thumbEpoch
+	gen := a.gen
+	a.background.Add(1)
+	go func() {
+		defer a.background.Done()
+		parent := a.connCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, thumbnailStatsTimeout)
+		defer cancel()
+		stats, err := sess.CacheStats(ctx)
+		a.dispatch(func() {
+			if a.closed || gen != a.gen || epoch != a.thumbEpoch || !a.thumbActive {
+				return
+			}
+			if err != nil {
+				if thumbhelper.IsFatal(err) {
+					a.handleThumbnailFatal(epoch, err)
+				}
+				return
+			}
+			a.setThumbStatus(func(st *ThumbnailStatus) {
+				st.CacheKnown = true
+				st.Cache = ThumbnailCacheInfo{
+					UsedBytes: stats.UsedBytes, MaxBytes: stats.MaxBytes, Entries: stats.Entries,
+					Hits: stats.Hits, Misses: stats.Misses, Evictions: stats.Evictions,
+					Writes: stats.Writes, Errors: stats.Errors, Enabled: stats.Enabled, Safe: stats.Safe,
+				}
+			})
+		})
+	}()
+}
+
+// ClearThumbnailCache removes the helper's own persistent cache entries and
+// the bounded in-memory client LRU, then refreshes visible rows.
+func (a *App) ClearThumbnailCache() {
+	sess := a.thumbSession
+	if a.closed || sess == nil || !a.thumbActive {
+		a.Notify(NoticeWarning, "缩略图助手当前未启用。", "")
+		return
+	}
+	epoch := a.thumbEpoch
+	gen := a.gen
+	a.background.Add(1)
+	go func() {
+		defer a.background.Done()
+		parent := a.connCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		defer cancel()
+		res, err := sess.ClearCache(ctx)
+		a.dispatch(func() {
+			if a.closed || gen != a.gen || epoch != a.thumbEpoch || !a.thumbActive {
+				return
+			}
+			if err != nil {
+				if thumbhelper.IsFatal(err) {
+					a.handleThumbnailFatal(epoch, err)
+				} else {
+					a.Notify(NoticeWarning, "清空缩略图缓存失败。", "")
+				}
+				return
+			}
+			a.clearThumbnailClientCache()
+			a.bumpThumbnailRevision()
+			a.Notify(NoticeSuccess, "已清空缩略图缓存", fmt.Sprintf("删除 %d 项，共 %s", res.RemovedEntries, FormatSize(int64(res.RemovedBytes), false)))
+			a.scheduleThumbnails()
+			a.RefreshThumbnailCache()
+		})
+	}()
+}

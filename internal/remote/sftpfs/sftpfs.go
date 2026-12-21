@@ -132,6 +132,9 @@ type Client struct {
 
 	warningMu sync.Mutex
 	warning   string
+
+	keyMu     sync.RWMutex
+	serverKey ssh.PublicKey
 }
 
 var (
@@ -160,6 +163,27 @@ func (c *Client) setWarning(text string) {
 	c.warningMu.Lock()
 	c.warning = text
 	c.warningMu.Unlock()
+}
+
+// ServerKey returns the server host key accepted during the SSH handshake.
+// The optional thumbnail helper pins this exact key on its companion
+// connection instead of prompting or consulting a second trust store.
+func (c *Client) ServerKey() ssh.PublicKey {
+	if c == nil {
+		return nil
+	}
+	c.keyMu.RLock()
+	defer c.keyMu.RUnlock()
+	return c.serverKey
+}
+
+func (c *Client) setServerKey(key ssh.PublicKey) {
+	if c == nil || key == nil {
+		return
+	}
+	c.keyMu.Lock()
+	c.serverKey = key
+	c.keyMu.Unlock()
 }
 
 // Close closes the SSH transport and the SFTP session. It is safe to call

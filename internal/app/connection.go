@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/crypto/ssh"
+
 	"linux-file-look/internal/config"
 	"linux-file-look/internal/remote"
 	"linux-file-look/internal/remote/sftpfs"
@@ -89,6 +91,10 @@ func (a *App) SubmitConnection(in ConnectionInput) (warning string, err error) {
 	}
 
 	existing, exists := a.ConnectionByID(profile.ID)
+	if exists {
+		profile.ThumbnailsEnabled = existing.ThumbnailsEnabled
+		profile.ThumbnailsBuildID = existing.ThumbnailsBuildID
+	}
 	canReuse := exists && existing.RememberSecret
 	// A saved credential belongs to the authentication method and key path it
 	// was stored for. Switching to another key must not silently feed the old
@@ -312,6 +318,10 @@ func (a *App) beginConnect(profile config.Connection, creds sessionCreds, resume
 		// host-key prompt is open). Do not put an overall deadline on ctx:
 		// the user may need more than a few seconds to verify a fingerprint.
 		fs, closer, warning, err := a.connector.Connect(ctx, cfg, prompt)
+		var serverKey ssh.PublicKey
+		if reporter, ok := fs.(interface{ ServerKey() ssh.PublicKey }); ok {
+			serverKey = reporter.ServerKey()
+		}
 		a.dispatch(func() {
 			if a.closed || gen != a.gen || a.Phase.Peek() != PhaseConnecting {
 				if closer != nil {
@@ -339,6 +349,13 @@ func (a *App) beginConnect(profile config.Connection, creds sessionCreds, resume
 			}
 			a.sessionFS = fs
 			a.sessionCloser = closer
+			if serverKey != nil {
+				a.sessionKeyBytes = append([]byte(nil), serverKey.Marshal()...)
+				a.sessionKeyType = serverKey.Type()
+			} else {
+				a.sessionKeyBytes = nil
+				a.sessionKeyType = ""
+			}
 			a.logf("transport connected host=%s port=%d user=%s", profile.Host, profile.Port, profile.Username)
 			connCtx := a.connCtx
 			a.background.Add(1)
@@ -402,6 +419,7 @@ func (a *App) resolveInitial(ctx context.Context, gen uint64, fs remote.FS, prof
 				t.beginConnected(gen, target)
 			}
 		}
+		a.onSessionConnected(gen, connected)
 	})
 }
 
@@ -632,6 +650,9 @@ func (a *App) stopActiveWork() {
 	}
 	a.downloadID++
 	a.Download.Set(nil)
+	a.stopThumbnailRuntime(true, false)
+	a.sessionKeyBytes = nil
+	a.sessionKeyType = ""
 }
 
 func (a *App) clearDirectoryState() {

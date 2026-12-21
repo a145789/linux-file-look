@@ -1,0 +1,819 @@
+use std::io::Write;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, UNIX_EPOCH};
+
+use image::codecs::png::PngEncoder;
+use image::{ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
+use lfl_thumb_helper::protocol::{
+    encode_frame, encode_hello, encode_thumb_request, parse_cache_cleared, parse_cache_stats,
+    parse_hello_ack, parse_thumb_data, read_frame, Frame, FrameType, Hello, HelloAck, Status,
+    ThumbDataInfo, ThumbFormat, ALL_CAPABILITIES, MAX_CREDIT, THUMB_FLAG_CACHE_HIT,
+};
+use sha2::{Digest, Sha256};
+use tempfile::tempdir;
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+const BIN: &str = env!("CARGO_BIN_EXE_lfl-thumb-helper");
+const WAIT: Duration = Duration::from_secs(8);
+const QUIET: Duration = Duration::from_millis(220);
+
+fn posix_path(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        path.to_str().unwrap().to_owned()
+    }
+    #[cfg(not(unix))]
+    {
+        lfl_thumb_helper::source::host_path_for_test(path)
+    }
+}
+
+fn mtime_secs(path: &Path) -> i64 {
+    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(delta) => delta.as_secs() as i64,
+        Err(err) => -(err.duration().as_secs() as i64),
+    }
+}
+
+fn png_rgb(path: &Path, width: u32, height: u32) {
+    let mut image = RgbImage::new(width, height);
+    let mut state = 0x9876_1234u32;
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        *pixel = image::Rgb([
+            ((x * 5) ^ (state >> 16)) as u8,
+            ((y * 7) ^ (state >> 8)) as u8,
+            (state & 0x7f) as u8,
+        ]);
+    }
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(image.as_raw(), width, height, ExtendedColorType::Rgb8)
+        .unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn png_transparent_noise_128(path: &Path) {
+    let mut image = RgbaImage::new(128, 128);
+    let mut state = 0x1357_9bdfu64;
+    for pixel in image.pixels_mut() {
+        // SplitMix64 keeps the RGBA payload incompressible so the 128x128 PNG
+        // necessarily spans multiple maximal ThumbData chunks.
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let mut bytes = z.to_le_bytes();
+        if bytes[3] == 255 {
+            bytes[3] = 254;
+        }
+        *pixel = image::Rgba([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    }
+    let mut bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut bytes,
+        image::codecs::png::CompressionType::Best,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    encoder
+        .write_image(image.as_raw(), 128, 128, ExtendedColorType::Rgba8)
+        .unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn png_solid_rgb(path: &Path, width: u32, height: u32) {
+    let image = RgbImage::from_pixel(width, height, image::Rgb([30, 140, 210]));
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(image.as_raw(), width, height, ExtendedColorType::Rgb8)
+        .unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn hello(
+    source_max_bytes: u64,
+    source_max_pixels: u64,
+    timeout_ms: u32,
+    cache_max_bytes: u64,
+) -> Hello {
+    Hello {
+        cache_max_bytes,
+        cache_ttl_secs: 3600,
+        source_max_bytes,
+        source_max_pixels,
+        request_timeout_ms: timeout_ms,
+        max_side: 128,
+        jpeg_quality: 82,
+    }
+}
+
+type ReadResult = Result<Option<Frame>, String>;
+
+struct Helper {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: Receiver<ReadResult>,
+    finished: bool,
+}
+
+impl Helper {
+    fn spawn(cache_base: &Path) -> Self {
+        let mut child = Command::new(BIN)
+            .arg("--stdio")
+            .env("XDG_CACHE_HOME", cache_base)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn lfl-thumb-helper");
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || loop {
+            match read_frame(&mut stdout) {
+                Ok(Some(frame)) => {
+                    if tx.send(Ok(Some(frame))).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send(Ok(None));
+                    break;
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err.to_string()));
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin: Some(stdin),
+            rx,
+            finished: false,
+        }
+    }
+
+    fn send_frame(&mut self, typ: FrameType, rid: u32, seq: u32, payload: &[u8]) {
+        let bytes = encode_frame(typ, rid, seq, payload).unwrap();
+        self.send_raw(&bytes);
+    }
+
+    fn send_raw(&mut self, bytes: &[u8]) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(bytes).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn recv(&self, timeout: Duration) -> ReadResult {
+        match self.rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+        }
+    }
+
+    fn expect_frame(&self, timeout: Duration) -> Frame {
+        match self.recv(timeout) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => panic!("timed out or helper EOF while waiting for frame"),
+            Err(err) => panic!("stdout protocol error: {err}"),
+        }
+    }
+
+    fn expect_quiet(&self, timeout: Duration) {
+        match self.recv(timeout) {
+            Ok(None) => {}
+            Ok(Some(frame)) => panic!("unexpected frame while quiet: {frame:?}"),
+            Err(err) => panic!("stdout protocol error while quiet: {err}"),
+        }
+    }
+
+    fn handshake(&mut self, hello: Hello) -> HelloAck {
+        let payload = encode_hello(&hello);
+        self.send_frame(FrameType::Hello, 0, 0, &payload);
+        let frame = self.expect_frame(WAIT);
+        assert_eq!(frame.typ, FrameType::HelloAck);
+        assert_eq!((frame.request_id, frame.seq), (0, 0));
+        parse_hello_ack(&frame.payload).unwrap()
+    }
+
+    fn grant_credit(&mut self, bytes: u32) {
+        self.send_frame(FrameType::Credit, 0, 0, &bytes.to_le_bytes());
+    }
+
+    fn send_thumb(
+        &mut self,
+        rid: u32,
+        path: &Path,
+        max_side: u16,
+        override_size: Option<u64>,
+        override_mtime: Option<i64>,
+    ) {
+        let metadata = std::fs::metadata(path).unwrap();
+        let request = lfl_thumb_helper::protocol::ThumbRequest {
+            max_side,
+            source_size: override_size.unwrap_or(metadata.len()),
+            source_mtime_secs: override_mtime.unwrap_or_else(|| mtime_secs(path)),
+            path_bytes: posix_path(path).into_bytes(),
+        };
+        let payload = encode_thumb_request(&request);
+        self.send_frame(FrameType::ThumbRequest, rid, 0, &payload);
+    }
+
+    fn send_thumb_raw_path(
+        &mut self,
+        rid: u32,
+        path_bytes: &[u8],
+        max_side: u16,
+        size: u64,
+        mtime: i64,
+    ) -> lfl_thumb_helper::protocol::ThumbRequest {
+        let request = lfl_thumb_helper::protocol::ThumbRequest {
+            max_side,
+            source_size: size,
+            source_mtime_secs: mtime,
+            path_bytes: path_bytes.to_vec(),
+        };
+        let payload = encode_thumb_request(&request);
+        self.send_frame(FrameType::ThumbRequest, rid, 0, &payload);
+        request
+    }
+
+    fn recv_thumb_all(&mut self, rid: u32) -> (ThumbDataInfo, Vec<u8>) {
+        let mut data = Vec::new();
+        let mut expected_seq = 0u32;
+        let mut result_info: Option<ThumbDataInfo> = None;
+        loop {
+            let frame = self.expect_frame(WAIT);
+            assert_eq!(frame.typ, FrameType::ThumbData);
+            assert_eq!(frame.request_id, rid);
+            assert_eq!(frame.seq, expected_seq);
+            let (info, chunk) = parse_thumb_data(&frame.payload).unwrap();
+            expected_seq += 1;
+            if let Some(previous) = result_info {
+                assert_eq!(info.status, previous.status);
+                assert_eq!(info.format, previous.format);
+                assert_eq!((info.width, info.height), (previous.width, previous.height));
+                assert_eq!(info.total_len, previous.total_len);
+                assert_eq!(info.sha256, previous.sha256);
+                assert_eq!(info.offset as usize, data.len());
+            } else {
+                assert_eq!(info.offset, 0);
+                result_info = Some(info);
+            }
+            data.extend_from_slice(chunk);
+            if info.status != Status::Ok || data.len() == info.total_len as usize {
+                return (info, data);
+            }
+            assert!(data.len() < info.total_len as usize);
+            assert!(expected_seq <= 4);
+        }
+    }
+
+    fn recv_error_status(&mut self, rid: u32) -> (ThumbDataInfo, Vec<u8>) {
+        let (info, data) = self.recv_thumb_all(rid);
+        assert_ne!(info.status, Status::Ok);
+        assert_eq!(info.format, ThumbFormat::None);
+        assert_eq!((info.width, info.height), (0, 0));
+        assert_eq!((info.total_len, info.offset), (0, 0));
+        assert_eq!(info.sha256, [0u8; 32]);
+        assert!(data.is_empty());
+        (info, data)
+    }
+
+    fn wait_exit(mut self) -> ExitStatus {
+        self.stdin.take();
+        let status = self.child.wait().unwrap();
+        self.finished = true;
+        status
+    }
+
+    fn wait_exit_keep_stdin(mut self) -> ExitStatus {
+        let status = self.child.wait().unwrap();
+        self.finished = true;
+        status
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn handshake_ping_cache_query_shutdown_and_binary_digest() {
+    let cache = tempdir().unwrap();
+    let mut helper = Helper::spawn(cache.path());
+    let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
+    assert_eq!(ack.protocol, 1);
+    assert_eq!(ack.capabilities, ALL_CAPABILITIES);
+    assert_eq!(ack.capabilities, 0b1111);
+    assert_ne!(ack.uid, 0);
+    assert!(ack.cache_enabled && ack.cache_safe);
+    assert_eq!(ack.version, "1.0.0");
+    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r1");
+    let exe_digest = sha256(&std::fs::read(BIN).unwrap());
+    assert_eq!(ack.binary_sha256, exe_digest);
+
+    helper.send_frame(FrameType::Ping, 0, 0, b"nonce-42");
+    let pong = helper.expect_frame(WAIT);
+    assert_eq!(pong.typ, FrameType::Pong);
+    assert_eq!((pong.request_id, pong.seq), (0, 0));
+    assert_eq!(pong.payload, b"nonce-42");
+
+    helper.send_frame(FrameType::CacheQuery, 77, 0, &[]);
+    let stats_frame = helper.expect_frame(WAIT);
+    assert_eq!(stats_frame.typ, FrameType::CacheStats);
+    assert_eq!((stats_frame.request_id, stats_frame.seq), (77, 0));
+    let stats = parse_cache_stats(&stats_frame.payload).unwrap();
+    assert!(stats.enabled && stats.safe);
+    assert_eq!(stats.max_bytes, 1024 * 1024);
+    assert_eq!(stats.entries, 0);
+    assert_eq!(stats.used_bytes, 0);
+
+    // Unknown or already-finished cancellation ids are ignored.
+    helper.send_frame(FrameType::Cancel, 999, 0, &[]);
+    helper.send_frame(FrameType::Ping, 0, 0, b"aftercxl");
+    assert_eq!(helper.expect_frame(WAIT).payload, b"aftercxl".as_slice());
+
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    let status = helper.wait_exit();
+    assert!(status.success(), "Shutdown should exit cleanly: {status:?}");
+}
+
+#[test]
+fn credit_gates_full_payload_multipart_cache_hit_and_clear() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let image_path = temp.path().join("noise-alpha.png");
+    png_transparent_noise_128(&image_path);
+    let original_file = std::fs::read(&image_path).unwrap();
+
+    let mut helper = Helper::spawn(&cache);
+    let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 2 * 1024 * 1024));
+    assert!(ack.cache_enabled && ack.cache_safe);
+
+    // Initial credit is zero: a request must not produce ThumbData yet.
+    helper.send_thumb(1, &image_path, 128, None, None);
+    helper.expect_quiet(QUIET);
+
+    // Credit smaller than the first complete payload cannot emit a partial frame.
+    helper.grant_credit(1000);
+    helper.expect_quiet(QUIET);
+
+    // Bring credit to exactly 48 + 65468 bytes (the first maximal chunk).
+    let first_payload_len = 48u32 + 65468u32;
+    helper.grant_credit(first_payload_len - 1000);
+    let first = helper.expect_frame(WAIT);
+    assert_eq!(first.typ, FrameType::ThumbData);
+    assert_eq!((first.request_id, first.seq), (1, 0));
+    assert_eq!(first.payload.len(), first_payload_len as usize);
+    let (info0, chunk0) = parse_thumb_data(&first.payload).unwrap();
+    assert_eq!(info0.status, Status::Ok);
+    assert_eq!(info0.format, ThumbFormat::Png);
+    assert_eq!((info0.width, info0.height), (128, 128));
+    assert_eq!(info0.flags & THUMB_FLAG_CACHE_HIT, 0);
+    assert_eq!(info0.offset, 0);
+    assert_eq!(chunk0.len(), 65468);
+    assert!(
+        info0.total_len as usize > chunk0.len(),
+        "fixture must require multiple chunks, total={}",
+        info0.total_len
+    );
+
+    // The full first payload consumed all credit; the remainder waits.
+    helper.expect_quiet(QUIET);
+    helper.grant_credit(MAX_CREDIT);
+
+    let mut assembled = chunk0.to_vec();
+    let mut expected_seq = 1u32;
+    while assembled.len() < info0.total_len as usize {
+        let frame = helper.expect_frame(WAIT);
+        assert_eq!(frame.typ, FrameType::ThumbData);
+        assert_eq!((frame.request_id, frame.seq), (1, expected_seq));
+        let (info, chunk) = parse_thumb_data(&frame.payload).unwrap();
+        assert_eq!(info.offset as usize, assembled.len());
+        assert_eq!(info.total_len, info0.total_len);
+        assert_eq!(info.sha256, info0.sha256);
+        assert_eq!(info.flags, info0.flags);
+        assert!(!chunk.is_empty());
+        assembled.extend_from_slice(chunk);
+        expected_seq += 1;
+        assert!(expected_seq <= 3);
+    }
+    assert_eq!(assembled.len(), info0.total_len as usize);
+    assert_eq!(sha256(&assembled), info0.sha256);
+    let decoded = image::load_from_memory_with_format(&assembled, image::ImageFormat::Png)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!((decoded.width(), decoded.height()), (128, 128));
+    assert!(decoded.pixels().any(|p| p[3] < 255));
+    assert_eq!(std::fs::read(&image_path).unwrap(), original_file);
+
+    // Second request is served from the persistent cache (flag bit 0), with
+    // identical data and untouched source metadata.
+    helper.send_thumb(2, &image_path, 128, None, None);
+    let (hit_info, hit_data) = helper.recv_thumb_all(2);
+    assert_eq!(hit_info.status, Status::Ok);
+    assert_eq!(hit_info.format, ThumbFormat::Png);
+    assert_ne!(hit_info.flags & THUMB_FLAG_CACHE_HIT, 0);
+    assert_eq!(hit_data, assembled);
+    assert_eq!(hit_info.sha256, info0.sha256);
+
+    helper.send_frame(FrameType::CacheQuery, 200, 0, &[]);
+    let stats_frame = helper.expect_frame(WAIT);
+    let stats = parse_cache_stats(&stats_frame.payload).unwrap();
+    assert_eq!(stats.entries, 1);
+    assert!(stats.used_bytes > assembled.len() as u64);
+    assert_eq!(stats.writes, 1);
+    assert_eq!(stats.hits, 1);
+    assert!(stats.misses >= 1);
+
+    // Misaligned/duplicate or already-finished cancel is ignored.
+    helper.send_frame(FrameType::Cancel, 2, 0, &[]);
+    helper.send_frame(FrameType::Ping, 0, 0, b"stillok!");
+    assert_eq!(helper.expect_frame(WAIT).typ, FrameType::Pong);
+
+    helper.send_frame(FrameType::CacheClear, 201, 0, &[]);
+    let cleared_frame = helper.expect_frame(WAIT);
+    assert_eq!(cleared_frame.typ, FrameType::CacheCleared);
+    assert_eq!((cleared_frame.request_id, cleared_frame.seq), (201, 0));
+    let (removed_bytes, removed_entries) = parse_cache_cleared(&cleared_frame.payload).unwrap();
+    assert_eq!(removed_entries, 1);
+    assert!(removed_bytes >= assembled.len() as u64);
+
+    helper.send_frame(FrameType::CacheQuery, 202, 0, &[]);
+    let stats = parse_cache_stats(&helper.expect_frame(WAIT).payload).unwrap();
+    assert_eq!(stats.entries, 0);
+    assert_eq!(stats.used_bytes, 0);
+    assert!(stats.enabled && stats.safe);
+    assert_eq!(stats.hits, 1);
+    assert_eq!(stats.writes, 1);
+
+    // Cache is now a miss and regenerates an identical result.
+    helper.send_thumb(3, &image_path, 128, None, None);
+    let (miss_info, miss_data) = helper.recv_thumb_all(3);
+    assert_eq!(miss_info.status, Status::Ok);
+    assert_eq!(miss_info.flags & THUMB_FLAG_CACHE_HIT, 0);
+    assert_eq!(miss_data, assembled);
+
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+    assert_eq!(std::fs::read(&image_path).unwrap(), original_file);
+}
+
+#[test]
+fn cancel_before_output_and_after_partial_result_suppresses_remaining_frames() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let image_path = temp.path().join("noise-alpha.png");
+    png_transparent_noise_128(&image_path);
+    let mut helper = Helper::spawn(&cache);
+    helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
+
+    // Queued/ready request canceled while credit is zero: even after credit,
+    // no ThumbData or canceled error frame is emitted.
+    helper.send_thumb(1, &image_path, 128, None, None);
+    helper.send_frame(FrameType::Cancel, 1, 0, &[]);
+    helper.grant_credit(MAX_CREDIT);
+    helper.send_frame(FrameType::Ping, 0, 0, b"cancelok");
+    let frame = helper.expect_frame(WAIT);
+    assert_eq!(frame.typ, FrameType::Pong);
+    assert_eq!(frame.payload, b"cancelok");
+
+    // Let the canceled request's worker finish before the next part.
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Cancel after a first chunk was sent and while the rest waits for credit.
+    // Re-open with a separate helper so the outstanding credit is controlled.
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+
+    let mut helper = Helper::spawn(&cache);
+    helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
+    helper.grant_credit(48 + 65468);
+    helper.send_thumb(4, &image_path, 128, None, None);
+    let first = helper.expect_frame(WAIT);
+    assert_eq!(first.typ, FrameType::ThumbData);
+    assert_eq!((first.request_id, first.seq), (4, 0));
+    let (info, _) = parse_thumb_data(&first.payload).unwrap();
+    assert_eq!(info.status, Status::Ok);
+    assert!(info.total_len > 65468);
+    helper.expect_quiet(QUIET);
+    helper.send_frame(FrameType::Cancel, 4, 0, &[]);
+    helper.grant_credit(MAX_CREDIT);
+    helper.send_frame(FrameType::Ping, 0, 0, b"aftercxl");
+    let frame = helper.expect_frame(WAIT);
+    assert_eq!(
+        frame.typ,
+        FrameType::Pong,
+        "remaining chunks must be suppressed"
+    );
+    assert_eq!(frame.payload, b"aftercxl");
+
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+#[test]
+fn request_level_error_statuses_never_kill_helper() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let mut helper = Helper::spawn(&cache);
+    helper.handshake(hello(1024, 2000, 2000, 1024 * 1024));
+    helper.grant_credit(MAX_CREDIT);
+
+    // Invalid path, never touches the filesystem.
+    helper.send_thumb_raw_path(1, b"relative/a.png", 128, 0, 0);
+    assert_eq!(helper.recv_error_status(1).0.status, Status::InvalidRequest);
+    helper.send_thumb_raw_path(2, b"/a/../b.png", 128, 0, 0);
+    assert_eq!(helper.recv_error_status(2).0.status, Status::InvalidRequest);
+    helper.send_thumb_raw_path(3, &[b'/', 0xff, b'a'], 128, 0, 0);
+    assert_eq!(helper.recv_error_status(3).0.status, Status::InvalidRequest);
+
+    // Valid path but out-of-range requested max_side.
+    let tiny = temp.path().join("tiny.png");
+    png_rgb(&tiny, 16, 16);
+    helper.send_thumb(4, &tiny, 95, None, None);
+    assert_eq!(helper.recv_error_status(4).0.status, Status::InvalidRequest);
+
+    let posix = posix_path(&tiny);
+    helper.send_thumb_raw_path(5, posix.as_bytes(), 128, 16, 1);
+    assert_eq!(helper.recv_error_status(5).0.status, Status::SourceChanged);
+
+    let missing = temp.path().join("no-such-file.png");
+    helper.send_thumb_raw_path(6, posix_path(&missing).as_bytes(), 128, 123, 456);
+    assert_eq!(helper.recv_error_status(6).0.status, Status::NotFound);
+
+    let dir_posix = posix_path(temp.path());
+    helper.send_thumb_raw_path(7, dir_posix.as_bytes(), 128, 0, 0);
+    assert_eq!(helper.recv_error_status(7).0.status, Status::NotRegular);
+    #[cfg(unix)]
+    {
+        let symlink_path = temp.path().join("tiny-link.png");
+        std::os::unix::fs::symlink(&tiny, &symlink_path).unwrap();
+        helper.send_thumb(8, &symlink_path, 128, None, None);
+        assert_eq!(helper.recv_error_status(8).0.status, Status::NotRegular);
+    }
+
+    // Source byte limit is enforced before decode even with matching listing.
+    let large = temp.path().join("large.bin");
+    std::fs::write(&large, vec![0x11u8; 1025]).unwrap();
+    helper.send_thumb(9, &large, 128, None, None);
+    assert_eq!(helper.recv_error_status(9).0.status, Status::TooLarge);
+
+    // 64x64 = 4096 declared pixels, above the 2000-pixel Hello limit.
+    let too_many = temp.path().join("64.png");
+    png_solid_rgb(&too_many, 64, 64);
+    assert!(std::fs::metadata(&too_many).unwrap().len() <= 1024);
+    helper.send_thumb(10, &too_many, 128, None, None);
+    assert_eq!(helper.recv_error_status(10).0.status, Status::TooManyPixels);
+
+    // Unsupported, corrupt, then a successful request to prove the queue is alive.
+    let text = temp.path().join("note.txt");
+    std::fs::write(&text, b"not an image").unwrap();
+    helper.send_thumb(11, &text, 128, None, None);
+    assert_eq!(helper.recv_error_status(11).0.status, Status::Unsupported);
+    let bad = temp.path().join("broken.png");
+    let mut bytes = std::fs::read(&tiny).unwrap();
+    bytes[40] ^= 0x7F;
+    std::fs::write(&bad, bytes).unwrap();
+    helper.send_thumb(12, &bad, 128, None, None);
+    assert_eq!(helper.recv_error_status(12).0.status, Status::Corrupt);
+
+    helper.send_thumb(13, &tiny, 128, None, None);
+    let (ok, data) = helper.recv_thumb_all(13);
+    assert_eq!(ok.status, Status::Ok);
+    assert_eq!(ok.format, ThumbFormat::Jpeg);
+    assert_eq!((ok.width, ok.height), (16, 16));
+    assert!(data.len() <= 131_072);
+    assert_eq!(sha256(&data), ok.sha256);
+
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+#[test]
+fn processing_timeout_returns_status_8_and_queue_recovers() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let slow = temp.path().join("large-unrecognized.bin");
+    std::fs::write(&slow, vec![0xA5u8; 24 * 1024 * 1024]).unwrap();
+    let tiny = temp.path().join("tiny.png");
+    png_rgb(&tiny, 16, 16);
+
+    let mut helper = Helper::spawn(&cache);
+    helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 1, 1024 * 1024));
+    helper.grant_credit(MAX_CREDIT);
+    helper.send_thumb(1, &slow, 128, None, None);
+    assert_eq!(
+        helper.recv_error_status(1).0.status,
+        Status::Timeout,
+        "bounded read must observe the 1ms processing deadline"
+    );
+    helper.send_frame(FrameType::Ping, 0, 0, b"alive!!!");
+    assert_eq!(helper.expect_frame(WAIT).typ, FrameType::Pong);
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+
+    // A fresh helper with the normal budget confirms the failure did not
+    // corrupt cache state and a normal request still succeeds.
+    let mut helper = Helper::spawn(&cache);
+    helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
+    helper.grant_credit(MAX_CREDIT);
+    helper.send_thumb(2, &tiny, 128, None, None);
+    let (ok, data) = helper.recv_thumb_all(2);
+    assert_eq!(ok.status, Status::Ok);
+    assert_eq!((ok.width, ok.height), (16, 16));
+    assert_eq!(sha256(&data), ok.sha256);
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+#[test]
+fn unavailable_cache_is_advertised_but_thumbnails_still_succeed() {
+    let temp = tempdir().unwrap();
+    let not_a_directory = temp.path().join("cache-file");
+    std::fs::write(&not_a_directory, b"x").unwrap();
+    let image_path = temp.path().join("tiny.png");
+    png_rgb(&image_path, 32, 32);
+    let mut helper = Helper::spawn(&not_a_directory);
+    let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
+    assert!(!ack.cache_enabled);
+    assert!(!ack.cache_safe);
+    helper.grant_credit(MAX_CREDIT);
+    helper.send_thumb(1, &image_path, 128, None, None);
+    let (first, first_data) = helper.recv_thumb_all(1);
+    assert_eq!(first.status, Status::Ok);
+    assert_eq!(first.flags & THUMB_FLAG_CACHE_HIT, 0);
+    helper.send_thumb(2, &image_path, 128, None, None);
+    let (second, second_data) = helper.recv_thumb_all(2);
+    assert_eq!(second.status, Status::Ok);
+    assert_eq!(second.flags & THUMB_FLAG_CACHE_HIT, 0);
+    assert_eq!(first_data, second_data);
+    helper.send_frame(FrameType::CacheQuery, 42, 0, &[]);
+    let stats = parse_cache_stats(&helper.expect_frame(WAIT).payload).unwrap();
+    assert!(!stats.enabled && !stats.safe);
+    assert_eq!(stats.entries, 0);
+    assert_eq!(stats.writes, 0);
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+#[test]
+fn malformed_frames_and_credit_overflow_are_fatal() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+
+    // Bad magic header.
+    let mut helper = Helper::spawn(&cache);
+    let mut bad = encode_frame(FrameType::Ping, 0, 0, b"12345678").unwrap();
+    bad[0] = b'X';
+    helper.send_raw(&bad);
+    let status = helper.wait_exit_keep_stdin();
+    assert!(
+        !status.success(),
+        "bad magic must exit non-zero: {status:?}"
+    );
+
+    // Type-specific length mismatch: Ping payload of 7 bytes.
+    let mut helper = Helper::spawn(&cache);
+    helper.send_frame(FrameType::Ping, 0, 0, b"1234567");
+    let frame = helper.expect_frame(WAIT);
+    assert_eq!(frame.typ, FrameType::Error);
+    assert_eq!((frame.request_id, frame.seq), (0, 0));
+    assert!(frame.payload.len() >= 2);
+    let code = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+    assert_ne!(code, 0);
+    assert!(std::str::from_utf8(&frame.payload[2..]).is_ok());
+    let status = helper.wait_exit_keep_stdin();
+    assert!(!status.success());
+
+    // Wrong direction (helper-to-client frame sent to helper).
+    let mut helper = Helper::spawn(&cache);
+    helper.send_frame(FrameType::Pong, 0, 0, b"12345678");
+    assert_eq!(helper.expect_frame(WAIT).typ, FrameType::Error);
+    assert!(!helper.wait_exit_keep_stdin().success());
+
+    // Request before Hello.
+    let mut helper = Helper::spawn(&cache);
+    helper.send_frame(FrameType::CacheQuery, 9, 0, &[]);
+    assert_eq!(helper.expect_frame(WAIT).typ, FrameType::Error);
+    assert!(!helper.wait_exit_keep_stdin().success());
+
+    // Reserved frame flag set.
+    let mut helper = Helper::spawn(&cache);
+    let mut bad_flags = encode_frame(
+        FrameType::Hello,
+        0,
+        0,
+        &encode_hello(&hello(1024 * 1024, 1_000_000, 1000, 1024 * 1024)),
+    )
+    .unwrap();
+    bad_flags[6] = 1;
+    helper.send_raw(&bad_flags);
+    assert!(!helper.wait_exit_keep_stdin().success());
+
+    // Credit accumulation above 2 MiB is fatal.
+    let mut helper = Helper::spawn(&cache);
+    helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
+    helper.grant_credit(MAX_CREDIT);
+    helper.grant_credit(1);
+    let status = helper.wait_exit_keep_stdin();
+    assert!(
+        !status.success(),
+        "credit overflow must exit non-zero: {status:?}"
+    );
+}
+
+#[test]
+fn clean_eof_exits_zero_and_bad_arguments_exit_nonzero() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let helper = Helper::spawn(&cache);
+    let status = helper.wait_exit();
+    assert!(
+        status.success(),
+        "stdin EOF should be a clean exit: {status:?}"
+    );
+
+    for args in [vec![], vec!["--help"], vec!["--stdio", "extra"]] {
+        let output = Command::new(BIN).args(&args).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "invalid args {args:?} must fail: {:?}",
+            output.status
+        );
+        assert!(output.stdout.is_empty(), "stdout must stay protocol-only");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_install_is_removed_only_after_clean_exit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let session = temp.path().join("s-a1B2c3");
+    std::fs::create_dir(&session).unwrap();
+    let installed = session.join("lfl-thumb-helper");
+    std::fs::copy(BIN, &installed).unwrap();
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut child = Command::new(&installed)
+        .arg("--stdio")
+        .env("XDG_CACHE_HOME", temp.path().join("cache"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    assert!(
+        !installed.exists(),
+        "helper should unlink its session install"
+    );
+    assert!(
+        !session.exists(),
+        "empty s-<hex> directory should be removed"
+    );
+    assert!(
+        Path::new(BIN).exists(),
+        "cargo test binary must not be touched"
+    );
+
+    // A non-empty session directory keeps the helper unlinked but parent intact.
+    let session = temp.path().join("s-deadbeef");
+    std::fs::create_dir(&session).unwrap();
+    let installed = session.join("lfl-thumb-helper");
+    std::fs::copy(BIN, &installed).unwrap();
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let keep = session.join("keep.txt");
+    std::fs::write(&keep, b"keep").unwrap();
+    let mut child = Command::new(&installed)
+        .arg("--stdio")
+        .env("XDG_CACHE_HOME", temp.path().join("cache"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert!(!installed.exists());
+    assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
+}

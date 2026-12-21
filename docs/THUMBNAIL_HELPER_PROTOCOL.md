@@ -1,0 +1,222 @@
+# Thumbnail helper stdio protocol (v1)
+
+This document is the wire contract shared by the Rust helper
+(`helper/`) and the Go client (`internal/thumbhelper/`). The helper is
+started with the single fixed argument `--stdio`; it speaks only on stdin and
+stdout. Diagnostic text, if any, goes to stderr.
+
+## Framing
+
+Every frame has a 20-byte little-endian header followed by `payload_len` bytes:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | magic `LFLH` |
+| 4 | 1 | protocol version (`1`) |
+| 5 | 1 | frame type |
+| 6 | 2 | flags (must be zero in v1) |
+| 8 | 4 | request id (`0` for connection-level frames) |
+| 12 | 4 | sequence (chunk index for `ThumbData`; otherwise `0`) |
+| 16 | 4 | payload length |
+
+The hard limit for a complete frame is **65536 bytes**, so `payload_len` is at
+most `65516`. A malformed header, unknown type, non-zero reserved flag,
+oversized length, trailing garbage or a payload that fails its type's length
+check is a fatal protocol error: the helper exits non-zero and the client
+closes the companion connection and falls back to file icons.
+
+All multi-byte integers are little-endian. Strings are UTF-8 byte sequences
+with an explicit length; paths are raw POSIX path bytes and must be valid
+UTF-8 in v1. Request ids are non-zero and unique among active requests.
+
+## Frame types
+
+| Type | Name | Direction | Payload |
+|---:|---|---|---|
+| 1 | `Hello` | client → helper | 47 bytes |
+| 2 | `HelloAck` | helper → client | 50 + version_len + build_len |
+| 3 | `Credit` | client → helper | 4 bytes |
+| 4 | `ThumbRequest` | client → helper | 24 + path_len |
+| 5 | `ThumbData` | helper → client | 48 + data_len |
+| 6 | `Cancel` | client → helper | 0 bytes |
+| 7 | `CacheQuery` | client → helper | 0 bytes |
+| 8 | `CacheStats` | helper → client | 72 bytes |
+| 9 | `CacheClear` | client → helper | 0 bytes |
+| 10 | `CacheCleared` | helper → client | 16 bytes |
+| 11 | `Ping` | client → helper | 8 bytes |
+| 12 | `Pong` | helper → client | 8 bytes |
+| 13 | `Shutdown` | client → helper | 0 bytes |
+| 14 | `Error` | helper → client | 2 + message_len |
+
+### `Hello` (client → helper)
+
+| Field | Type | Meaning |
+|---|---|---|
+| `protocol` | u16 | must be `1` |
+| `max_credit` | u32 | must be `2097152` (2 MiB) |
+| `cache_max_bytes` | u64 | persistent cache budget |
+| `cache_ttl_secs` | u64 | persistent cache TTL |
+| `source_max_bytes` | u64 | automatic thumbnail source byte limit |
+| `source_max_pixels` | u64 | automatic thumbnail source pixel limit |
+| `request_timeout_ms` | u32 | per-image processing budget |
+| `max_side` | u16 | output bounding box, 96–128 |
+| `jpeg_quality` | u8 | 1–100 |
+| `flags` | u8 | must be `0` |
+| `reserved` | u8 | must be `0` |
+
+### `HelloAck` (helper → client)
+
+| Field | Type | Meaning |
+|---|---|---|
+| `protocol` | u16 | `1` |
+| `version_len` | u16 | length of helper version string |
+| `build_len` | u16 | length of build id string |
+| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel |
+| `uid` | u32 | effective uid; must not be `0` |
+| `cache_enabled` | u8 | 1 if the private cache is usable |
+| `cache_safe` | u8 | 1 if cache passed ownership/permission checks |
+| `reserved` | u16 | zero |
+| `binary_sha256` | 32 bytes | SHA-256 of the running helper executable |
+| `version` | `version_len` bytes | helper version |
+| `build_id` | `build_len` bytes | build identifier |
+
+Fixed prefix size is 50 bytes: `2+2+2+4+4+1+1+2+32`.
+
+The client checks the protocol, version, build id, executable digest,
+capabilities and non-root uid against the embedded manifest before sending
+any thumbnail request.
+
+### `Credit` (client → helper)
+
+Payload is one u32 `bytes` (1..2097152). The helper tracks
+`outstanding_credit`: it starts at zero and increases by each `Credit`, and
+decreases by the full payload length of every `ThumbData` frame written. The
+helper never sends a `ThumbData` frame whose payload length exceeds available
+credit; it queues the frame instead. A credit grant that would make total
+unconsumed credit exceed 2 MiB is a fatal protocol error. The client grants an
+initial window after `HelloAck` and replenishes consumed payload bytes as
+frames arrive.
+
+### `ThumbRequest` (client → helper)
+
+| Field | Type | Meaning |
+|---|---|---|
+| `max_side` | u16 | requested bounding box (96–128) |
+| `flags` | u16 | zero |
+| `source_size` | u64 | size observed in the directory listing |
+| `source_mtime_secs` | i64 | listing mtime in Unix seconds (floor) |
+| `path_len` | u32 | path length in bytes |
+| `path` | `path_len` bytes | canonical absolute POSIX path |
+
+The fixed prefix is 24 bytes: `max_side(2) flags(2) size(8) mtime(8) len(4)`.
+
+The path must start with `/`, contain no NUL, no empty component, no `.` or
+`..` component, no trailing slash (except `/`) and must satisfy
+`path.Clean(path) == path`. Invalid requests receive `invalid_request` and
+never touch the filesystem.
+
+The helper opens the source read-only with `O_NOFOLLOW|O_CLOEXEC`, accepts
+only regular files, verifies the opened file's size and mtime seconds against
+the request, reads at most `source_max_bytes` (bounded read; never trusts the
+directory size alone), and verifies `dev/ino/size/mtime_ns/ctime_ns` before
+and after reading, plus the path's `lstat` identity before and after. Any
+mismatch yields `source_changed`; no thumbnail for the old identity is
+returned. Symlinks, devices, FIFOs, sockets and directories are rejected.
+
+### `ThumbData` (helper → client)
+
+| Field | Type | Meaning |
+|---|---|---|
+| `status` | u8 | see table below |
+| `format` | u8 | 0 = none, 1 = JPEG, 2 = PNG |
+| `width` | u16 | output pixel width |
+| `height` | u16 | output pixel height |
+| `flags` | u16 | bit 0 = persistent cache hit |
+| `total_len` | u32 | total encoded thumbnail bytes |
+| `offset` | u32 | byte offset of `data` in the encoded thumbnail |
+| `sha256` | 32 bytes | SHA-256 of the complete encoded thumbnail (zero for errors) |
+| `data` | remaining bytes | chunk of encoded thumbnail |
+
+`status` values: `0 ok`, `1 invalid_request`, `2 not_found`, `3 not_regular`,
+`4 too_large`, `5 too_many_pixels`, `6 unsupported`, `7 corrupt`, `8 timeout`,
+`9 source_changed`, `10 io_error`, `11 canceled`, `12 busy`.
+
+For an error, the helper sends one frame with `format=0`, zero dimensions,
+zero lengths/offset and no data. For success it sends frames with sequence
+numbers `0,1,2,…`; each carries the same `status`, format, dimensions, total
+length and digest, and consecutive non-overlapping data. The cache-hit flag is
+read from the first chunk. `total_len` is at
+most 131072 bytes. Frames with `offset == 0` start a new result; the client
+rejects non-contiguous or oversized results as a fatal protocol error. The
+helper may interleave chunks of up to two active requests.
+
+### `Cancel` (client → helper)
+
+`request_id` in the header identifies the request to cancel. The helper marks
+queued work canceled and suppresses any remaining frames for it. A running
+image decode checks cancellation between decode/resize/encode stages and
+discards its result if canceled. Unknown or already-finished ids are ignored.
+
+### Cache commands
+
+`CacheQuery` and `CacheClear` use a fresh non-zero request id and empty
+payload. `CacheStats` echoes the id and carries:
+
+| Field | Type |
+|---|---|
+| `used_bytes` | u64 |
+| `max_bytes` | u64 |
+| `entries` | u64 |
+| `hits` | u64 |
+| `misses` | u64 |
+| `evictions` | u64 |
+| `writes` | u64 |
+| `errors` | u64 |
+| `enabled` | u8 |
+| `safe` | u8 |
+| `reserved` | u16 |
+| `reserved2` | u32 |
+
+Total payload length is 72 bytes: `8*8 + 1 + 1 + 2 + 4`.
+
+`CacheCleared` echoes the id and carries `removed_bytes: u64`,
+`removed_entries: u64`; remaining bytes are zero. Clearing removes only files
+inside this helper's own cache entries directory, never follows symlinks and
+never touches the runtime install or user files.
+
+### Ping, Shutdown, Error
+
+`Ping` carries an 8-byte opaque nonce with `request_id=0, seq=0`; `Pong`
+echoes it with `request_id=0, seq=0`.
+`Shutdown` uses `request_id=0, seq=0` and asks the helper to exit cleanly
+after finishing the current frame.
+`Hello`, `Credit`, `Ping`, `Shutdown` and connection-level `Error` frames use
+`request_id=0, seq=0`. `ThumbRequest` uses a fresh non-zero request id and
+`seq=0`; its `ThumbData` frames echo the id and number chunks from `seq=0`.
+`Cancel` uses the target request's id and `seq=0`. `CacheQuery`/`CacheClear`
+use a fresh non-zero id and `seq=0`, echoed by `CacheStats`/`CacheCleared`.
+On EOF of stdin the helper also exits cleanly. `Error` carries `code: u16` and
+UTF-8 message bytes; it is immediately followed by helper exit.
+
+## Image output and cache contract
+
+- First release has only the `list` profile: bounding box `max_side` (default
+  128), aspect ratio preserved without cropping or stretching, at least one
+  pixel on each side. JPEG and PNG decoding, GIF first frame, WebP and BMP are
+  supported. EXIF orientation from JPEG APP1 is applied before resizing.
+- Transparent sources are encoded as RGBA PNG so alpha is preserved; opaque
+  sources are encoded as JPEG. Encoded output must not exceed 131072 bytes.
+- Source size and declared pixel count are checked before full decode against
+  the limits in `Hello` (defaults: 32 MiB, 32,000,000 pixels, 2 s processing
+  budget).
+- The persistent cache key is SHA-256 over a domain tag, spec/algorithm
+  version, max side, JPEG quality, canonical path bytes, and source identity
+  `(dev, ino, size, mtime_ns, ctime_ns)`. Cache entries live under
+  `${XDG_CACHE_HOME:-$HOME/.cache}/linux-file-look/thumbs/v1/entries/`, are
+  owner-only (`0700` directories, `0600` files), and are written through a
+  same-directory temporary file plus atomic rename. Each file begins with a
+  fixed little-endian header containing magic/version/spec/format/dimensions/
+  total length/created time/source identity/key digest/payload digest and a
+  header CRC32 covering the header and payload. Access time for LRU is the
+  file mtime, updated on a hit. Bad checksum, wrong version or unsafe entries
+  are treated as cache misses and removed.

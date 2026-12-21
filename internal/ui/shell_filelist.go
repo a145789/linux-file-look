@@ -171,7 +171,7 @@ func shellFileTable(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 		switch col {
 		case 0:
 			mgo.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
-				fileVisual(e.Name, e.IsDir, e.IsSymlink, 19)
+				fileVisualForCell(a, tab, e)
 				mgo.Text(e.Name).Tooltip(e.Name).
 					Style(s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.SingleLine(true))
 			})

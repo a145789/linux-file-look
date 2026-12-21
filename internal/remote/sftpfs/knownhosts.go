@@ -74,6 +74,7 @@ func makeHostKeyCallback(p hostKeyCallbackParams) ssh.HostKeyCallback {
 	return func(hostname string, netAddr net.Addr, key ssh.PublicKey) error {
 		err := p.strict(hostname, netAddr, key)
 		if err == nil {
+			p.client.setServerKey(key)
 			return nil
 		}
 
@@ -153,6 +154,7 @@ func makeHostKeyCallback(p hostKeyCallbackParams) ssh.HostKeyCallback {
 			// make the persistence failure visible to the caller.
 			p.client.setWarning(HostKeyNotSavedWarning)
 		}
+		p.client.setServerKey(key)
 		return nil
 	}
 }

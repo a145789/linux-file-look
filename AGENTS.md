@@ -9,13 +9,19 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - 唯一活动连接；多个同级的浏览窗口 / 标签页共享同一连接，没有主窗口；标签可重排、拖出为独立浏览窗；目录可在新浏览窗打开。
 - 预览在独立只读查看窗：文本 / 代码（行号、软折行、语法高亮）、Markdown（默认只读富文本，可切源码、带行号与高亮）、图片、视频；同一路径只开一个查看窗，再次激活只聚焦。
 - 其他：Quick Access（按连接固定目录）、单文件下载到本地、复制远程路径、右下角被动通知与顶部横幅。
-- 明确不做：任何远程写操作（上传 / 删除 / 重命名 / 编辑保存 / 新建）、远程命令或终端；文件搜索、缩略图、多连接并发、分栏、文件夹或批量下载、断点续传、PDF / Office / 压缩包 / 十六进制预览、插件、缓存层、自动更新、多语言、自定义主题、托盘 / 开机启动 / 系统右键集成、SSH config / agent / ProxyJump / 端口转发 / 键盘交互认证、非 Windows x64 平台。不要为“顺手”加需求。
+- 可选缩略图 helper（默认关闭，按连接显式启用）：详情列表的普通图片行在 20–24 DIP 固定槽位显示 128 px 以内的小缩略图；首版只有 `list` 档。它使用独立 Rust Linux helper、独立伴随 SSH 连接与账号私有服务端缓存，不改动主 SFTP 浏览路径。
+- 明确不做：任何用户文件远程写操作（上传 / 删除 / 重命名 / 编辑保存 / 新建）、远程命令或终端；大图标/网格视图、视频缩略图、文件夹拼图、文件搜索、多连接并发、分栏、文件夹或批量下载、断点续传、PDF / Office / 压缩包 / 十六进制预览、插件、本机持久缩略图缓存、自动更新、多语言、自定义主题、托盘 / 开机启动 / 系统右键集成、SSH config / agent / ProxyJump / 端口转发 / 键盘交互认证、非 Windows x64 平台。不要为“顺手”加需求。
 
 ## 硬性不变量（改动必须保持）
 
 **只读与安全**
 
-- 远程层只实现读：`RealPath / List(ReadDir) / Stat / Open(只读) / Close`。不得导入或调用任何 SFTP 写 API，不执行远程命令，不把远程路径拼进 shell。远程路径一律用 `path`（POSIX），禁止 `filepath`。
+- 主 SFTP 远程层只实现读：`RealPath / List(ReadDir) / Stat / Open(只读) / Close`。不得在主 SFTP 路径导入或调用任何 SFTP 写 API，不执行远程命令，不把远程路径拼进 shell。远程路径一律用 `path`（POSIX），禁止 `filepath`。
+- **可选 helper 的唯一写/执行例外**（仅 `internal/thumbhelper` 伴随连接与 Rust helper）：必须默认关闭、用户按连接显式同意后才部署；主连接已确认的服务器公钥（`sftpfs.Client.ServerKey()`）原样钉定伴随连接，禁止再次询问、跳过校验或接受不同密钥；拒绝 `root`（客户端用户名与 helper `geteuid()==0` 双重拒绝）。只允许向新建的私有会话目录上传固定内置二进制（`O_EXCL`、目录 `0700`、文件 `0700`，回读 SHA-256 与内嵌清单一致），再执行固定安全字符路径与固定参数 `--stdio`（exec 字符串不得包含列表路径或任何用户输入；架构探测只用固定 `/bin/uname -m` / `/usr/bin/uname -m`）。不安装 daemon/systemd/cron、不监听端口、不 fork/exec 其他程序、不联网、不改用户文件。helper 唯一允许的远端写入是本次临时安装和账号私有缓存/临时文件；关闭、断线、重连、退出时终止进程并精确清理本次安装（不删其它会话目录）。
+- 内嵌 helper 清单固定 Rust 工具链、`Cargo.lock`、版本、build id、协议、能力与两个架构的 SHA-256；运行时绝不联网下载二进制。伴随 SSH、上传、握手或运行失败只停用 helper 并恢复图标，不关闭/影响主 SFTP，不自动重试形成风暴；重连若仍有有效启用偏好最多自动尝试一次，失败后需用户显式重试。
+- helper 仅走 stdin/stdout 版本化二进制协议 v1（`docs/THUMBNAIL_HELPER_PROTOCOL.md`）：帧硬上限 65536 字节，固定请求 id/序号，信用流控（未消费 ThumbData payload ≤2 MiB），支持取消、缓存查询/清空、握手自证版本/build/摘要/协议/能力；畸形帧、协议错误、超时或崩溃只关闭伴随会话并回退。不提供通用读取/任意命令/RPC。源路径必须是规范绝对 POSIX（无 NUL、空段、`.`、`..`、尾斜杠），只读 `O_NOFOLLOW|O_CLOEXEC` 打开普通文件，拒绝最终符号链接/目录/设备/FIFO，核对 listing 的 size/mtime 秒与打开前后 `dev/ino/size/mtime_ns/ctime_ns`，变化返回 `source_changed` 且不返回旧图。
+- 服务端缓存是唯一持久缓存：位于 `${XDG_CACHE_HOME:-$HOME/.cache}/linux-file-look/thumbs/v1/`，目录 `0700`、文件 `0600`，校验属主/权限，使用 `openat`/`fstatat`/`renameat`/`unlinkat` 等不跟随被替换符号链接；键由规范路径、源身份（dev/ino/size/mtime_ns/ctime_ns）与规格/算法版本组成；固定头部含 key/payload 摘要与 CRC 校验，坏项/版本不符按 miss 重算；同目录临时文件 + fsync + 原子改名，多进程并发安全；容量默认 256 MiB、TTL 默认 30 天，按 LRU 淘汰，只扫描缓存 entries；缓存不可写/不安全/满时仍可“只生成不落盘”；清空只删自己的缓存 entries，不碰用户文件、安装目录或其它应用目录。
+- 缩略图行为：仅当前可见的普通图片行请求（表格虚拟化挂载/卸载驱动，视口顺序、同路径去重、全局并发最多 2、滚走取消）；目录列表先显示，不等缩略图；迟到/取消结果按 `!closed && gen==App.gen && thumbEpoch 匹配 && Phase==Connected` 静默丢弃。首版最大边 96–128 px（默认 128），等比不裁切不变形；JPEG/PNG/GIF 首帧/WebP/BMP，应用 EXIF orientation，透明源必须输出 PNG 保留 alpha，GIF/WebP 动画只取首帧；编码输出 ≤128 KiB，源默认 ≤32 MiB、≤32 MP、单张约 2 s，可配置且严于手动预览。失败/超限/取消/未启用/不可用都显示原图标；客户端不通过 SFTP 下载原图、不在 UI 线程解码、不保留原图大小缓冲，仅保留有界内存 LRU（192 项 / 8 MiB 估算）且无本机持久缓存。手动打开查看窗的预览逻辑与上限完全不变。
 - 主机密钥必须严格校验：应用自有 `known_hosts`；首次未知主机需用户确认（显示 `host:port`、算法、SHA-256 指纹）；不一致 / 吊销直接拒绝连接；严禁 `InsecureIgnoreHostKey` 或任何跳过开关。首次信任写入失败仍可完成本次连接，但必须警告“下次会再次询问”。
 - 秘密（密码、私钥口令、私钥内容）绝不写入 `config.json`、日志、错误文本或 URL；走 `mygo.Secrets`（Windows 凭据管理器），固定键 `conn/<id>/password`、`conn/<id>/key_passphrase`。保存失败只发警告，不阻断本次连接。
 - 视频流服务（`internal/stream`）只监听 `127.0.0.1:0`；每个查看窗一个独立随机 token（≥24 字节 `crypto/rand`，base64 URL-safe 无填充，32 字符），URL 形如 `/v/<token>`，不含远程路径；多 token 并存，`Revoke(id)` 只撤销自己，`RevokeAll/Close` 撤销全部；未知或已撤销 token 返回 404；仅接受 GET / HEAD；Range 由 `http.ServeContent` 承担（200 / 206 / 416 / HEAD）；每个 HTTP 请求独立 Open 一个只读句柄，不落盘、不整片读入内存；撤销或客户端断开时取消在途请求并关闭句柄。**有界预读**（`prefetch.go`）：内容读取层用单缓冲按需预读，单次 `ReadAt` 最大 `streamPrefetchChunk=2 MiB`，首次及每次 Seek 后首次填充为 `streamPrefetchInitial=64 KiB`，随后按 2 MiB 分块（每块让 `pkg/sftp` 并发取满 64 个 32 KiB 包）；只读当前响应 byte span 内字节（镜像 `ServeContent` 的 Range 解析：单段/多段各段起点按段长截断，无 Range、无效/被忽略 Range、If-Range 或总和超过文件时按整文件；位置不在任何段起点时只受文件尾约束，绝不截断数据）；Seek 丢弃旧缓冲并重置首填；全局预读缓冲预算 `streamPrefetchBudget=16 MiB`（并发请求按缓冲容量预留，不足时降级为 32 KiB 基线直读且不占预算；HEAD 不预留；请求结束/撤销/关闭时 `release()` 归还，幂等）；单路预读缓冲 ≤2 MiB、无后台 goroutine、不整文件读入内存、不关闭共享 SFTP 客户端。`trackedReadSeeker` 只把裸 `io.EOF` 当正常结尾；被分类远程错误包装的 `io.EOF` 记录并上报原错误，不转成 `ErrUnexpectedEOF`；提前裸 EOF/短读中止响应、通知并关闭句柄。
@@ -44,6 +50,7 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - 断线 / 重连 / 退出：取消全部预检与批次、取消下载、关闭全部查看窗（停播放器、撤销 token）、清空标签目录状态；重连后各标签按 `lastPath`（默认家目录）恢复，不重放下载、不重开查看窗。所有目录窗口地位相同，没有主窗口：关闭任一目录窗只取消该窗标签的工作并移除该窗，不关闭共享会话、其他目录窗、全局下载或已打开的预览窗。任意目录窗（包括启动窗）失去最后一个标签或被拖出最后一个标签时关闭该空窗，不自动补标签。仅最后一个目录窗口关闭时调用 `Shutdown()`（幂等），同时关闭全部预览窗并释放连接；不留无窗口进程。旧单标签兼容指针随关闭/拖出回退到存活标签；后台调度必须交给存活窗口，表格布局保存和通知接收不得依赖启动窗。
 - 标签右键菜单（`tab_menu.go`）：菜单固定为「复制标签页／在新窗口打开／独立窗口打开／关闭其他标签页／关闭左侧标签页／关闭右侧标签页」，所有动作以右键的标签为目标，不要求它是当前标签，右键本身不切换活动标签。复制生成独立副本：就绪态复制路径、已加载列表（只读共享）、历史、选区快照与排序并插在原标签右侧；加载中的标签副本独立发起同路径加载，不能共享取消或结果。新窗口副本不改变源窗口；独立窗口打开移动原标签本身，源窗失去最后标签时按统一空窗规则关闭。批量关闭永远保留目标标签、不关窗口，活动标签被关时改选目标；关闭的每个标签仍走独立 `close()` 取消工作，兼容指针失效时回退到存活标签。复制到新窗口不得新建连接。
 - 表格：`ui.Table` 虚拟化；列 ID 固定 `name / modified / type / size`；文件夹始终排在文件之前（升序降序都是）；列宽 / 顺序存 `table_columns`；选中存完整路径（`ui.Set[string]`）。隐藏文件默认不显示，开关关闭时从所有标签选中集合剔除。
+- 缩略图不得改变表格布局、列宽、38 DIP 行高、排序、选择、右键菜单、复制路径、下载、双击/Enter 预览与无障碍行标签；图片槽位固定 22×22 DIP（原图标 19 DIP 居中于同槽），行标签仍是文件名，缩略图装饰 `AccessHidden(true)`。
 - **目录切片只读借用**：`FilterHidden(entries, showHidden)` 不修改输入；`showHidden` 为真或没有任何隐藏项时直接返回输入切片本身，调用方与下游必须把结果当只读，禁止原地改写；确实过滤掉隐藏项才分配新切片。`allEntries` 与 `Entries` 可共享底层数组；`SortEntries` 必须复制输出，不得对输入原地排序。
 - **排序与选区所有权**：`compareFoldedASCII` 逐字节零分配比较（仅折叠 ASCII `A-Z`，再按原始字符串决胜负）；`type` 列预计算一次 `EntryTypeLabel` 并稳定排序索引后物化输出（`EntryTypeLabel` 自身仍分配字符串）。`SyncSelection(keys)` 接管调用方移交的切片所有权：原地 `slices.Sort` 并直接作为 `lastSelection`（相等时也接管新切片以释放旧快照）；调用后调用方不得再使用/修改该切片。公共入口 `App.SelectionChanged(keys)` 必须先复制调用方切片。UI 选区 watch 直接把 `tab.Selected.Keys()`（每轮新切片）交给 `SyncSelection`，不要加 `slices.Equal` 比较器；仅计数用 `Selected.Len()`，恰好 1 项时用 `PeekKeys()[0]`，不要为计数/单键回退全量 `Keys()` 复制。
 - 地址栏：`Enter` 提交；`Esc` 或失焦退出编辑并恢复面包屑，不提交、不导航、不刷新、不改历史；非法路径保留输入并显示行内错误，不破坏当前已加载目录。
@@ -121,6 +128,8 @@ go tool mygo dev                       # 运行调试
 go tool mygo build .                   # 生产构建 → build/windows-amd64/（重建前先退出运行中的 exe）
 ```
 
+- 可选 Rust helper（独立 crate `helper/`，不链接 MyGo、不使用 FFI）固定工具链 `1.98.1` 与 `Cargo.lock`，目标 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`；依赖随仓库 vendor/离线缓存，构建不联网。常用：`cd helper; cargo test --offline`；发布与清单：`pwsh ./helper/build.ps1`（或按脚本说明分别 `cargo build --locked --offline --release --target ...`），产物复制到 `internal/thumbhelper/assets/` 并生成 SHA-256 清单。helper 协议契约见 `docs/THUMBNAIL_HELPER_PROTOCOL.md`。
+
 - `automation_e2e.go` 仅在 `-tags e2e` 时编译（引入 MyGo automation 插件），产品构建不含。
 - 本机验收夹具 `tools/testsftp`：只监听 `127.0.0.1:18022`、只读、账号 `viewer / viewer-pass`；构建 `go build -o .mygo\testsftp\testsftp.exe .\tools\testsftp`，初始化 `.\.mygo\testsftp\testsftp.exe -init-fixtures`，再 `-addr 127.0.0.1:18022 -root "$env:TEMP\lfl-e2e\root" -host-key-file "$env:TEMP\lfl-e2e\host_key"`；`-authorized-key` 启用公钥认证。细节见 `tools/testsftp/README.md`。
 
@@ -134,11 +143,18 @@ internal/remote/sftpfs 密码 / OpenSSH 私钥（含口令）认证、严格 kno
 internal/preview/      扩展名分类（含 .ts 歧义视频扩展名判定）、二进制嗅探、文本前缀截断（ReadText 单内容缓冲）、图片限制 / DownscaleImage(≤4096 显示)（不依赖 UI）
 internal/stream/       127.0.0.1 回环 HTTP Range 服务、多 token 独立撤销（不依赖 UI）；
                        prefetch.go 内容层有界预读 / Range span 截断 / 全局预读预算
+internal/thumbhelper/  可选 helper 模块：内嵌 Rust 二进制与 SHA-256 清单（assets/）、协议 v1 编解码、信用流控/取消/迟到帧、
+                       伴随 SSH 严格钉定主连接主机公钥、架构探测、私有会话目录部署/O_EXCL/回读/清理、回环 SSH+SFTP+exec 测试夹具
+helper/                独立 Rust Linux 静态 helper：协议、只读安全打开与源身份核对、图片/EXIF/alpha/首帧/缩小/字节上限、
+                       服务端私有缓存（键/头/CRC/原子写/并发/LRU/TTL/清空）、单元与集成测试、可复现构建脚本
 internal/app/          App 状态机：连接 / 凭据 / 主机指纹、BrowserWindow / BrowserTab、Viewer / previewProbe / previewBatch、
                        previewSlots(2) / previewGate / previewEpoch、readAtFull(4 MiB 分块)、导航 / 历史 / 排序（零分配比较）/
-                       隐藏文件（无过滤只读借用）/ 选区所有权、下载（512 KiB x 2 在途流水线）、Quick Access、Notice 序列；只在 UI 线程改信号
+                       隐藏文件（无过滤只读借用）/ 选区所有权、下载（512 KiB x 2 在途流水线）、Quick Access、Notice 序列；
+                       thumbnails.go 管 opt-in/重新确认、
+                       可见行调度(≤2)/去重/取消/迟到丢弃、有界 LRU、helper 失败隔离与缓存统计/清空；只在 UI 线程改信号
 internal/ui/           原生视图：Root / browserRoot、标签条与 tab_menu.go 右键菜单、同级目录窗管理 windowManager（清理与调度交接）、工具栏 / 地址栏、侧栏、
-                       文件表（选区 watch 接管新 Keys 切片）/ 右键菜单 / 状态栏、顶部横幅 / 右下角通知、
+                       文件表（选区 watch 接管新 Keys 切片；thumbnails.go 22 DIP 占位/缩略图回退）/ 右键菜单 / 状态栏、
+                       顶部横幅 / 右下角通知、thumbnails.go 显式同意/状态/缓存用量与清空对话框、
                        独立查看窗 preview_*（preview_language.go 补充脚本语言与识别；preview_text.go 懒建 Markdown 源码编辑器）、
                        连接与指纹弹窗、theme / icons
 tools/testsftp/        本地只读 SFTP 验收夹具（不参与产品逻辑）
@@ -146,7 +162,8 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 ```
 
 - `remote`、`remote/sftpfs`、`preview`、`stream`、`config` 不导入 MyGo UI；`internal/ui` 不直接调用 SFTP，只调 `app` 命令与读信号。
-- 真实边界只有三个：远程数据源、预览分类 / 处理、视频流代理。其余用具体、直接的代码，不造通用框架 / 事件总线 / 缓存层 / 插件系统。
+- `internal/thumbhelper` 不导入 `app`/`ui`；`app` 通过 `thumbhelper.Provider/Session` 接口使用它（测试用 fake provider），`main.go` 注入 `thumbhelper.NewProvider()`。UI 只调用 `App` 的缩略图命令/信号，不直接接触 helper 协议或 SSH。
+- 真实边界有四个：远程数据源（只读主 SFTP + 可选 helper 伴随连接）、预览分类 / 处理、视频流代理、可选缩略图 helper 传输/服务端缓存。其余用具体、直接的代码，不造通用框架 / 事件总线 / 缓存层 / 插件系统。
 - 新增行为放对应层：远程语义进 `remote` / `sftpfs`，分类与限制进 `preview`，流协议进 `stream`，状态机进 `app`，只有视图与交互进 `ui`。
 
 ## MyGo v1.0.0-beta.14 要点
@@ -161,7 +178,7 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 ## 数据与配置
 
 - 路径全部走 `mygo.App.Path`：`PathUserData`（`config.json`、`known_hosts`）、`PathDownloads`（保存对话框默认目录）、`PathLogs`（`app.log`）；不硬编码 `%APPDATA%`。
-- `config.json`：`schema_version(1)`、`last_connection_id`、`show_hidden`、`preview_visible`（v0.1 遗留，保留读写但界面不用）、`table_columns`（`ui.TableLayout` JSON 形态）、`quick_access`（`omitempty`）、`connections[]`（`id / name / host / port / username / auth_method("password"|"key") / key_path / start_path / remember_secret`）。没有任何秘密字段。启动不自动连接；损坏配置备份为 `config.json.corrupt-*`，以默认配置启动并警告。
+- `config.json`：`schema_version(1)`、`last_connection_id`、`show_hidden`、`preview_visible`（v0.1 遗留，保留读写但界面不用）、`table_columns`（`ui.TableLayout` JSON 形态）、`quick_access`（`omitempty`）、可选 `thumbnail`（`max_side / source_max_bytes / source_max_pixels / timeout_ms / cache_max_bytes / cache_ttl_hours / jpeg_quality`，全零字段用内置默认，非法值记日志并回退默认）、`connections[]`（`id / name / host / port / username / auth_method("password"|"key") / key_path / start_path / remember_secret`，可选 `thumbnails_enabled` / `thumbnails_build_id` 按连接保存显式 opt-in 与已确认构建）。没有任何秘密字段；helper 连接复用内存中的会话凭据，不另存密码。启动不自动连接；损坏配置备份为 `config.json.corrupt-*`，以默认配置启动并警告。
 - 日志记录连接、列目录、打开、预览、下载与错误分类；不记密码、口令、私钥内容、token URL、文件内容。
 
 ## 测试与验证现状
@@ -172,6 +189,8 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 - 真实桌面复验（提交 `21e9daf`，隔离 APPDATA + 回环 testsftp）覆盖：指纹确认、密码连接与列表、`+` 紧邻标签及 Ctrl+T/W、Ctrl+L 失焦恢复面包屑、Markdown / 文本 / 图片预览与去重、不支持预览 toast 的 5 秒消失与关闭。预览增强（行号、语法高亮、Markdown 源码切换）由 `ui.Tester` 与人工截图核对覆盖，未在真实桌面重走查。本轮内存优化的**真实桌面冒烟基于 `54745bd`**；最终 `a6d4be9` 以确定性测试 + 高次数压力验证（Shutdown 压力修复后 2500 次 0 失败），未重新实机走查。
 - 除上述无主目录窗离线冒烟外，未实机验证，不要宣称已验证：真实 MP4 / 系统解码器与多视频同播、下载保存对话框、真实 OS 符号链接、真实远程 Linux / WAN 链路、真实右键菜单（automation 限制，仅组件测试）、带真实连接的正常退出路径；本机无 C 编译器，`-race` 未跑。改动后重新跑测试并如实报告实测范围。
 - 除非用户明确要求，不执行 git commit / push。
+- 可选缩略图本轮新增自动化：`internal/thumbhelper/protocol_test.go`（帧/载荷/畸形/信用分块/取消后迟到帧/超时/摘要致命）、`loopback_test.go`（独立回环 SSH+SFTP+exec 夹具：钉定主机密钥/root 拒绝/架构探测/O_EXCL 上传/0700 回读/仅 SFTP 拒绝/损坏回读/崩溃/精确清理）、`internal/app/thumbnails_test.go`（默认关闭/显式同意/保存偏好/构建变化重确认/重连自动启动/可见顺序/去重/≤2 并发/滚走取消/迟到丢弃/损坏与 source_changed 回退/致命失败隔离/启动失败/root/cache 统计清空/LRU 界）、`internal/ui/thumbnails_test.go`（`ui.Tester` 像素断言占位→缩略图→失败回退、显式同意/取消/关闭、虚拟化仅可见请求及滚动、排序/选择/右键/38 DIP 行高/双击预览不变、诊断零告警）；`helper/` 自带 Rust 测试（见该目录与 `docs/THUMBNAIL_HELPER_PROTOCOL.md`）。现有 `tools/testsftp` 的写/exec 拒绝约束未放宽、未改动。
+- 验证边界：本机为 Windows，无 Docker/WSL/可用 Linux 主机，**未执行** Linux 实机验收（只读家目录、无写权限、`noexec`、仅 SFTP、异常图片、helper 被杀/断线清理、真实跨客户端缓存复用、首屏耗时/网络字节/远端 CPU/峰值内存/WAN 实测）；不得宣称已实机验证。Go 侧以 fake provider 与独立回环协议夹具覆盖，Rust 测试在 Windows 上运行，Linux 静态二进制由 musl 交叉构建产出但未在本机执行。
 
 ## 文档约定
 

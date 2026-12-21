@@ -14,6 +14,7 @@ import (
 	"linux-file-look/internal/app"
 	"linux-file-look/internal/remote"
 	"linux-file-look/internal/remote/sftpfs"
+	"linux-file-look/internal/thumbhelper"
 	"linux-file-look/internal/ui"
 )
 
@@ -94,6 +95,7 @@ func start() {
 		Secrets:        mygoSecrets{},
 		Connector:      sftpConnector{},
 		Logger:         logger,
+		Thumbnails:     thumbhelper.NewProvider(),
 	})
 	if err != nil {
 		logger.Printf("initialize app: %v", err)

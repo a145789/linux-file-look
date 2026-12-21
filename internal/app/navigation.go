@@ -252,6 +252,10 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 	t.navReq++
 	req := t.navReq
 	t.cancelActivation()
+	a.clearThumbnailViewsForTab(t)
+	if refresh {
+		a.invalidateThumbnailDirectory(target)
+	}
 	t.lastPath = target
 	if !refresh {
 		t.Selected.Clear()

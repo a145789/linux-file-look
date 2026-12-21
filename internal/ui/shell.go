@@ -46,6 +46,8 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 
 		connUI := newConnectionUI(a)
 		connUI.Dialogs()
+		thumbUI := newThumbnailUI(a)
+		thumbUI.Dialogs()
 
 		mgo.OnCleanup(func() { mgr.browserClosed(win) })
 		// Persist the table's column order and widths as the user changes
@@ -86,7 +88,7 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 					return
 				}
 				mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-					shellToolbar(a, tab, connUI)
+					shellToolbar(a, tab, connUI, thumbUI)
 					mgo.Row().Style(
 						s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch),
 					).Children(func() {

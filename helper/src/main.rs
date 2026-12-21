@@ -1,0 +1,182 @@
+use std::ffi::OsStr;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use lfl_thumb_helper::engine::{self, EngineConfig};
+use lfl_thumb_helper::source::is_root_user;
+use sha2::{Digest, Sha256};
+
+#[derive(Clone)]
+struct RunningExe {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+}
+
+impl RunningExe {
+    fn capture() -> Result<Self, String> {
+        let path = std::env::current_exe()
+            .map_err(|e| format!("cannot resolve helper executable: {e}"))?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(&path)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()))
+        };
+        Ok(Self {
+            path,
+            #[cfg(unix)]
+            identity,
+        })
+    }
+}
+
+fn sha256_running_executable(exe_path: &Path) -> Result<[u8; 32], String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(bytes) = std::fs::read("/proc/self/exe") {
+            return Ok(Sha256::digest(&bytes).into());
+        }
+    }
+    let bytes =
+        std::fs::read(exe_path).map_err(|e| format!("cannot read running executable: {e}"))?;
+    Ok(Sha256::digest(&bytes).into())
+}
+
+fn parse_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter();
+    matches!(
+        (
+            iter.next().as_ref().and_then(|v| v.as_ref().to_str()),
+            iter.next()
+        ),
+        (Some("--stdio"), None)
+    )
+}
+
+fn is_session_parent(parent: &Path) -> bool {
+    let Some(name) = parent.file_name().and_then(|part| part.to_str()) else {
+        return false;
+    };
+    let Some(hex) = name.strip_prefix("s-") else {
+        return false;
+    };
+    !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Best-effort cleanup of a helper installed in a session directory named
+/// `s-<hex>/lfl-thumb-helper`. The file is only unlinked when it is still the
+/// exact regular inode we started from, and the parent directory is only
+/// removed if empty. Test/binaries with any other filename or parent are
+/// never touched.
+fn cleanup_session_install(running: &RunningExe) {
+    if running.path.file_name() != Some(OsStr::new("lfl-thumb-helper")) {
+        return;
+    }
+    let Some(parent) = running.path.parent() else {
+        return;
+    };
+    if !is_session_parent(parent) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some((dev, ino)) = running.identity else {
+            return;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&running.path) else {
+            return;
+        };
+        if !meta.file_type().is_file() || meta.dev() != dev || meta.ino() != ino {
+            return;
+        }
+        if std::fs::remove_file(&running.path).is_ok() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(meta) = std::fs::symlink_metadata(&running.path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+        if std::fs::remove_file(&running.path).is_ok() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+fn real_main() -> i32 {
+    if is_root_user() {
+        eprintln!("lfl-thumb-helper: refusing to run as root");
+        return 1;
+    }
+    if !parse_args(std::env::args_os().skip(1)) {
+        let _ = writeln!(std::io::stderr(), "usage: lfl-thumb-helper --stdio");
+        return 2;
+    }
+    let running = match RunningExe::capture() {
+        Ok(running) => running,
+        Err(message) => {
+            eprintln!("lfl-thumb-helper: {message}");
+            return 1;
+        }
+    };
+    let binary_sha256 = match sha256_running_executable(&running.path) {
+        Ok(digest) => digest,
+        Err(message) => {
+            eprintln!("lfl-thumb-helper: {message}");
+            return 1;
+        }
+    };
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let code = engine::run(
+        stdin,
+        stdout.lock(),
+        EngineConfig {
+            binary_sha256,
+            cache_base_override: None,
+        },
+    );
+    if code == 0 {
+        cleanup_session_install(&running);
+    }
+    code
+}
+
+fn main() {
+    std::process::exit(real_main());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_are_exactly_stdio() {
+        assert!(parse_args(["--stdio"]));
+        assert!(!parse_args(std::iter::empty::<&str>()));
+        assert!(!parse_args(["--stdio", "--stdio"]));
+        assert!(!parse_args(["--help"]));
+        assert!(!parse_args(["--stdio=1"]));
+    }
+
+    #[test]
+    fn session_parent_matching_is_exact() {
+        assert!(is_session_parent(Path::new("/tmp/lfl/s-a1B2")));
+        assert!(!is_session_parent(Path::new("/tmp/lfl/s-")));
+        assert!(!is_session_parent(Path::new("/tmp/lfl/s-xyz")));
+        assert!(!is_session_parent(Path::new("/tmp/lfl/session-a1")));
+        assert!(!is_session_parent(Path::new("/tmp/lfl/target")));
+    }
+}

@@ -99,6 +99,7 @@ var (
 	colCanvasBg         = s.LightDark(s.Hex("#F5F5F5"), s.Hex("#1E1E1E"))
 	colCardBg           = s.LightDark(s.Hex("#F7F7F7"), s.Hex("#242424"))
 	colTileBg           = s.LightDark(s.Hex("#ECECEC"), s.Hex("#333333"))
+	colThumbSlotBg      = s.LightDark(s.Hex("#EEF1F4"), s.Hex("#383D43"))
 	colPreviewCanvasBg  = s.LightDark(s.Hex("#F1F1F1"), s.Hex("#1D1D1D"))
 	colBannerInfoBg     = s.LightDark(s.Hex("#EEF6FD"), s.Hex("#1B3246"))
 	colBannerWarnBg     = s.LightDark(s.Hex("#FFF7E8"), s.Hex("#3A2E16"))

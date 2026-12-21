@@ -474,6 +474,7 @@ func (t *BrowserTab) cancelWork() {
 		t.navCancel = nil
 	}
 	t.app.cancelPreviewBatchesForTab(t)
+	t.app.clearThumbnailViewsForTab(t)
 	t.navReq++
 	if t.activateCancel != nil {
 		t.activateCancel()

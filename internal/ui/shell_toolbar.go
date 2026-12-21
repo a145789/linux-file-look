@@ -17,7 +17,7 @@ type shellCrumbKey struct {
 // shellToolbar builds the navigation toolbar, the editable address area and
 // the error line under it for one tab. Address editing state is local to this
 // component.
-func shellToolbar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
+func shellToolbar(a *app.App, tab *app.BrowserTab, connUI *connectionUI, thumbUI *thumbnailUI) {
 	editing := mgo.NewSignal(false)
 	draft := mgo.NewSignal("")
 	editErr := mgo.NewSignal("")
@@ -176,6 +176,9 @@ func shellToolbar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 			toolbarToggleButton(icoEye, "隐藏文件", "显示或隐藏以 . 开头的文件",
 				func() bool { return a.ShowHidden.Get() },
 				func() { a.SetShowHidden(!a.ShowHidden.Peek()) })
+			toolbarCommandButton(icoPhoto, "缩略图", "图片缩略图（可选 helper）设置与缓存",
+				func() bool { return a.Phase.Get() != app.PhaseConnected },
+				func() { thumbUI.Open.Set(true) })
 			toolbarCommandButton(icoDownload, "下载", "下载当前选中的单个文件到本地",
 				func() bool { return !tab.CanDownload() }, func() { startDownloadDialogForTab(a, tab) })
 

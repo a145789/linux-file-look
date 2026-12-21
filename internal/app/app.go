@@ -18,6 +18,7 @@ import (
 	"linux-file-look/internal/remote"
 	"linux-file-look/internal/remote/sftpfs"
 	"linux-file-look/internal/stream"
+	"linux-file-look/internal/thumbhelper"
 )
 
 // Phase is the connection lifecycle shown in the window.
@@ -191,6 +192,11 @@ type Options struct {
 	Logger         *log.Logger
 	DialTimeout    time.Duration
 	Stream         *stream.Service // optional; tests may supply one
+	// Thumbnails is the optional list-thumbnail helper provider. Nil means
+	// the feature is unavailable; the default browsing path stays pure SFTP.
+	Thumbnails thumbhelper.Provider
+	// ThumbnailSettings overrides the optional config.json budget in tests.
+	ThumbnailSettings thumbhelper.Settings
 }
 
 type sessionCreds struct {
@@ -231,36 +237,58 @@ type App struct {
 	// Compatibility signals for the legacy single-tab API. They point at the
 	// legacy tab's own signals (see bindLegacyTab) and are rebound when that
 	// tab is closed or moved to another window.
-	CurrentPath    *ui.Signal[string]
-	Entries        *ui.Signal[[]remote.Entry]
-	NavPhase       *ui.Signal[NavPhase]
-	NavError       *ui.Signal[string]
-	ShowHidden     *ui.Signal[bool]
-	TableLayout    *ui.Signal[ui.TableLayout]
-	Selected       *ui.Set[string]
-	Download       *ui.Signal[*DownloadState]
-	Banner         *ui.Signal[*Banner]
-	Notice         *ui.Signal[*Notice]
-	PendingHostKey *ui.Signal[*HostKeyRequest]
-	CanBack        *ui.Signal[bool]
-	CanForward     *ui.Signal[bool]
-	RetryAvailable *ui.Signal[bool]
-	Dropped        *ui.Signal[bool]
+	CurrentPath       *ui.Signal[string]
+	Entries           *ui.Signal[[]remote.Entry]
+	NavPhase          *ui.Signal[NavPhase]
+	NavError          *ui.Signal[string]
+	ShowHidden        *ui.Signal[bool]
+	TableLayout       *ui.Signal[ui.TableLayout]
+	Selected          *ui.Set[string]
+	Download          *ui.Signal[*DownloadState]
+	Banner            *ui.Signal[*Banner]
+	Notice            *ui.Signal[*Notice]
+	ThumbnailState    *ui.Signal[ThumbnailStatus]
+	ThumbnailRevision *ui.Signal[uint64]
+	PendingHostKey    *ui.Signal[*HostKeyRequest]
+	CanBack           *ui.Signal[bool]
+	CanForward        *ui.Signal[bool]
+	RetryAvailable    *ui.Signal[bool]
+	Dropped           *ui.Signal[bool]
 
 	// Session state, owned by the UI thread.
-	gen            uint64
-	connCtx        context.Context
-	connCancel     context.CancelFunc
-	sessionFS      remote.FS
-	sessionCloser  io.Closer
-	activeProfile  *config.Connection
-	activeCreds    sessionCreds
-	retryProfile   *config.Connection
-	retryCreds     sessionCreds
-	retryResume    string
-	downloadCancel context.CancelFunc
-	downloadID     uint64
-	noticeSeq      uint64
+	gen             uint64
+	connCtx         context.Context
+	connCancel      context.CancelFunc
+	sessionFS       remote.FS
+	sessionCloser   io.Closer
+	activeProfile   *config.Connection
+	activeCreds     sessionCreds
+	retryProfile    *config.Connection
+	retryCreds      sessionCreds
+	retryResume     string
+	downloadCancel  context.CancelFunc
+	downloadID      uint64
+	noticeSeq       uint64
+	sessionKeyBytes []byte
+	sessionKeyType  string
+
+	// Optional thumbnail helper state (owned by the UI thread).
+	thumbProvider   thumbhelper.Provider
+	thumbSettings   thumbhelper.Settings
+	thumbSession    thumbhelper.Session
+	thumbStatus     ThumbnailStatus
+	thumbEpoch      uint64
+	thumbActive     bool
+	thumbStarting   bool
+	thumbVisible    map[uint64]*thumbVisibleRow
+	thumbJobs       map[thumbCacheKey]*thumbJob
+	thumbCache      map[thumbCacheKey]*thumbCached
+	thumbFailed     map[thumbCacheKey]uint64
+	thumbCacheBytes int64
+	thumbUseSeq     uint64
+	thumbNextView   uint64
+	thumbRunning    int
+	thumbRevision   uint64
 
 	// Browser windows and tabs. windows holds every open browser window in
 	// creation order. All browser windows are peers; the first one exists so
@@ -328,41 +356,51 @@ func New(opts Options) (*App, error) {
 	}
 
 	a := &App{
-		logger:           opts.Logger,
-		cfgPath:          opts.ConfigPath,
-		knownHostsPath:   opts.KnownHostsPath,
-		dialTimeout:      opts.DialTimeout,
-		cfg:              cfg,
-		secrets:          opts.Secrets,
-		connector:        opts.Connector,
-		stream:           svc,
-		Profiles:         ui.NewSignalFunc(profiles, slices.Equal),
-		LastConnectionID: ui.NewSignal(cfg.LastConnectionID),
-		Phase:            ui.NewSignal(PhaseDisconnected),
-		ActiveProfile:    ui.NewSignal[*config.Connection](nil),
-		HomePath:         ui.NewSignal(""),
-		QuickAccessPaths: ui.NewSignalFunc([]string{}, slices.Equal),
-		CurrentPath:      ui.NewSignal(""),
-		Entries:          ui.NewSignalFunc([]remote.Entry{}, slices.Equal),
-		NavPhase:         ui.NewSignal(NavIdle),
-		NavError:         ui.NewSignal(""),
-		ShowHidden:       ui.NewSignal(cfg.ShowHidden),
-		TableLayout:      ui.NewSignalFunc(layout, ui.TableLayout.Equal),
-		Selected:         ui.NewSet[string](),
-		Download:         ui.NewSignal[*DownloadState](nil),
-		Banner:           ui.NewSignal[*Banner](nil),
-		Notice:           ui.NewSignal[*Notice](nil),
-		PendingHostKey:   ui.NewSignal[*HostKeyRequest](nil),
-		CanBack:          ui.NewSignal(false),
-		CanForward:       ui.NewSignal(false),
-		RetryAvailable:   ui.NewSignal(false),
-		Dropped:          ui.NewSignal(false),
+		logger:            opts.Logger,
+		cfgPath:           opts.ConfigPath,
+		knownHostsPath:    opts.KnownHostsPath,
+		dialTimeout:       opts.DialTimeout,
+		cfg:               cfg,
+		secrets:           opts.Secrets,
+		connector:         opts.Connector,
+		stream:            svc,
+		Profiles:          ui.NewSignalFunc(profiles, slices.Equal),
+		LastConnectionID:  ui.NewSignal(cfg.LastConnectionID),
+		Phase:             ui.NewSignal(PhaseDisconnected),
+		ActiveProfile:     ui.NewSignal[*config.Connection](nil),
+		HomePath:          ui.NewSignal(""),
+		QuickAccessPaths:  ui.NewSignalFunc([]string{}, slices.Equal),
+		CurrentPath:       ui.NewSignal(""),
+		Entries:           ui.NewSignalFunc([]remote.Entry{}, slices.Equal),
+		NavPhase:          ui.NewSignal(NavIdle),
+		NavError:          ui.NewSignal(""),
+		ShowHidden:        ui.NewSignal(cfg.ShowHidden),
+		TableLayout:       ui.NewSignalFunc(layout, ui.TableLayout.Equal),
+		Selected:          ui.NewSet[string](),
+		Download:          ui.NewSignal[*DownloadState](nil),
+		Banner:            ui.NewSignal[*Banner](nil),
+		Notice:            ui.NewSignal[*Notice](nil),
+		ThumbnailState:    ui.NewSignal(ThumbnailStatus{}),
+		ThumbnailRevision: ui.NewSignal(uint64(0)),
+		PendingHostKey:    ui.NewSignal[*HostKeyRequest](nil),
+		CanBack:           ui.NewSignal(false),
+		CanForward:        ui.NewSignal(false),
+		RetryAvailable:    ui.NewSignal(false),
+		Dropped:           ui.NewSignal(false),
 	}
 	a.viewers = make(map[string]*Viewer)
 	a.viewerByPath = make(map[string]*Viewer)
 	a.previewPending = make(map[string]*previewProbe)
 	a.previewBatches = make(map[*previewBatch]struct{})
 	a.previewSlots = make(chan struct{}, previewTaskSlots)
+	a.thumbProvider = opts.Thumbnails
+	thumbSettings, thumbErr := thumbnailSettingsFromConfig(cfg.Thumbnail, opts.ThumbnailSettings)
+	if thumbErr != nil {
+		thumbSettings = thumbhelper.DefaultSettings()
+		a.logf("thumbnail settings invalid, using defaults: %v", thumbErr)
+	}
+	a.thumbSettings = thumbSettings
+	a.initThumbnails()
 	// Before the first connection, show the last used saved profile's pins so
 	// they are discoverable (the sidebar keeps them disabled until connected).
 	if id := cfg.LastConnectionID; id != "" {
@@ -596,6 +634,7 @@ func (a *App) Shutdown() {
 			}
 		}
 		a.cancelAllPreviewWork()
+		a.shutdownThumbnailRuntime()
 		a.closeAllViewers()
 		if a.downloadCancel != nil {
 			a.downloadCancel()

@@ -1,0 +1,696 @@
+//! Single-writer stdio event loop, credit-controlled output queue and the
+//! two-worker bounded thumbnail pool.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::cache::{cache_key, Cache, CacheConfig, CACHE_SPEC_VERSION};
+use crate::image::{process_image, Thumbnail};
+use crate::protocol::{
+    decode_client_frame, encode_error_payload, write_frame, ClientMessage, Frame, FrameType, Hello,
+    HelloAck, Status, ThumbDataInfo, ALL_CAPABILITIES, MAX_CREDIT, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES,
+    MIN_MAX_SIDE, THUMB_DATA_HEADER_LEN, THUMB_FLAG_CACHE_HIT,
+};
+use crate::source::{current_effective_uid, open_source, validate_path_bytes};
+use crate::{BUILD_ID, HELPER_VERSION};
+
+const WORKER_COUNT: usize = 2;
+const MAX_QUEUE: usize = 16;
+const MAX_ACTIVE_REQUESTS: usize = 128;
+const RECV_TICK: Duration = Duration::from_millis(500);
+
+pub struct EngineConfig {
+    pub binary_sha256: [u8; 32],
+    /// Test-only override for the cache base directory. `None` uses
+    /// `${XDG_CACHE_HOME:-$HOME/.cache}` as required in production.
+    pub cache_base_override: Option<PathBuf>,
+}
+
+struct Job {
+    rid: u32,
+    request: crate::protocol::ThumbRequest,
+    cancel: Arc<AtomicBool>,
+    hello: Arc<Hello>,
+    cache: Arc<Cache>,
+}
+
+#[derive(Debug)]
+enum Outcome {
+    Thumb(Thumbnail, bool),
+    Error(Status),
+}
+
+enum Event {
+    Frame(Frame),
+    Eof,
+    InputError(String),
+    WorkerDone {
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        outcome: Outcome,
+    },
+}
+
+struct PoolShared {
+    queue: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+    stop: AtomicBool,
+    tx: mpsc::Sender<Event>,
+}
+
+struct WorkerPool {
+    shared: Arc<PoolShared>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    fn new(tx: mpsc::Sender<Event>) -> Self {
+        let shared = Arc::new(PoolShared {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            tx,
+        });
+        let mut handles = Vec::with_capacity(WORKER_COUNT);
+        for index in 0..WORKER_COUNT {
+            let shared = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name(format!("lfl-thumb-worker-{index}"))
+                .spawn(move || worker_loop(shared))
+                .expect("spawn thumbnail worker");
+            handles.push(handle);
+        }
+        Self { shared, handles }
+    }
+
+    fn try_submit(&self, job: Job) -> bool {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= MAX_QUEUE {
+            return false;
+        }
+        queue.push_back(job);
+        self.shared.ready.notify_one();
+        true
+    }
+
+    fn cancel_queued(&self, rid: u32) -> bool {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(position) = queue.iter().position(|job| job.rid == rid) {
+            queue.remove(position);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn shutdown(self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.ready.notify_all();
+        for handle in self.handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(shared: Arc<PoolShared>) {
+    loop {
+        let job = {
+            let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if shared.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(job) = queue.pop_front() {
+                    break job;
+                }
+                queue = shared.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if job.cancel.load(Ordering::SeqCst) {
+            let _ = shared.tx.send(Event::WorkerDone {
+                rid: job.rid,
+                cancel: Arc::clone(&job.cancel),
+                outcome: Outcome::Error(Status::Canceled),
+            });
+            continue;
+        }
+        let outcome = process_job(&job);
+        let _ = shared.tx.send(Event::WorkerDone {
+            rid: job.rid,
+            cancel: Arc::clone(&job.cancel),
+            outcome,
+        });
+    }
+}
+
+fn process_job(job: &Job) -> Outcome {
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(job.hello.request_timeout_ms as u64))
+        .unwrap_or_else(Instant::now);
+    let mut check = || -> Result<(), Status> {
+        if job.cancel.load(Ordering::SeqCst) {
+            return Err(Status::Canceled);
+        }
+        if Instant::now() >= deadline {
+            return Err(Status::Timeout);
+        }
+        Ok(())
+    };
+    if let Err(status) = check() {
+        return Outcome::Error(status);
+    }
+    let Some(path) = validate_path_bytes(&job.request.path_bytes) else {
+        return Outcome::Error(Status::InvalidRequest);
+    };
+    if !(MIN_MAX_SIDE..=MAX_MAX_SIDE).contains(&job.request.max_side) {
+        return Outcome::Error(Status::InvalidRequest);
+    }
+    let mut opened = match open_source(path, job.request.source_size, job.request.source_mtime_secs)
+    {
+        Ok(opened) => opened,
+        Err(status) => return Outcome::Error(status),
+    };
+    if let Err(status) = check() {
+        return Outcome::Error(status);
+    }
+    if opened.size() > job.hello.source_max_bytes {
+        return Outcome::Error(Status::TooLarge);
+    }
+    let identity = opened.identity;
+    let key = cache_key(
+        CACHE_SPEC_VERSION,
+        job.request.max_side,
+        job.hello.jpeg_quality,
+        &job.request.path_bytes,
+        &identity,
+    );
+
+    if let Some(cached) = job.cache.lookup(&key, &identity) {
+        if let Err(status) = check() {
+            return Outcome::Error(status);
+        }
+        if !opened.is_unchanged() {
+            return Outcome::Error(Status::SourceChanged);
+        }
+        if let Err(status) = check() {
+            return Outcome::Error(status);
+        }
+        return Outcome::Thumb(
+            Thumbnail {
+                format: cached.format,
+                width: cached.width,
+                height: cached.height,
+                data: cached.data,
+                sha256: cached.sha256,
+            },
+            true,
+        );
+    }
+
+    if let Err(status) = check() {
+        return Outcome::Error(status);
+    }
+    let data = match opened.read_bounded(job.hello.source_max_bytes, &mut check) {
+        Ok(data) => data,
+        Err(status) => return Outcome::Error(status),
+    };
+    if let Err(status) = check() {
+        return Outcome::Error(status);
+    }
+    if !opened.is_unchanged() {
+        return Outcome::Error(Status::SourceChanged);
+    }
+    if let Err(status) = check() {
+        return Outcome::Error(status);
+    }
+    let thumb_result = process_image(
+        &data,
+        job.request.max_side,
+        job.hello.jpeg_quality,
+        job.hello.source_max_pixels,
+        &mut check,
+    );
+    drop(data);
+    let thumb = match thumb_result {
+        Ok(thumb) => thumb,
+        Err(status) => return Outcome::Error(status),
+    };
+    if !opened.is_unchanged() {
+        return Outcome::Error(Status::SourceChanged);
+    }
+    if let Err(status) = check() {
+        return Outcome::Error(status);
+    }
+    // Store only after the source identity was re-verified after decode and
+    // encoding. Store failures never fail the request.
+    job.cache.store(
+        &key,
+        &identity,
+        thumb.format,
+        thumb.width,
+        thumb.height,
+        &thumb.data,
+    );
+    if let Err(status) = check() {
+        return Outcome::Error(status);
+    }
+    if !opened.is_unchanged() {
+        // Never return an old thumbnail after the source changed during the
+        // final cache write window.
+        job.cache.invalidate(&key);
+        return Outcome::Error(Status::SourceChanged);
+    }
+    Outcome::Thumb(thumb, false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Pending,
+    Sending,
+}
+
+struct ActiveRequest {
+    cancel: Arc<AtomicBool>,
+    phase: Phase,
+}
+
+struct PreparedResult {
+    info: ThumbDataInfo,
+    data: Vec<u8>,
+    offset: usize,
+    next_seq: u32,
+}
+
+impl PreparedResult {
+    fn success(thumb: Thumbnail, cache_hit: bool) -> Self {
+        let info = ThumbDataInfo {
+            status: Status::Ok,
+            format: thumb.format,
+            width: thumb.width,
+            height: thumb.height,
+            flags: if cache_hit { THUMB_FLAG_CACHE_HIT } else { 0 },
+            total_len: thumb.data.len() as u32,
+            offset: 0,
+            sha256: thumb.sha256,
+        };
+        Self {
+            info,
+            data: thumb.data,
+            offset: 0,
+            next_seq: 0,
+        }
+    }
+
+    fn error(status: Status) -> Self {
+        Self {
+            info: ThumbDataInfo::error(status).expect("error status is not ok"),
+            data: Vec::new(),
+            offset: 0,
+            next_seq: 0,
+        }
+    }
+}
+
+struct Connection<W: Write> {
+    writer: W,
+    binary_sha256: [u8; 32],
+    cache_base_override: Option<PathBuf>,
+    hello: Option<Arc<Hello>>,
+    cache: Option<Arc<Cache>>,
+    outstanding_credit: u64,
+    active: HashMap<u32, ActiveRequest>,
+    prepared: HashMap<u32, PreparedResult>,
+    ready_order: VecDeque<u32>,
+    pool: WorkerPool,
+}
+
+impl<W: Write> Connection<W> {
+    fn new(
+        writer: W,
+        binary_sha256: [u8; 32],
+        cache_base_override: Option<PathBuf>,
+        tx: mpsc::Sender<Event>,
+    ) -> Self {
+        Self {
+            writer,
+            binary_sha256,
+            cache_base_override,
+            hello: None,
+            cache: None,
+            outstanding_credit: 0,
+            active: HashMap::new(),
+            prepared: HashMap::new(),
+            ready_order: VecDeque::new(),
+            pool: WorkerPool::new(tx),
+        }
+    }
+
+    fn send_frame(
+        &mut self,
+        typ: FrameType,
+        rid: u32,
+        seq: u32,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        write_frame(&mut self.writer, typ, rid, seq, payload)
+            .map_err(|e| format!("stdout write failed: {e}"))?;
+        self.writer
+            .flush()
+            .map_err(|e| format!("stdout flush failed: {e}"))
+    }
+
+    fn send_error_frame_best_effort(&mut self, message: &str) {
+        let payload = encode_error_payload(1, message);
+        let _ = write_frame(&mut self.writer, FrameType::Error, 0, 0, &payload);
+        let _ = self.writer.flush();
+    }
+
+    fn flush_outputs(&mut self) -> Result<(), String> {
+        loop {
+            let Some(&rid) = self.ready_order.front() else {
+                break;
+            };
+            let Some(prep) = self.prepared.get(&rid) else {
+                self.ready_order.pop_front();
+                continue;
+            };
+            let remaining = prep.data.len().saturating_sub(prep.offset);
+            let max_chunk = MAX_PAYLOAD_BYTES - THUMB_DATA_HEADER_LEN;
+            let chunk_len = if prep.info.status == Status::Ok {
+                remaining.min(max_chunk)
+            } else {
+                0
+            };
+            let payload_len = THUMB_DATA_HEADER_LEN + chunk_len;
+            if payload_len as u64 > self.outstanding_credit {
+                break;
+            }
+            let seq = prep.next_seq;
+            let mut info = prep.info;
+            info.offset = prep.offset as u32;
+            let mut payload = Vec::with_capacity(payload_len);
+            payload.extend_from_slice(&info.encode());
+            if chunk_len > 0 {
+                payload.extend_from_slice(&prep.data[prep.offset..prep.offset + chunk_len]);
+            }
+            debug_assert_eq!(payload.len(), payload_len);
+            self.send_frame(FrameType::ThumbData, rid, seq, &payload)?;
+            self.outstanding_credit -= payload_len as u64;
+
+            let finished = {
+                let prep = self.prepared.get_mut(&rid).expect("prepared still present");
+                prep.offset += chunk_len;
+                prep.next_seq = prep.next_seq.wrapping_add(1);
+                prep.info.status != Status::Ok || prep.offset >= prep.data.len()
+            };
+            if finished {
+                self.ready_order.pop_front();
+                self.prepared.remove(&rid);
+                self.active.remove(&rid);
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue_error(&mut self, rid: u32, status: Status) -> Result<(), String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active.insert(
+            rid,
+            ActiveRequest {
+                cancel,
+                phase: Phase::Sending,
+            },
+        );
+        self.prepared.insert(rid, PreparedResult::error(status));
+        self.ready_order.push_back(rid);
+        self.flush_outputs()
+    }
+
+    fn handle_message(&mut self, rid: u32, message: ClientMessage) -> Result<bool, String> {
+        if !matches!(message, ClientMessage::Hello(_)) && self.hello.is_none() {
+            return Err("first client frame must be Hello".into());
+        }
+        match message {
+            ClientMessage::Hello(hello) => {
+                if self.hello.is_some() {
+                    return Err("duplicate Hello frame".into());
+                }
+                let config = CacheConfig {
+                    max_bytes: hello.cache_max_bytes,
+                    ttl_secs: hello.cache_ttl_secs,
+                };
+                let cache = if let Some(base) = self.cache_base_override.clone() {
+                    Cache::open_at(base, config)
+                } else {
+                    Cache::from_env(config)
+                };
+                let cache = Arc::new(cache);
+                let stats = cache.stats();
+                let ack = HelloAck {
+                    protocol: crate::protocol::PROTOCOL_VERSION,
+                    capabilities: ALL_CAPABILITIES,
+                    uid: current_effective_uid(),
+                    cache_enabled: stats.enabled,
+                    cache_safe: stats.safe,
+                    binary_sha256: self.binary_sha256,
+                    version: HELPER_VERSION.to_owned(),
+                    build_id: BUILD_ID.to_owned(),
+                };
+                let payload = ack
+                    .encode()
+                    .map_err(|_| "failed to encode HelloAck".to_owned())?;
+                self.cache = Some(cache);
+                self.hello = Some(Arc::new(hello));
+                self.send_frame(FrameType::HelloAck, 0, 0, &payload)?;
+                Ok(false)
+            }
+            ClientMessage::Credit(bytes) => {
+                let new_credit = self
+                    .outstanding_credit
+                    .checked_add(u64::from(bytes))
+                    .ok_or_else(|| "outstanding credit overflow".to_owned())?;
+                if new_credit > u64::from(MAX_CREDIT) {
+                    return Err(format!(
+                        "Credit would raise outstanding credit to {new_credit}, above {MAX_CREDIT}"
+                    ));
+                }
+                self.outstanding_credit = new_credit;
+                self.flush_outputs()?;
+                Ok(false)
+            }
+            ClientMessage::ThumbRequest(request) => {
+                if self.active.contains_key(&rid) {
+                    return Err(format!("duplicate active request id {rid}"));
+                }
+                if self.active.len() >= MAX_ACTIVE_REQUESTS {
+                    return Err(format!(
+                        "too many active requests (> {MAX_ACTIVE_REQUESTS})"
+                    ));
+                }
+                let valid_path = validate_path_bytes(&request.path_bytes).is_some();
+                let valid_side = (MIN_MAX_SIDE..=MAX_MAX_SIDE).contains(&request.max_side);
+                if !valid_path || !valid_side {
+                    self.enqueue_error(rid, Status::InvalidRequest)?;
+                    return Ok(false);
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                let job = Job {
+                    rid,
+                    request,
+                    cancel: Arc::clone(&cancel),
+                    hello: Arc::clone(self.hello.as_ref().expect("handshaken")),
+                    cache: Arc::clone(self.cache.as_ref().expect("cache exists after Hello")),
+                };
+                if self.pool.try_submit(job) {
+                    self.active.insert(
+                        rid,
+                        ActiveRequest {
+                            cancel,
+                            phase: Phase::Pending,
+                        },
+                    );
+                } else {
+                    self.enqueue_error(rid, Status::Busy)?;
+                }
+                Ok(false)
+            }
+            ClientMessage::Cancel => {
+                if let Some(state) = self.active.get(&rid) {
+                    state.cancel.store(true, Ordering::SeqCst);
+                    if self.prepared.remove(&rid).is_some() {
+                        self.ready_order.retain(|queued| *queued != rid);
+                        self.active.remove(&rid);
+                    } else if self.pool.cancel_queued(rid) {
+                        self.active.remove(&rid);
+                    }
+                    // A running job keeps its active entry until WorkerDone;
+                    // the cancellation flag suppresses its result.
+                }
+                Ok(false)
+            }
+            ClientMessage::CacheQuery => {
+                if self.active.contains_key(&rid) {
+                    return Err(format!(
+                        "CacheQuery request id {rid} is an active thumbnail request"
+                    ));
+                }
+                let stats = self.cache.as_ref().expect("handshaken").stats();
+                self.send_frame(FrameType::CacheStats, rid, 0, &stats.encode())?;
+                Ok(false)
+            }
+            ClientMessage::CacheClear => {
+                if self.active.contains_key(&rid) {
+                    return Err(format!(
+                        "CacheClear request id {rid} is an active thumbnail request"
+                    ));
+                }
+                let (bytes, entries) = self.cache.as_ref().expect("handshaken").clear();
+                let payload = crate::protocol::encode_cache_cleared(bytes, entries);
+                self.send_frame(FrameType::CacheCleared, rid, 0, &payload)?;
+                Ok(false)
+            }
+            ClientMessage::Ping(nonce) => {
+                self.send_frame(FrameType::Pong, 0, 0, &nonce)?;
+                Ok(false)
+            }
+            ClientMessage::Shutdown => Ok(true),
+        }
+    }
+
+    fn on_worker_done(
+        &mut self,
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        outcome: Outcome,
+    ) -> Result<(), String> {
+        let Some(state) = self.active.get(&rid) else {
+            return Ok(());
+        };
+        if state.cancel.load(Ordering::SeqCst)
+            || cancel.load(Ordering::SeqCst)
+            || matches!(outcome, Outcome::Error(Status::Canceled))
+        {
+            self.active.remove(&rid);
+            return Ok(());
+        }
+        let prepared = match outcome {
+            Outcome::Thumb(thumb, hit) => PreparedResult::success(thumb, hit),
+            Outcome::Error(status) => PreparedResult::error(status),
+        };
+        if let Some(state) = self.active.get_mut(&rid) {
+            state.phase = Phase::Sending;
+        }
+        self.prepared.insert(rid, prepared);
+        self.ready_order.push_back(rid);
+        self.flush_outputs()
+    }
+
+    fn cancel_all_and_shutdown(self) {
+        for state in self.active.values() {
+            state.cancel.store(true, Ordering::SeqCst);
+        }
+        self.pool.shutdown();
+    }
+}
+
+/// Run the stdio protocol over arbitrary reader/writer streams and return the
+/// process exit code (0 clean EOF/Shutdown, non-zero fatal protocol/IO error).
+pub fn run<R: Read + Send + 'static, W: Write>(
+    mut reader: R,
+    writer: W,
+    config: EngineConfig,
+) -> i32 {
+    let (tx, rx) = mpsc::channel::<Event>();
+    let reader_tx = tx.clone();
+    let _reader_handle = thread::Builder::new()
+        .name("lfl-thumb-stdin".into())
+        .spawn(move || loop {
+            match crate::protocol::read_frame(&mut reader) {
+                Ok(Some(frame)) => {
+                    if reader_tx.send(Event::Frame(frame)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = reader_tx.send(Event::Eof);
+                    break;
+                }
+                Err(err) => {
+                    let _ = reader_tx.send(Event::InputError(err.to_string()));
+                    break;
+                }
+            }
+        })
+        .expect("spawn stdin reader");
+
+    let mut conn = Connection::new(writer, config.binary_sha256, config.cache_base_override, tx);
+    let mut exit_code = 0i32;
+    loop {
+        let event = match rx.recv_timeout(RECV_TICK) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(cache) = conn.cache.as_ref() {
+                    cache.maintenance_tick();
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        match event {
+            Event::Frame(frame) => {
+                let rid = frame.request_id;
+                match decode_client_frame(frame) {
+                    Ok(message) => match conn.handle_message(rid, message) {
+                        Ok(true) => break,
+                        Ok(false) => {
+                            if let Some(cache) = conn.cache.as_ref() {
+                                cache.maintenance_tick();
+                            }
+                        }
+                        Err(message) => {
+                            eprintln!("lfl-thumb-helper: protocol error: {message}");
+                            conn.send_error_frame_best_effort(&message);
+                            exit_code = 2;
+                            break;
+                        }
+                    },
+                    Err(err) => {
+                        let message = err.to_string();
+                        eprintln!("lfl-thumb-helper: protocol error: {message}");
+                        conn.send_error_frame_best_effort(&message);
+                        exit_code = 2;
+                        break;
+                    }
+                }
+            }
+            Event::WorkerDone {
+                rid,
+                cancel,
+                outcome,
+            } => {
+                if let Err(message) = conn.on_worker_done(rid, cancel, outcome) {
+                    eprintln!("lfl-thumb-helper: fatal: {message}");
+                    exit_code = 3;
+                    break;
+                }
+            }
+            Event::Eof => break,
+            Event::InputError(message) => {
+                eprintln!("lfl-thumb-helper: protocol error: {message}");
+                conn.send_error_frame_best_effort(&message);
+                exit_code = 2;
+                break;
+            }
+        }
+    }
+    conn.cancel_all_and_shutdown();
+    exit_code
+}

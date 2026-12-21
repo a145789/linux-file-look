@@ -1,0 +1,353 @@
+package thumbhelper
+
+import (
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// The release binaries and their SHA-256 manifest are embedded into the
+// Windows application. The helper is never downloaded at runtime.
+//
+//go:embed assets/manifest.json assets/lfl-thumb-helper-linux-amd64 assets/lfl-thumb-helper-linux-arm64
+var embeddedAssets embed.FS
+
+const (
+	DefaultMaxSide          = 128
+	DefaultSourceMaxBytes   = int64(32 << 20)
+	DefaultSourceMaxPixels  = int64(32_000_000)
+	DefaultTimeout          = 2 * time.Second
+	DefaultCacheMaxBytes    = int64(256 << 20)
+	DefaultCacheTTL         = 30 * 24 * time.Hour
+	DefaultJPEGQuality      = 82
+	DefaultClientCacheBytes = int64(8 << 20)
+	DefaultClientCacheItems = 192
+)
+
+// Settings bounds the automatic thumbnail pipeline. Defaults are stricter
+// than manual preview; values can be overridden in config.json.
+type Settings struct {
+	MaxSide         int
+	SourceMaxBytes  int64
+	SourceMaxPixels int64
+	Timeout         time.Duration
+	CacheMaxBytes   int64
+	CacheTTL        time.Duration
+	JPEGQuality     int
+}
+
+// DefaultSettings returns the automatic-thumbnail budget.
+func DefaultSettings() Settings {
+	return Settings{
+		MaxSide:         DefaultMaxSide,
+		SourceMaxBytes:  DefaultSourceMaxBytes,
+		SourceMaxPixels: DefaultSourceMaxPixels,
+		Timeout:         DefaultTimeout,
+		CacheMaxBytes:   DefaultCacheMaxBytes,
+		CacheTTL:        DefaultCacheTTL,
+		JPEGQuality:     DefaultJPEGQuality,
+	}
+}
+
+// Normalize fills zero fields with defaults and validates the ranges.
+func (s Settings) Normalize() (Settings, error) {
+	d := DefaultSettings()
+	if s.MaxSide == 0 {
+		s.MaxSide = d.MaxSide
+	}
+	if s.SourceMaxBytes == 0 {
+		s.SourceMaxBytes = d.SourceMaxBytes
+	}
+	if s.SourceMaxPixels == 0 {
+		s.SourceMaxPixels = d.SourceMaxPixels
+	}
+	if s.Timeout == 0 {
+		s.Timeout = d.Timeout
+	}
+	if s.CacheMaxBytes == 0 {
+		s.CacheMaxBytes = d.CacheMaxBytes
+	}
+	if s.CacheTTL == 0 {
+		s.CacheTTL = d.CacheTTL
+	}
+	if s.JPEGQuality == 0 {
+		s.JPEGQuality = d.JPEGQuality
+	}
+	if s.MaxSide < 96 || s.MaxSide > 128 {
+		return Settings{}, fmt.Errorf("thumbnail max_side %d outside 96..128", s.MaxSide)
+	}
+	if s.SourceMaxBytes < 1<<20 || s.SourceMaxBytes > 32<<20 {
+		return Settings{}, fmt.Errorf("thumbnail source_max_bytes %d outside 1..32 MiB", s.SourceMaxBytes)
+	}
+	if s.SourceMaxPixels < 1 || s.SourceMaxPixels > 32_000_000 {
+		return Settings{}, fmt.Errorf("thumbnail source_max_pixels %d outside 1..32000000", s.SourceMaxPixels)
+	}
+	if s.Timeout < 100*time.Millisecond || s.Timeout > 10*time.Second {
+		return Settings{}, fmt.Errorf("thumbnail timeout %s outside 100ms..10s", s.Timeout)
+	}
+	if s.CacheMaxBytes < 1<<20 || s.CacheMaxBytes > 4<<30 {
+		return Settings{}, fmt.Errorf("thumbnail cache_max_bytes %d outside 1 MiB..4 GiB", s.CacheMaxBytes)
+	}
+	if s.CacheTTL < time.Hour || s.CacheTTL > 365*24*time.Hour {
+		return Settings{}, fmt.Errorf("thumbnail cache_ttl %s outside 1h..365d", s.CacheTTL)
+	}
+	if s.JPEGQuality < 40 || s.JPEGQuality > 95 {
+		return Settings{}, fmt.Errorf("thumbnail jpeg_quality %d outside 40..95", s.JPEGQuality)
+	}
+	return s, nil
+}
+
+// Hello converts settings into the handshake payload.
+func (s Settings) Hello() (HelloPayload, error) {
+	n, err := s.Normalize()
+	if err != nil {
+		return HelloPayload{}, err
+	}
+	return HelloPayload{
+		Protocol:        uint16(ProtocolVersion),
+		MaxCredit:       MaxCredit,
+		CacheMaxBytes:   uint64(n.CacheMaxBytes),
+		CacheTTLSecs:    uint64(n.CacheTTL / time.Second),
+		SourceMaxBytes:  uint64(n.SourceMaxBytes),
+		SourceMaxPixels: uint64(n.SourceMaxPixels),
+		RequestTimeout:  uint32(n.Timeout / time.Millisecond),
+		MaxSide:         uint16(n.MaxSide),
+		JPEGQuality:     uint8(n.JPEGQuality),
+	}, nil
+}
+
+// ConnectConfig is the companion SSH session configuration. PinnedHostKey is
+// the server public key confirmed by the main SFTP connection; the helper
+// connection accepts exactly this key and never prompts.
+type ConnectConfig struct {
+	Host          string
+	Port          int
+	Username      string
+	AuthMethod    string
+	Password      string
+	KeyPath       string
+	KeyPassphrase string
+	Timeout       time.Duration
+	PinnedHostKey []byte
+	PinnedKeyType string
+	Settings      Settings
+}
+
+// Request asks the helper for one list-profile thumbnail.
+type Request struct {
+	Path        string
+	Size        uint64
+	ModTimeSecs int64
+}
+
+// Result is a small encoded thumbnail or a per-image failure status.
+type Result struct {
+	Status   Status
+	Format   uint8
+	Width    int
+	Height   int
+	CacheHit bool
+	Data     []byte
+}
+
+// Session is one running helper process on its own SSH connection.
+type Session interface {
+	Thumbnail(ctx context.Context, req Request) (Result, error)
+	CacheStats(ctx context.Context) (CacheStats, error)
+	ClearCache(ctx context.Context) (ClearResult, error)
+	Close() error
+}
+
+// Provider starts helper sessions and reports the embedded build identity.
+type Provider interface {
+	BuildID() string
+	Version() string
+	Available() bool
+	Start(ctx context.Context, cfg ConnectConfig) (Session, error)
+}
+
+// FatalError marks a protocol, timeout or transport failure that requires
+// closing the companion session. Per-image statuses are returned as Result
+// values with a nil error and do not disable the helper.
+type FatalError struct {
+	Err error
+}
+
+func (e *FatalError) Error() string {
+	if e == nil || e.Err == nil {
+		return "thumbnail helper session failed"
+	}
+	return "thumbnail helper session failed: " + e.Err.Error()
+}
+
+func (e *FatalError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsFatal reports whether err requires the caller to stop using the session.
+func IsFatal(err error) bool {
+	if err == nil {
+		return false
+	}
+	var fatal *FatalError
+	return errors.As(err, &fatal) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// ManifestTarget describes one architecture's embedded helper.
+type ManifestTarget struct {
+	File   string `json:"file"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// Manifest describes the embedded helper release.
+type Manifest struct {
+	Schema       int                       `json:"schema"`
+	Version      string                    `json:"version"`
+	BuildID      string                    `json:"build_id"`
+	Protocol     int                       `json:"protocol"`
+	Capabilities []string                  `json:"capabilities"`
+	Targets      map[string]ManifestTarget `json:"targets"`
+}
+
+// EmbeddedProvider starts the embedded static helper.
+type EmbeddedProvider struct {
+	manifest     Manifest
+	manifestErr  error
+	testBinaries map[string][]byte
+}
+
+// NewProvider reads and validates the embedded manifest.
+func NewProvider() *EmbeddedProvider {
+	p := &EmbeddedProvider{}
+	raw, err := embeddedAssets.ReadFile("assets/manifest.json")
+	if err != nil {
+		p.manifestErr = fmt.Errorf("read embedded thumbnail manifest: %w", err)
+		return p
+	}
+	if err := json.Unmarshal(raw, &p.manifest); err != nil {
+		p.manifestErr = fmt.Errorf("decode embedded thumbnail manifest: %w", err)
+		return p
+	}
+	if err := p.validateManifest(); err != nil {
+		p.manifestErr = err
+	}
+	return p
+}
+
+func (p *EmbeddedProvider) validateManifest() error {
+	m := p.manifest
+	if m.Schema != 1 || m.Protocol != int(ProtocolVersion) || m.Version == "" || m.BuildID == "" {
+		return errors.New("embedded thumbnail manifest has invalid identity")
+	}
+	caps := make(map[string]bool, len(m.Capabilities))
+	for _, c := range m.Capabilities {
+		caps[c] = true
+	}
+	for _, want := range []string{"jpeg", "png", "cache", "cancel"} {
+		if !caps[want] {
+			return fmt.Errorf("embedded thumbnail manifest lacks capability %q", want)
+		}
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		t, ok := m.Targets[arch]
+		if !ok {
+			return fmt.Errorf("embedded thumbnail manifest lacks %s target", arch)
+		}
+		data, err := embeddedAssets.ReadFile("assets/" + t.File)
+		if err != nil {
+			return fmt.Errorf("read embedded helper for %s: %w", arch, err)
+		}
+		if int64(len(data)) != t.Size || t.Size <= 0 {
+			return fmt.Errorf("embedded helper for %s has size %d, manifest says %d", arch, len(data), t.Size)
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != t.SHA256 {
+			return fmt.Errorf("embedded helper for %s digest does not match manifest", arch)
+		}
+	}
+	return nil
+}
+
+// BuildID implements Provider.
+func (p *EmbeddedProvider) BuildID() string {
+	if p == nil || p.manifestErr != nil {
+		return ""
+	}
+	return p.manifest.BuildID
+}
+
+// Version implements Provider.
+func (p *EmbeddedProvider) Version() string {
+	if p == nil || p.manifestErr != nil {
+		return ""
+	}
+	return p.manifest.Version
+}
+
+// Available implements Provider.
+func (p *EmbeddedProvider) Available() bool {
+	return p != nil && p.manifestErr == nil
+}
+
+// Manifest returns a copy of the embedded manifest for diagnostics and tests.
+func (p *EmbeddedProvider) Manifest() (Manifest, error) {
+	if p == nil {
+		return Manifest{}, errors.New("nil embedded provider")
+	}
+	if p.manifestErr != nil {
+		return Manifest{}, p.manifestErr
+	}
+	out := p.manifest
+	out.Capabilities = append([]string(nil), p.manifest.Capabilities...)
+	out.Targets = make(map[string]ManifestTarget, len(p.manifest.Targets))
+	for k, v := range p.manifest.Targets {
+		out.Targets[k] = v
+	}
+	return out, nil
+}
+
+func (p *EmbeddedProvider) binaryForArch(arch string) ([]byte, ManifestTarget, error) {
+	if p == nil || p.manifestErr != nil {
+		if p != nil && p.manifestErr != nil {
+			return nil, ManifestTarget{}, p.manifestErr
+		}
+		return nil, ManifestTarget{}, errors.New("thumbnail helper is unavailable")
+	}
+	t, ok := p.manifest.Targets[arch]
+	if !ok {
+		return nil, ManifestTarget{}, fmt.Errorf("thumbnail helper does not support architecture %q", arch)
+	}
+	if p.testBinaries != nil {
+		data, ok := p.testBinaries[arch]
+		if !ok {
+			return nil, ManifestTarget{}, fmt.Errorf("no test helper for architecture %q", arch)
+		}
+		return data, t, nil
+	}
+	data, err := embeddedAssets.ReadFile("assets/" + t.File)
+	if err != nil {
+		return nil, ManifestTarget{}, err
+	}
+	return data, t, nil
+}
+
+// TargetArch maps uname -m output to the manifest target name.
+func TargetArch(machine string) (string, bool) {
+	switch machine {
+	case "x86_64", "amd64":
+		return "amd64", true
+	case "aarch64", "arm64":
+		return "arm64", true
+	default:
+		return "", false
+	}
+}

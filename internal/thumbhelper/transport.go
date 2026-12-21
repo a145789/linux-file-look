@@ -1,0 +1,571 @@
+package thumbhelper
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+)
+
+var (
+	safeRemotePath = regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`)
+	safeSessionDir = regexp.MustCompile(`^s-[0-9a-f]{32}$`)
+	safeArch       = regexp.MustCompile(`^[a-z0-9_]+$`)
+)
+
+// Start deploys the embedded helper for the remote machine's architecture,
+// verifies the readback, executes it with fixed arguments and completes the
+// protocol handshake on a companion SSH connection pinned to cfg.PinnedHostKey.
+func (p *EmbeddedProvider) Start(ctx context.Context, cfg ConnectConfig) (Session, error) {
+	if p == nil || p.manifestErr != nil {
+		if p != nil && p.manifestErr != nil {
+			return nil, p.manifestErr
+		}
+		return nil, errors.New("thumbnail helper is unavailable")
+	}
+	settings, err := cfg.Settings.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Username == "" || strings.EqualFold(strings.TrimSpace(cfg.Username), "root") {
+		return nil, errors.New("thumbnail helper refuses the root account")
+	}
+	if len(cfg.PinnedHostKey) == 0 || cfg.PinnedKeyType == "" {
+		return nil, errors.New("main connection did not provide a pinned server host key")
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 15 * time.Second
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	startCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+
+	sshClient, err := dialPinnedSSH(startCtx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	// Until the session takes ownership, canceling the start context closes
+	// the companion transport so a blocked setup call cannot hang forever.
+	stopSetupWatch := context.AfterFunc(startCtx, func() { _ = sshClient.Close() })
+	setupOK := false
+	defer func() {
+		if !setupOK {
+			stopSetupWatch()
+			_ = sshClient.Close()
+		}
+	}()
+
+	arch, err := probeArchitecture(startCtx, sshClient)
+	if err != nil {
+		return nil, err
+	}
+	binary, target, err := p.binaryForArch(arch)
+	if err != nil {
+		return nil, err
+	}
+	sf, err := sftp.NewClient(sshClient)
+	if err != nil {
+		return nil, fmt.Errorf("start companion SFTP: %w", err)
+	}
+	sftpOwned := true
+	defer func() {
+		if sftpOwned {
+			_ = sf.Close()
+		}
+	}()
+
+	home, err := sf.RealPath(".")
+	if err != nil {
+		return nil, fmt.Errorf("resolve remote home: %w", err)
+	}
+	home = path.Clean(home)
+	if !validSafeRemotePath(home) {
+		return nil, fmt.Errorf("remote home path contains unsupported characters")
+	}
+	if err := ensureManagedDirs(sf, home); err != nil {
+		return nil, err
+	}
+	sessionName, err := randomSessionName()
+	if err != nil {
+		return nil, err
+	}
+	sessionDir := path.Join(home, ".cache/linux-file-look/runtime", sessionName)
+	binaryPath := path.Join(sessionDir, "lfl-thumb-helper")
+	install := installRecord{sf: sf, binaryPath: binaryPath, sessionDir: sessionDir}
+
+	if err := sf.Mkdir(sessionDir); err != nil {
+		return nil, fmt.Errorf("create private helper session directory: %w", err)
+	}
+	installed := true
+	defer func() {
+		if !setupOK && installed {
+			install.cleanup()
+		}
+	}()
+	if err := sf.Chmod(sessionDir, 0o700); err != nil {
+		return nil, fmt.Errorf("secure helper session directory: %w", err)
+	}
+	if err := verifyPrivateDir(sf, sessionDir); err != nil {
+		return nil, err
+	}
+	if err := uploadExclusive(sf, binaryPath, binary, 0o700); err != nil {
+		return nil, err
+	}
+	if err := verifyReadback(sf, binaryPath, binary, target); err != nil {
+		return nil, err
+	}
+
+	process, err := sshClient.NewSession()
+	if err != nil {
+		return nil, fmt.Errorf("open helper exec channel: %w", err)
+	}
+	stdin, err := process.StdinPipe()
+	if err != nil {
+		_ = process.Close()
+		return nil, fmt.Errorf("helper stdin: %w", err)
+	}
+	stdout, err := process.StdoutPipe()
+	if err != nil {
+		_ = process.Close()
+		return nil, fmt.Errorf("helper stdout: %w", err)
+	}
+	stderr, err := process.StderrPipe()
+	if err != nil {
+		_ = process.Close()
+		return nil, fmt.Errorf("helper stderr: %w", err)
+	}
+	stderrTail := &tailBuffer{max: 2048}
+	go func() { _, _ = io.Copy(stderrTail, stderr) }()
+
+	// binaryPath is limited to [A-Za-z0-9._/-] and the arguments are fixed;
+	// no remote path from the user's listing or any user input is included.
+	command := "exec " + binaryPath + " --stdio"
+	if err := process.Start(command); err != nil {
+		_ = process.Close()
+		return nil, fmt.Errorf("start helper: %w", err)
+	}
+	proto, err := newStdioSession(startCtx, stdin, stdout, p.manifest, settings, target.SHA256)
+	if err != nil {
+		_ = stdin.Close()
+		_ = process.Close()
+		_ = process.Wait()
+		msg := strings.TrimSpace(stderrTail.String())
+		if msg != "" {
+			return nil, fmt.Errorf("%w (helper stderr: %s)", err, msg)
+		}
+		return nil, err
+	}
+
+	if !stopSetupWatch() {
+		_ = stdin.Close()
+		_ = process.Close()
+		_ = process.Wait()
+		if ctxErr := startCtx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, context.Canceled
+	}
+	setupOK = true
+	sftpOwned = false
+	return &embeddedSession{
+		stdio:      proto,
+		ssh:        sshClient,
+		sftp:       sf,
+		process:    process,
+		stdin:      stdin,
+		stderrTail: stderrTail,
+		install:    install,
+	}, nil
+}
+
+type installRecord struct {
+	sf         *sftp.Client
+	binaryPath string
+	sessionDir string
+}
+
+func (r installRecord) cleanup() {
+	if r.sf == nil {
+		return
+	}
+	_ = r.sf.Remove(r.binaryPath)
+	_ = r.sf.RemoveDirectory(r.sessionDir)
+}
+
+type embeddedSession struct {
+	stdio      *stdioSession
+	ssh        *ssh.Client
+	sftp       *sftp.Client
+	process    *ssh.Session
+	stdin      io.WriteCloser
+	stderrTail *tailBuffer
+	install    installRecord
+	closeOnce  sync.Once
+	closeErr   error
+}
+
+func (s *embeddedSession) Thumbnail(ctx context.Context, req Request) (Result, error) {
+	return s.stdio.Thumbnail(ctx, req)
+}
+
+func (s *embeddedSession) CacheStats(ctx context.Context) (CacheStats, error) {
+	return s.stdio.CacheStats(ctx)
+}
+
+func (s *embeddedSession) ClearCache(ctx context.Context) (ClearResult, error) {
+	return s.stdio.ClearCache(ctx)
+}
+
+// Close asks the helper to exit, closes the companion transport and removes
+// this session's uploaded executable and private directory through SFTP.
+func (s *embeddedSession) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		_ = s.stdio.shutdown()
+		_ = s.stdin.Close()
+		waitDone := make(chan struct{})
+		go func() {
+			_ = s.process.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(700 * time.Millisecond):
+			_ = s.process.Close()
+			_ = s.ssh.Close()
+			<-waitDone
+		}
+		// Cleanup happens before closing SFTP; the helper normally unlinks
+		// itself too, so missing entries are expected and harmless.
+		s.install.cleanup()
+		_ = s.sftp.Close()
+		s.closeErr = s.ssh.Close()
+	})
+	return s.closeErr
+}
+
+func dialPinnedSSH(ctx context.Context, cfg ConnectConfig) (*ssh.Client, error) {
+	auth, err := buildCompanionAuth(cfg)
+	if err != nil {
+		return nil, err
+	}
+	host := strings.TrimSpace(cfg.Host)
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if host == "" {
+		return nil, errors.New("thumbnail helper: empty host")
+	}
+	port := cfg.Port
+	if port == 0 {
+		port = 22
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	pinned := append([]byte(nil), cfg.PinnedHostKey...)
+	keyType := cfg.PinnedKeyType
+	check := func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		if key.Type() != keyType || !bytes.Equal(key.Marshal(), pinned) {
+			return errors.New("companion host key does not match the main connection's pinned key")
+		}
+		return nil
+	}
+	sshCfg := &ssh.ClientConfig{
+		User:            cfg.Username,
+		Auth:            auth,
+		HostKeyCallback: check,
+		Timeout:         cfg.Timeout,
+	}
+	dialer := &net.Dialer{Timeout: cfg.Timeout, KeepAlive: 30 * time.Second}
+	nc, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("companion dial: %w", err)
+	}
+	deadline := time.Now().Add(cfg.Timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = nc.SetDeadline(deadline)
+	stopWatch := context.AfterFunc(ctx, func() { _ = nc.Close() })
+	conn, chans, reqs, err := ssh.NewClientConn(nc, addr, sshCfg)
+	if err != nil {
+		stopWatch()
+		_ = nc.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("companion SSH handshake: %w", err)
+	}
+	if !stopWatch() {
+		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, context.Canceled
+	}
+	_ = nc.SetDeadline(time.Time{})
+	return ssh.NewClient(conn, chans, reqs), nil
+}
+
+func buildCompanionAuth(cfg ConnectConfig) ([]ssh.AuthMethod, error) {
+	switch cfg.AuthMethod {
+	case "password":
+		if cfg.Password == "" {
+			return nil, errors.New("thumbnail helper: missing password")
+		}
+		return []ssh.AuthMethod{ssh.Password(cfg.Password)}, nil
+	case "key":
+		if cfg.KeyPath == "" {
+			return nil, errors.New("thumbnail helper: missing key path")
+		}
+		keyBytes, err := os.ReadFile(cfg.KeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("thumbnail helper: read private key: %w", err)
+		}
+		var signer ssh.Signer
+		if cfg.KeyPassphrase == "" {
+			signer, err = ssh.ParsePrivateKey(keyBytes)
+		} else {
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(cfg.KeyPassphrase))
+		}
+		if err != nil {
+			return nil, errors.New("thumbnail helper: cannot parse private key")
+		}
+		return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
+	default:
+		return nil, errors.New("thumbnail helper: unsupported auth method")
+	}
+}
+
+// probeArchitecture runs only fixed, input-free commands. No remote path or
+// user-provided text is ever part of these command strings.
+func probeArchitecture(ctx context.Context, client *ssh.Client) (string, error) {
+	var lastErr error
+	for _, command := range []string{"/bin/uname -m", "/usr/bin/uname -m"} {
+		out, err := runFixedCommand(ctx, client, command, 64)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			continue
+		}
+		machine := strings.TrimSpace(string(out))
+		if !safeArch.MatchString(machine) {
+			return "", fmt.Errorf("unrecognized remote architecture %q", machine)
+		}
+		arch, ok := TargetArch(machine)
+		if !ok {
+			return "", fmt.Errorf("unsupported remote architecture %q", machine)
+		}
+		return arch, nil
+	}
+	return "", fmt.Errorf("cannot probe remote architecture: %w", lastErr)
+}
+
+func runFixedCommand(ctx context.Context, client *ssh.Client, command string, maxOut int) ([]byte, error) {
+	sess, err := client.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	defer sess.Close()
+	buf := &limitedBuffer{max: maxOut}
+	sess.Stdout = buf
+	sess.Stderr = io.Discard
+	if err := sess.Start(command); err != nil {
+		return nil, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- sess.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	case <-ctx.Done():
+		_ = sess.Close()
+		return nil, ctx.Err()
+	}
+}
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > b.max {
+		return 0, errors.New("command output exceeds limit")
+	}
+	return b.buf.Write(p)
+}
+
+func (b *limitedBuffer) Bytes() []byte { return append([]byte(nil), b.buf.Bytes()...) }
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	b   []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.b = append(t.b, p...)
+	if len(t.b) > t.max {
+		t.b = append([]byte(nil), t.b[len(t.b)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(append([]byte(nil), t.b...))
+}
+
+func validSafeRemotePath(p string) bool {
+	if !safeRemotePath.MatchString(p) || p == "/" || strings.Contains(p, "//") || strings.HasSuffix(p, "/") {
+		return false
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return path.Clean(p) == p
+}
+
+func randomSessionName() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate helper session id: %w", err)
+	}
+	return "s-" + hex.EncodeToString(b[:]), nil
+}
+
+func ensureManagedDirs(sf *sftp.Client, home string) error {
+	// The user's .cache directory may pre-exist with conventional 0755
+	// permissions; we require it to be a real directory (never a symlink)
+	// and create every directory we own as 0700.
+	base := path.Join(home, ".cache")
+	if err := ensureRealDir(sf, base, false); err != nil {
+		return fmt.Errorf("unsafe or unavailable remote .cache directory: %w", err)
+	}
+	for _, p := range []string{
+		path.Join(base, "linux-file-look"),
+		path.Join(base, "linux-file-look", "runtime"),
+	} {
+		if err := ensureRealDir(sf, p, true); err != nil {
+			return fmt.Errorf("unsafe helper runtime directory: %w", err)
+		}
+	}
+	return nil
+}
+
+func ensureRealDir(sf *sftp.Client, p string, requirePrivate bool) error {
+	fi, err := sf.Lstat(p)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, sftp.ErrSSHFxNoSuchFile) {
+			return err
+		}
+		if mkErr := sf.Mkdir(p); mkErr != nil {
+			fi, err = sf.Lstat(p)
+			if err != nil {
+				return mkErr
+			}
+		} else {
+			if chErr := sf.Chmod(p, 0o700); chErr != nil {
+				return chErr
+			}
+			fi, err = sf.Lstat(p)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("not a real directory")
+	}
+	if requirePrivate && fi.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("directory permissions %04o are not private", fi.Mode().Perm())
+	}
+	return nil
+}
+
+func verifyPrivateDir(sf *sftp.Client, p string) error {
+	fi, err := sf.Lstat(p)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		return fmt.Errorf("helper session directory is not a private 0700 directory")
+	}
+	return nil
+}
+
+func uploadExclusive(sf *sftp.Client, p string, data []byte, mode os.FileMode) error {
+	f, err := sf.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return fmt.Errorf("create helper executable exclusively: %w", err)
+	}
+	ok := false
+	defer func() {
+		_ = f.Close()
+		if !ok {
+			_ = sf.Remove(p)
+		}
+	}()
+	if err := f.Chmod(mode); err != nil {
+		return fmt.Errorf("chmod helper executable: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return fmt.Errorf("upload helper executable: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close uploaded helper: %w", err)
+	}
+	ok = true
+	return nil
+}
+
+func verifyReadback(sf *sftp.Client, p string, want []byte, target ManifestTarget) error {
+	f, err := sf.Open(p)
+	if err != nil {
+		return fmt.Errorf("read back helper: %w", err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, int64(len(want))+1))
+	if err != nil {
+		return fmt.Errorf("hash helper readback: %w", err)
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if n != int64(len(want)) || n != target.Size || got != target.SHA256 {
+		return fmt.Errorf("helper readback mismatch: size=%d sha256=%s", n, got)
+	}
+	// The manifest digest and the embedded bytes were already checked when
+	// the provider loaded; comparing the readback digest to both is enough.
+	sum := sha256.Sum256(want)
+	if hex.EncodeToString(sum[:]) != target.SHA256 {
+		return errors.New("embedded helper digest changed after manifest validation")
+	}
+	return nil
+}

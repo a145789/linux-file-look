@@ -50,6 +50,22 @@ type Config struct {
 	// non-sensitive navigation state only. Empty maps are omitted from JSON
 	// so configs written before the field existed stay byte-compatible.
 	QuickAccess map[string][]string `json:"quick_access,omitempty"`
+	// Thumbnail optionally overrides the automatic list-thumbnail budget.
+	// It is nil by default; the application uses built-in safe defaults.
+	Thumbnail *ThumbnailConfig `json:"thumbnail,omitempty"`
+}
+
+// ThumbnailConfig is the optional non-sensitive automatic thumbnail budget.
+// Zero fields mean "use the built-in default". Invalid values are rejected by
+// the app layer and replaced with defaults with a logged warning.
+type ThumbnailConfig struct {
+	MaxSide         int   `json:"max_side,omitempty"`
+	SourceMaxBytes  int64 `json:"source_max_bytes,omitempty"`
+	SourceMaxPixels int64 `json:"source_max_pixels,omitempty"`
+	TimeoutMS       int   `json:"timeout_ms,omitempty"`
+	CacheMaxBytes   int64 `json:"cache_max_bytes,omitempty"`
+	CacheTTLHours   int   `json:"cache_ttl_hours,omitempty"`
+	JPEGQuality     int   `json:"jpeg_quality,omitempty"`
 }
 
 // Connection 是一个已保存的 SSH/SFTP 连接资料（不含任何秘密）。
@@ -63,6 +79,11 @@ type Connection struct {
 	KeyPath        string `json:"key_path,omitempty"`
 	StartPath      string `json:"start_path,omitempty"`
 	RememberSecret bool   `json:"remember_secret"`
+	// ThumbnailsEnabled is the user's explicit opt-in for the optional
+	// thumbnail helper on this connection. ThumbnailsBuildID pins the helper
+	// build the user consented to; a different build requires reconfirmation.
+	ThumbnailsEnabled bool   `json:"thumbnails_enabled,omitempty"`
+	ThumbnailsBuildID string `json:"thumbnails_build_id,omitempty"`
 }
 
 // Default 返回全新的默认配置。每次调用都返回独立的切片与字节，调用方
@@ -111,6 +132,10 @@ func Normalize(cfg Config) Config {
 	}
 	cfg.Connections = conns
 	cfg.QuickAccess = normalizeQuickAccess(cfg.QuickAccess)
+	if cfg.Thumbnail != nil {
+		thumb := *cfg.Thumbnail
+		cfg.Thumbnail = &thumb
+	}
 	return cfg
 }
 
