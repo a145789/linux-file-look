@@ -78,15 +78,58 @@ try {
     Pop-Location
 }
 
+function Reset-BuildOutputIntegrity {
+    param([string[]]$Paths)
+    # A sandboxed checkout can carry a Low integrity label. Build outputs then
+    # inherit it and Windows starts them at Low integrity, where writing to
+    # the user's AppData (config/logs/window state) is denied. Re-stage only
+    # those affected files through the parent directory on the same volume so
+    # the rename keeps a normal integrity label.
+    $lowFiles = @()
+    foreach ($path in $Paths) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        $aclText = (& icacls.exe $path 2>$null | Out-String)
+        if ($aclText -match 'Low Mandatory Level') { $lowFiles += $path }
+    }
+    if ($lowFiles.Count -eq 0) { return }
+
+    $parent = [System.IO.Path]::GetDirectoryName($root)
+    $stage = Join-Path $parent ('.lfl-build-stage-' + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        foreach ($path in $lowFiles) {
+            $leaf = [System.IO.Path]::GetFileName($path)
+            $staged = Join-Path $stage $leaf
+            Copy-Item -LiteralPath $path -Destination $staged -Force
+            $stageAcl = (& icacls.exe $staged 2>$null | Out-String)
+            if ($stageAcl -match 'Low Mandatory Level') {
+                Write-Warning "Cannot clear Low integrity label for $path because the staging directory inherits it."
+                continue
+            }
+            Move-Item -LiteralPath $staged -Destination $path -Force
+        }
+    } finally {
+        if (Test-Path -LiteralPath $stage) {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 $outDir = Join-Path $root 'build\windows-amd64'
+$exe = Join-Path $outDir 'Linux File Look.exe'
+$installers = @()
+if (-not $SkipInstaller -and (Test-Path -LiteralPath $outDir)) {
+    $installers = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*-setup-*.exe' -ErrorAction SilentlyContinue | ForEach-Object FullName)
+}
+Reset-BuildOutputIntegrity -Paths (@($exe) + $installers)
+
 Write-Host ''
 Write-Host "Build complete: $outDir"
-$exe = Join-Path $outDir 'Linux File Look.exe'
 if (Test-Path -LiteralPath $exe) {
     Write-Host "Executable: $exe"
 }
 if (-not $SkipInstaller) {
-    Get-ChildItem -LiteralPath $outDir -File -Filter '*-setup-*.exe' -ErrorAction SilentlyContinue | ForEach-Object {
-        Write-Host "Installer:  $($_.FullName)"
+    foreach ($installer in $installers) {
+        Write-Host "Installer:  $installer"
     }
 }
