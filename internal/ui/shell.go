@@ -124,11 +124,11 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 					return
 				}
 				mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-					shellToolbar(a, tab, connUI, settingsUI)
+					shellToolbar(a, tab)
 					mgo.Row().Style(
 						s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch),
 					).Children(func() {
-						shellSidebar(a, tab, connUI)
+						shellSidebar(a, tab, connUI, settingsUI)
 						mgo.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
 							shellListPane(a, tab, connUI, dropOver, dragCtl)
 						})

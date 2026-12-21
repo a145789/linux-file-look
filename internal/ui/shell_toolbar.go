@@ -17,7 +17,7 @@ type shellCrumbKey struct {
 // shellToolbar builds the navigation toolbar, the editable address area and
 // the error line under it for one tab. Address editing state is local to this
 // component.
-func shellToolbar(a *app.App, tab *app.BrowserTab, connUI *connectionUI, settingsUI *settingsUI) {
+func shellToolbar(a *app.App, tab *app.BrowserTab) {
 	editing := mgo.NewSignal(false)
 	draft := mgo.NewSignal("")
 	editErr := mgo.NewSignal("")
@@ -178,71 +178,6 @@ func shellToolbar(a *app.App, tab *app.BrowserTab, connUI *connectionUI, setting
 				func() { a.SetShowHidden(!a.ShowHidden.Peek()) })
 			toolbarCommandButton(icoDownload, "下载", "下载当前选中的单个文件到本地",
 				func() bool { return !tab.CanDownload() }, func() { startDownloadDialogForTab(a, tab) })
-			toolbarCommandButton(icoGear, "设置", "默认连接与图片缩略图 helper 设置",
-				nil, func() { settingsUI.Open.Set(true) })
-
-			connectText := func() string {
-				switch a.Phase.Get() {
-				case app.PhaseConnecting:
-					return "取消"
-				case app.PhaseConnected:
-					return "断开"
-				case app.PhaseDisconnecting:
-					return "断开中…"
-				default:
-					return "连接"
-				}
-			}
-			connectTip := func() string {
-				switch a.Phase.Get() {
-				case app.PhaseConnecting, app.PhaseConnected:
-					return "断开当前连接"
-				case app.PhaseDisconnecting:
-					return "正在断开当前连接"
-				default:
-					return "打开连接管理，连接到 Linux 主机"
-				}
-			}
-			mgo.Button("").Label(connectText).Tooltip(connectTip).
-				Disabled(func() bool { return a.Phase.Get() == app.PhaseDisconnecting }).
-				OnClick(func() {
-					switch a.Phase.Peek() {
-					case app.PhaseConnected, app.PhaseConnecting:
-						a.Disconnect()
-					case app.PhaseDisconnected:
-						connUI.Open.Set(true)
-					}
-				}).Children(func() {
-				mgo.Icon(func() *mgo.SVG {
-					switch a.Phase.Get() {
-					case app.PhaseConnecting:
-						return icoClose
-					case app.PhaseConnected, app.PhaseDisconnecting:
-						return icoPower
-					default:
-						return icoPlug
-					}
-				}).Style(s.FontSize(16), s.NoShrink(true))
-				mgo.Text(connectText).Style(s.NoWrap(true), s.FontWeight(s.Medium))
-			}).Style(
-				s.Height(32), s.Padding(0, 12), s.Gap(6), s.Shrink(0),
-				s.Align(s.Center), s.Justify(s.Center), s.Radius(8), s.BorderWidth(1),
-				s.Dynamic(func() s.Attr {
-					if a.Phase.Get() == app.PhaseDisconnected {
-						return s.Of(
-							s.Background(s.Palette.Accent), s.BorderColor(s.Palette.Accent),
-							s.TextColor(s.Palette.AccentText),
-							s.Hover(s.Background(s.Palette.AccentHover)),
-							s.Pressed(s.Background(s.Palette.AccentPressed)),
-						)
-					}
-					return s.Of(
-						s.Background(s.Palette.Surface), s.BorderColor(colDivider),
-						s.TextColor(s.Palette.Text),
-						s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
-					)
-				}),
-			)
 		})
 
 		// Inline error under the command bar: the input stays mounted with its text.

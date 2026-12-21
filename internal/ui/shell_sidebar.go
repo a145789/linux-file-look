@@ -11,10 +11,10 @@ import (
 )
 
 // shellSidebar is the compact navigation pane: places first, then Quick
-// Access and saved connections in one scrolling region, with connection
-// management anchored at the bottom. Navigation commands act on the active
-// tab.
-func shellSidebar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
+// Access and saved connections in one scrolling region, with connect,
+// connection management and settings anchored together at the bottom.
+// Navigation commands act on the active tab.
+func shellSidebar(a *app.App, tab *app.BrowserTab, connUI *connectionUI, settingsUI *settingsUI) {
 	mgo.Column().Style(
 		s.Width(200), s.Shrink(0), s.Height(s.Fill),
 		s.Background(colNavPane),
@@ -78,6 +78,7 @@ func shellSidebar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 		})
 
 		mgo.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(colDivider), s.Margin(4, 8))
+		sidebarConnectButton(a, connUI)
 		mgo.Button("").Label("管理连接…").
 			Tooltip(func() string {
 				if a.Phase.Get() != app.PhaseDisconnected {
@@ -93,5 +94,67 @@ func shellSidebar(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
 				s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.SingleLine(true),
 			)
 		})
+		navRowButton(icoGear, "设置", "默认连接与图片缩略图 helper 设置", nil,
+			func() { settingsUI.Open.Set(true) })
+	})
+}
+
+// sidebarConnectButton is the sidebar's connection command. It connects
+// through the connection manager when disconnected, cancels an in-progress
+// attempt, and disconnects an active session.
+func sidebarConnectButton(a *app.App, connUI *connectionUI) {
+	connectText := func() string {
+		switch a.Phase.Get() {
+		case app.PhaseConnecting:
+			return "取消"
+		case app.PhaseConnected:
+			return "断开"
+		case app.PhaseDisconnecting:
+			return "断开中…"
+		default:
+			return "连接"
+		}
+	}
+	connectTip := func() string {
+		switch a.Phase.Get() {
+		case app.PhaseConnecting, app.PhaseConnected:
+			return "断开当前连接"
+		case app.PhaseDisconnecting:
+			return "正在断开当前连接"
+		default:
+			return "打开连接管理，连接到 Linux 主机"
+		}
+	}
+	mgo.Button("").Label(connectText).Tooltip(connectTip).
+		Disabled(func() bool { return a.Phase.Get() == app.PhaseDisconnecting }).
+		OnClick(func() {
+			switch a.Phase.Peek() {
+			case app.PhaseConnected, app.PhaseConnecting:
+				a.Disconnect()
+			case app.PhaseDisconnected:
+				connUI.Open.Set(true)
+			}
+		}).Style(styleNavRow, s.Dynamic(func() s.Attr {
+		if a.Phase.Get() == app.PhaseDisconnected {
+			return s.Of(
+				s.Background(colAccentSoft), s.TextColor(s.Palette.Accent),
+				s.Hover(s.Background(colAccentSoftHover)), s.Pressed(s.Background(colAccentSoftPress)),
+			)
+		}
+		return s.Attr{}
+	})).Children(func() {
+		mgo.Icon(func() *mgo.SVG {
+			switch a.Phase.Get() {
+			case app.PhaseConnecting:
+				return icoClose
+			case app.PhaseConnected, app.PhaseDisconnecting:
+				return icoPower
+			default:
+				return icoPlug
+			}
+		}).Style(s.FontSize(17), s.NoShrink(true))
+		mgo.Text(connectText).Style(
+			s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.SingleLine(true), s.FontWeight(s.Medium),
+		)
 	})
 }

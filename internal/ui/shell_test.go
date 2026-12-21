@@ -667,6 +667,71 @@ func TestShellConnectionDialogOpensFromAllEntries(t *testing.T) {
 	shellTestCheckDiagnostics(t, tt)
 }
 
+func TestShellFooterGroupsConnectManageAndSettings(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 900, 560)
+	tt := h.tt
+
+	countButtons := func(name string) int {
+		t.Helper()
+		n := 0
+		for _, info := range tt.AccessAll() {
+			if info.Role == mgo.RoleButton && info.Name == name {
+				n++
+			}
+		}
+		return n
+	}
+	for _, name := range []string{"连接", "管理连接…", "设置"} {
+		if got := countButtons(name); got != 1 {
+			t.Fatalf("button %q count = %d, want exactly one in the sidebar footer; access: %s",
+				name, got, shellTestAccessSummary(tt))
+		}
+	}
+
+	home := shellTestButton(t, tt, "家目录")
+	connect := shellTestButton(t, tt, "连接")
+	manage := shellTestButton(t, tt, "管理连接…")
+	settings := shellTestButton(t, tt, "设置")
+	download := shellTestButton(t, tt, "下载")
+	for _, info := range []mgo.AccessInfo{connect, manage, settings} {
+		shellTestCheckInside(t, info.Bounds, 900, 560, "sidebar footer "+info.Name)
+		if info.Bounds.X+info.Bounds.W > 205 {
+			t.Errorf("footer button %q is not in the 200 DIP sidebar: %+v", info.Name, info.Bounds)
+		}
+		if info.Bounds.Y <= download.Bounds.Y+download.Bounds.H {
+			t.Errorf("footer button %q stayed in the top toolbar: footer=%+v download=%+v", info.Name, info.Bounds, download.Bounds)
+		}
+	}
+	if !(home.Bounds.Y+home.Bounds.H <= connect.Bounds.Y &&
+		connect.Bounds.Y+connect.Bounds.H <= manage.Bounds.Y &&
+		manage.Bounds.Y+manage.Bounds.H <= settings.Bounds.Y) {
+		t.Errorf("footer order should be 连接, 管理连接…, 设置 below the places: home=%+v connect=%+v manage=%+v settings=%+v",
+			home.Bounds, connect.Bounds, manage.Bounds, settings.Bounds)
+	}
+
+	h.connect("h.example", "u", 22)
+	disconnect := shellTestButton(t, tt, "断开")
+	if disconnect.Disabled {
+		t.Errorf("sidebar 断开 should be enabled while connected")
+	}
+	if disconnect.Bounds.X+disconnect.Bounds.W > 205 {
+		t.Errorf("connected-state disconnect button left the sidebar: %+v", disconnect.Bounds)
+	}
+	if got := countButtons("连接"); got != 0 {
+		t.Errorf("connected sidebar should replace 连接 with 断开; 连接 count=%d", got)
+	}
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("open settings from the sidebar footer: %v", err)
+	}
+	if !tt.HasExactText("默认连接") || !tt.HasExactText("图片缩略图 helper") {
+		t.Fatalf("sidebar 设置 did not open the settings dialog; texts=%q", tt.Texts())
+	}
+	tt.Key(0, mgo.KeyEscape)
+	tt.Frame()
+	shellTestCheckDiagnostics(t, tt)
+}
+
 func TestShellSidebarProfiles(t *testing.T) {
 	fs := shellTestNewFS()
 	cfg := config.Default()
