@@ -11,6 +11,60 @@ import (
 	"linux-file-look/internal/remote"
 )
 
+const (
+	// downloadReadChunk is the size of one remote ReadAt. pkg/sftp splits a
+	// read larger than its 32 KiB packet into concurrent sub-requests (up to
+	// 64), so 512 KiB keeps 16 packets in flight per read. Two chunks are
+	// kept in flight at once (downloadReadSlots), which keeps the link busy
+	// across the round-trip gap while the total buffer memory stays bounded
+	// at 1 MiB (2 x 512 KiB).
+	downloadReadChunk = 512 << 10
+	downloadReadSlots = 2
+
+	// downloadInitialChunk is the first read of a download. It is issued
+	// alone (no speculative second read) so the first progress update and the
+	// first bytes written to disk arrive promptly on a slow link, matching
+	// the old 64 KiB first-read latency; subsequent reads use the full chunk
+	// with two reads in flight.
+	downloadInitialChunk = 64 << 10
+
+	// downloadTailProbe bounds the small probe read issued after a known-size
+	// file has been fully written. It detects a remote file that grew after
+	// it was listed without asking for another full chunk (which would also
+	// allocate a full-size sftpfs scratch buffer for a tiny file).
+	downloadTailProbe = 32 << 10
+
+	// Progress posts stay decoupled from the read chunk size: at most one
+	// post per 100 ms or 1 MiB of written bytes, whichever comes first.
+	downloadProgressInterval = 100 * time.Millisecond
+	downloadProgressBytes    = 1 << 20
+)
+
+// downloadReadLen returns the ReadAt length for the next planned read at off.
+// For a known size the final chunk is clamped to the remaining bytes and a
+// bounded probe follows once all known bytes were requested; after growth is
+// observed (off > total) full chunks are read until EOF. Unknown sizes always
+// use a full chunk.
+func downloadReadLen(off, total int64, unknown bool, chunk int) int {
+	n := chunk
+	if !unknown {
+		switch rem := total - off; {
+		case rem > 0:
+			if int64(n) > rem {
+				n = int(rem)
+			}
+		case rem == 0:
+			if n > downloadTailProbe {
+				n = downloadTailProbe
+			}
+		}
+	}
+	if n <= 0 {
+		return 1
+	}
+	return n
+}
+
 // CanDownload reports whether this tab has exactly one ordinary file
 // selected, a connection is active and no download is already running. It is
 // intended to be used inside bindings (it reads signals reactively).
@@ -226,18 +280,143 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 		}
 		remoteReader = rr
 
-		buf := make([]byte, 64*1024)
+		slotCap := downloadReadChunk
+		if !unknown {
+			needed := total
+			if needed < downloadTailProbe {
+				needed = downloadTailProbe
+			}
+			if int64(slotCap) > needed {
+				slotCap = int(needed)
+			}
+		}
+		if slotCap <= 0 {
+			slotCap = 1
+		}
+		slots := make(chan []byte, downloadReadSlots)
+		for i := 0; i < downloadReadSlots; i++ {
+			slots <- make([]byte, slotCap)
+		}
+
+		type readResult struct {
+			seq       int
+			off       int64
+			requested int
+			buf       []byte
+			n         int
+			err       error
+		}
+		results := make(chan readResult, downloadReadSlots)
+		completed := make(map[int]readResult)
+		stale := make(map[int]bool)
+		nextSeq := 0
+		headSeq := 0
+		inflight := 0
+		nextIssueOff := int64(0)
+		probePending := false
+		probeSeq := -1
+		pipelined := true
+		maxInflight := downloadReadSlots
+
+		issue := func() bool {
+			if probePending {
+				return false
+			}
+			var buf []byte
+			select {
+			case buf = <-slots:
+			default:
+				return false
+			}
+			off := nextIssueOff
+			readLen := downloadReadLen(off, total, unknown, slotCap)
+			if off == 0 && readLen > downloadInitialChunk {
+				readLen = downloadInitialChunk
+			}
+			seq := nextSeq
+			nextSeq++
+			nextIssueOff = off + int64(readLen)
+			if !unknown && off == total {
+				// Wait for the tail probe before speculating past the listed
+				// size: a file that did not grow answers EOF here and there is
+				// no point issuing another large read beyond EOF.
+				probePending = true
+				probeSeq = seq
+			}
+			inflight++
+			go func() {
+				n, rerr := rr.ReadAt(buf[:readLen], off)
+				results <- readResult{seq: seq, off: off, requested: readLen, buf: buf, n: n, err: rerr}
+			}()
+			return true
+		}
+
 		var written int64
 		lastPosted := int64(0)
 		var lastPostTime time.Time
-		for {
+		eof := false
+		firstDone := false
+		for !eof {
 			if err := ctx.Err(); err != nil {
 				finish(err, written)
 				return
 			}
-			n, readErr := rr.ReadAt(buf, written)
-			if n > 0 {
-				wn, writeErr := localFile.Write(buf[:n])
+			if pipelined {
+				limit := maxInflight
+				if !firstDone {
+					// Let the small initial read finish before speculating so
+					// the first progress update is not delayed by a competing
+					// large read on a slow link.
+					limit = 1
+				}
+				for inflight < limit && issue() {
+				}
+			} else if inflight == 0 {
+				if !issue() {
+					finish(io.ErrNoProgress, written)
+					return
+				}
+			}
+
+			var res readResult
+			if r, ok := completed[headSeq]; ok {
+				delete(completed, headSeq)
+				res = r
+			} else {
+				select {
+				case <-ctx.Done():
+					finish(ctx.Err(), written)
+					return
+				case r := <-results:
+					if r.seq != headSeq {
+						// Reads may finish out of order; results are always
+						// written in issue order so offsets and progress stay
+						// monotonic.
+						completed[r.seq] = r
+						continue
+					}
+					res = r
+				}
+			}
+			headSeq++
+			inflight--
+			firstDone = true
+			if res.seq == probeSeq {
+				probePending = false
+			}
+			if stale[res.seq] {
+				delete(stale, res.seq)
+				slots <- res.buf
+				continue
+			}
+			if res.n < 0 {
+				res.n = 0
+			}
+			if res.n > res.requested {
+				res.n = res.requested
+			}
+			if res.n > 0 {
+				wn, writeErr := localFile.Write(res.buf[:res.n])
 				if wn > 0 {
 					written += int64(wn)
 				}
@@ -245,12 +424,12 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 					finish(writeErr, written)
 					return
 				}
-				if wn != n {
+				if wn != res.n {
 					finish(io.ErrShortWrite, written)
 					return
 				}
 				now := time.Now()
-				if lastPostTime.IsZero() || now.Sub(lastPostTime) >= 100*time.Millisecond || written-lastPosted >= 1<<20 {
+				if lastPostTime.IsZero() || now.Sub(lastPostTime) >= downloadProgressInterval || written-lastPosted >= downloadProgressBytes {
 					lastPostTime = now
 					lastPosted = written
 					progressBytes := written
@@ -272,16 +451,35 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 					})
 				}
 			}
-			if readErr != nil {
-				if errors.Is(readErr, io.EOF) {
+			slots <- res.buf
+			if res.err != nil {
+				// Only a bare io.EOF is the normal end of the file. A
+				// classified remote error may wrap io.EOF (for example a lost
+				// connection); it must be reported as that error instead of
+				// being mistaken for a clean EOF or a size change.
+				if res.err == io.EOF {
+					eof = true
 					break
 				}
-				finish(readErr, written)
+				finish(res.err, written)
 				return
 			}
-			if n == 0 {
+			if res.n == 0 {
 				finish(io.ErrNoProgress, written)
 				return
+			}
+			if res.n < res.requested {
+				// Short read with no error: resynchronize at the bytes
+				// actually returned and drop any speculative read issued at
+				// the old planned offset. Subsequent reads are sequential.
+				if pipelined {
+					pipelined = false
+					maxInflight = 1
+					for s := headSeq; s < nextSeq; s++ {
+						stale[s] = true
+					}
+				}
+				nextIssueOff = res.off + int64(res.n)
 			}
 		}
 

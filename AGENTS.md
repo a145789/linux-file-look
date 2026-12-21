@@ -18,8 +18,8 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - 远程层只实现读：`RealPath / List(ReadDir) / Stat / Open(只读) / Close`。不得导入或调用任何 SFTP 写 API，不执行远程命令，不把远程路径拼进 shell。远程路径一律用 `path`（POSIX），禁止 `filepath`。
 - 主机密钥必须严格校验：应用自有 `known_hosts`；首次未知主机需用户确认（显示 `host:port`、算法、SHA-256 指纹）；不一致 / 吊销直接拒绝连接；严禁 `InsecureIgnoreHostKey` 或任何跳过开关。首次信任写入失败仍可完成本次连接，但必须警告“下次会再次询问”。
 - 秘密（密码、私钥口令、私钥内容）绝不写入 `config.json`、日志、错误文本或 URL；走 `mygo.Secrets`（Windows 凭据管理器），固定键 `conn/<id>/password`、`conn/<id>/key_passphrase`。保存失败只发警告，不阻断本次连接。
-- 视频流服务（`internal/stream`）只监听 `127.0.0.1:0`；每个查看窗一个独立随机 token（≥24 字节 `crypto/rand`，base64 URL-safe 无填充，32 字符），URL 形如 `/v/<token>`，不含远程路径；多 token 并存，`Revoke(id)` 只撤销自己，`RevokeAll/Close` 撤销全部；未知或已撤销 token 返回 404；仅接受 GET / HEAD；Range 由 `http.ServeContent` 承担（200 / 206 / 416 / HEAD）；每个 HTTP 请求独立 Open 一个只读句柄，不落盘、不整片读入内存；撤销或客户端断开时取消在途请求并关闭句柄。
-- 下载：仅单个普通文件；先写 `<目标>.part`，校验写入字节数后原子重命名；取消 / 失败清理 `.part` 且不破坏原目标；全局同时只允许一个下载任务；取消 / 断线 / 退出都要清理。
+- 视频流服务（`internal/stream`）只监听 `127.0.0.1:0`；每个查看窗一个独立随机 token（≥24 字节 `crypto/rand`，base64 URL-safe 无填充，32 字符），URL 形如 `/v/<token>`，不含远程路径；多 token 并存，`Revoke(id)` 只撤销自己，`RevokeAll/Close` 撤销全部；未知或已撤销 token 返回 404；仅接受 GET / HEAD；Range 由 `http.ServeContent` 承担（200 / 206 / 416 / HEAD）；每个 HTTP 请求独立 Open 一个只读句柄，不落盘、不整片读入内存；撤销或客户端断开时取消在途请求并关闭句柄。**有界预读**（`prefetch.go`）：内容读取层用单缓冲按需预读，单次 `ReadAt` 最大 `streamPrefetchChunk=2 MiB`，首次及每次 Seek 后首次填充为 `streamPrefetchInitial=64 KiB`，随后按 2 MiB 分块（每块让 `pkg/sftp` 并发取满 64 个 32 KiB 包）；只读当前响应 byte span 内字节（镜像 `ServeContent` 的 Range 解析：单段/多段各段起点按段长截断，无 Range、无效/被忽略 Range、If-Range 或总和超过文件时按整文件；位置不在任何段起点时只受文件尾约束，绝不截断数据）；Seek 丢弃旧缓冲并重置首填；全局预读缓冲预算 `streamPrefetchBudget=16 MiB`（并发请求按缓冲容量预留，不足时降级为 32 KiB 基线直读且不占预算；HEAD 不预留；请求结束/撤销/关闭时 `release()` 归还，幂等）；单路预读缓冲 ≤2 MiB、无后台 goroutine、不整文件读入内存、不关闭共享 SFTP 客户端。`trackedReadSeeker` 只把裸 `io.EOF` 当正常结尾；被分类远程错误包装的 `io.EOF` 记录并上报原错误，不转成 `ErrUnexpectedEOF`；提前裸 EOF/短读中止响应、通知并关闭句柄。
+- 下载：仅单个普通文件；先写 `<目标>.part`，校验写入字节数后原子重命名；取消 / 失败清理 `.part` 且不破坏原目标；全局同时只允许一个下载任务；取消 / 断线 / 退出都要清理。**读取流水线**（`internal/app/download.go`）：单次 `ReadAt` 最大 `downloadReadChunk=512 KiB`，初始块 `downloadInitialChunk=64 KiB`（单独发出，降低首进度延迟且不与投机读竞争），最多 `downloadReadSlots=2` 个在途读取（总缓冲 1 MiB；结果按发出顺序写入本地文件与上报进度）；已知大小按剩余字节截断尾块，已知字节读完后发 `downloadTailProbe=32 KiB` 探测是否变长（探测未返回前不投机越过已知大小；确已变长后按整块续读至 EOF 并报大小变化）；未知大小始终整块读；短读（`n<requested` 且无错误）重同步到实际字节并退回顺序读取、丢弃投机结果；零进度返回 `io.ErrNoProgress`；只有裸 `io.EOF` 是正常结尾，wrapped EOF 原样传播；取消立即停止并关闭句柄/清理 `.part`（在途读取由句柄关闭解除）。进度上报与读取块大小解耦，保持约 100 ms / 1 MiB 节流。
 - Markdown 预览：只有 `http / https / mailto` 链接经 `SafeToOpen` 交给系统打开；解析时把 `javascript: / vbscript: / data:` 剔除为文本；不加载内嵌图片或任何外部资源，不执行 HTML / 脚本；源码视图里的链接只是文本。
 
 **预览规则**
@@ -81,6 +81,27 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - **P2-5 纯文本 256 KiB UI layout 分段虚拟化**：单 `mgo.Text` 的 layout 成本未实测、收益不确定，且会牵动选择/复制/滚动；须先用真实 GUI pprof 证实再做。
 - **其他不做**：最近关闭/LRU、全局内容/解析/缩略图缓存、256 KiB 级 Pool、arena、降低 256 KiB 文本上限来代替优化；不要为内存理由放松任何只读/取消隔离不变量。
 
+## SFTP 读取粒度与预读（本轮）
+
+参数与约束见上文「只读与安全」的视频流/下载两条。实测记录见
+`docs/SFTP_PREFETCH_BENCHMARK.md`（基准代码 `internal/remote/sftpfs/wan_bench_test.go`，
+只随 `-bench` 运行，不参与默认测试）。
+
+- 100 ms RTT 下（8 MiB 文件）：下载稳态 19.1 / 41.8 / 48.9 Mbps（20/50/100 Mbps 链路），
+  基线约 4.1 / 4.6 / 4.8 Mbps；视频流 17.9 / 38.3 / 61.2 Mbps，基线约 2.3 / 2.5 / 2.6 Mbps；
+  均 ≥4 倍基线。首字节与基线基本持平（下载 209–230 ms、视频流 207–221 ms）。
+- 单路内存上限：下载缓冲 1 MiB（2 x 512 KiB），视频流预读缓冲 2 MiB；全局并发视频预读
+  预算 16 MiB，超出降级 32 KiB 基线直读。2 MiB 文件对比基线峰值堆 +0.85 MiB（下载）/
+  +2 MiB（视频流），分配次数下降约 8%–20%。峰值堆含同进程测试服务器/代理与 GC 节奏，
+  只作相对参考。
+- 上限：`pkg/sftp` 默认 32 KiB 包、单文件最多 64 个并发请求（每 RTT 最多 2 MiB），
+  200 ms + 100 Mbps 高带宽点达不到线速（实测约 30–40 Mbps，仍远高于基线）；
+  不通过关闭共享 Client、整文件读入内存或改依赖换吞吐。
+- 测试：`internal/app/download_prefetch_test.go`（大块/初始块/流水线两路在途/短读/
+  零进度/wrapped EOF/进度单调）、`internal/stream/prefetch_test.go`（Range span 解析、
+  Seek 丢弃、段截断、预算与并发上限、wrapped EOF/零进度/短读通知、HEAD、多段乱序）、
+  `internal/stream/stream_test.go` 已更新为有界预读断言（保留“读取有界”）。
+
 ## 技术栈与命令
 
 - Go `1.27.3+`，module `linux-file-look`。**MyGo 锁定 `v1.0.0-beta.14`**（`go.mod` 的 require 与 tool），不要升级或 `go get -u`。只用原生 `ui` 包（不用 Web 前端 / Bun / WebView2）。其他依赖仅 `golang.org/x/crypto/ssh`、`github.com/pkg/sftp`、`golang.org/x/image`（webp / bmp）。
@@ -111,10 +132,11 @@ internal/config/       Config / Connection 模型、Normalize / Validate、quick
 internal/remote/       Entry、只读 FS / Reader 接口、ErrorKind 分类与 Friendly 中文映射（不依赖 UI）
 internal/remote/sftpfs 密码 / OpenSSH 私钥（含口令）认证、严格 known_hosts、取消安全的 Client / fileReader
 internal/preview/      扩展名分类、二进制嗅探、文本前缀截断（ReadText 单内容缓冲）、图片限制 / DownscaleImage(≤4096 显示)（不依赖 UI）
-internal/stream/       127.0.0.1 回环 HTTP Range 服务、多 token 独立撤销（不依赖 UI）
+internal/stream/       127.0.0.1 回环 HTTP Range 服务、多 token 独立撤销（不依赖 UI）；
+                       prefetch.go 内容层有界预读 / Range span 截断 / 全局预读预算
 internal/app/          App 状态机：连接 / 凭据 / 主机指纹、BrowserWindow / BrowserTab、Viewer / previewProbe / previewBatch、
                        previewSlots(2) / previewGate / previewEpoch、readAtFull(4 MiB 分块)、导航 / 历史 / 排序（零分配比较）/
-                       隐藏文件（无过滤只读借用）/ 选区所有权、下载、Quick Access、Notice 序列；只在 UI 线程改信号
+                       隐藏文件（无过滤只读借用）/ 选区所有权、下载（512 KiB x 2 在途流水线）、Quick Access、Notice 序列；只在 UI 线程改信号
 internal/ui/           原生视图：Root / browserRoot、标签条与 tab_menu.go 右键菜单、同级目录窗管理 windowManager（清理与调度交接）、工具栏 / 地址栏、侧栏、
                        文件表（选区 watch 接管新 Keys 切片）/ 右键菜单 / 状态栏、顶部横幅 / 右下角通知、
                        独立查看窗 preview_*（preview_language.go 补充脚本语言与识别；preview_text.go 懒建 Markdown 源码编辑器）、
@@ -144,7 +166,7 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 
 ## 测试与验证现状
 
-- 自动化（不依赖真实服务器）：`internal/app` 用 fake FS / Connector / Secrets 与可控调度覆盖连接、凭据、主机指纹、多标签窗口、Quick Access、查看器与批量预检、下载、通知；`internal/ui` 用 `ui.NewTester` 覆盖交互、布局几何、通知计时、只读编辑器行号 / 折行 / 复制 / 高亮、Markdown 渲染与源码切换，以及 `preview_language_test.go` 的语言识别表（主流、脚本、shebang）、token 种类与真实渲染像素差异（JSON、Shell、JS、Python、Go、Rust、YAML、SQL、HTML/CSS、Ruby、PHP、Lua、PowerShell、批处理、Perl、AWK、dotenv 等与同文本 `.txt` 对比）；`internal/remote/sftpfs` 用真实 `x/crypto/ssh` + `pkg/sftp` 回环测试服务器覆盖认证、known_hosts、取消隔离、wrapped EOF 与跨层 token 集成；`internal/stream` 用 `httptest` + fake `ReaderAt` 覆盖 Range、多 token、撤销；`preview` / `config` 覆盖边界与降级。本轮新增：`internal/app/preview_budget_test.go`（并发 2 槽、混合批量全开、取消/关标签/Shutdown 排队零 Open、先还槽再 dispatch、重开不被占槽旧读卡住）、`preview_gate_test.go`（gate/epoch 先失效后 cancel、共享 probe 保留、viewer reload）、`preview_chunk_test.go`（4 MiB 读块、wrapped EOF/零进度/短读/块间取消）、`preview_test.go`（后台位图、原始尺寸）、`directory_bench_test.go`（10 万条过滤/排序/选区基准）及 `navigation_test.go`/`pure_test.go` 的借用/所有权/比较一致性测试；`internal/preview/image_test.go` 的显示降采样与上限测试、`text_bench_test.go`、`text_boundary_test.go`。
+- 自动化（不依赖真实服务器）：`internal/app` 用 fake FS / Connector / Secrets 与可控调度覆盖连接、凭据、主机指纹、多标签窗口、Quick Access、查看器与批量预检、下载、通知；`internal/ui` 用 `ui.NewTester` 覆盖交互、布局几何、通知计时、只读编辑器行号 / 折行 / 复制 / 高亮、Markdown 渲染与源码切换，以及 `preview_language_test.go` 的语言识别表（主流、脚本、shebang）、token 种类与真实渲染像素差异（JSON、Shell、JS、Python、Go、Rust、YAML、SQL、HTML/CSS、Ruby、PHP、Lua、PowerShell、批处理、Perl、AWK、dotenv 等与同文本 `.txt` 对比）；`internal/remote/sftpfs` 用真实 `x/crypto/ssh` + `pkg/sftp` 回环测试服务器覆盖认证、known_hosts、取消隔离、wrapped EOF 与跨层 token 集成；`internal/stream` 用 `httptest` + fake `ReaderAt` 覆盖 Range、多 token、撤销；`preview` / `config` 覆盖边界与降级。本轮新增：`internal/app/preview_budget_test.go`（并发 2 槽、混合批量全开、取消/关标签/Shutdown 排队零 Open、先还槽再 dispatch、重开不被占槽旧读卡住）、`preview_gate_test.go`（gate/epoch 先失效后 cancel、共享 probe 保留、viewer reload）、`preview_chunk_test.go`（4 MiB 读块、wrapped EOF/零进度/短读/块间取消）、`preview_test.go`（后台位图、原始尺寸）、`directory_bench_test.go`（10 万条过滤/排序/选区基准）及 `navigation_test.go`/`pure_test.go` 的借用/所有权/比较一致性测试；`internal/preview/image_test.go` 的显示降采样与上限测试、`text_bench_test.go`、`text_boundary_test.go`；SFTP 预读：`internal/app/download_prefetch_test.go`（初始 64 KiB + 512 KiB 流水线、两路在途上限、短读/零进度/wrapped EOF、进度单调）、`internal/stream/prefetch_test.go`（Range span、Seek 丢弃、段截断、预算/并发内存上限、wrapped EOF/短读通知、HEAD）与 `internal/remote/sftpfs/wan_bench_test.go`（WAN 注入基准，仅 `-bench` 运行；结果见 `docs/SFTP_PREFETCH_BENCHMARK.md`）。
 - 无主目录窗回归：`internal/app` 覆盖关闭发起下载的窗口后共享下载继续、关闭非最后窗口保留已开预览、关闭最后窗口关闭查看器与连接；`internal/ui` 用 `ui.Tester` 覆盖启动窗关闭后调度器交给存活窗、余窗继续刷新与开新窗、列宽布局与通知继续生效，以及所有窗口关闭/拖出最后标签的对等规则。当前运行 `go test -count=1 ./...`、`go vet ./...`、`go tool mygo vet ./...`、`go build ./...` 与关键回归 `-count=20` 均通过。另做真实桌面离线冒烟（`-tags e2e` 临时程序、隔离 APPDATA、回环自动化）：拖出标签得到两个原生窗口，向启动窗发 `WM_CLOSE` 后进程仍在且余窗可新建标签，关闭最后窗口后进程退出；该冒烟未连接 SFTP，不代替真实远程全流程验收。
 - 标签菜单回归：`internal/app/tab_actions_test.go` 覆盖就绪快照复制、加载中副本独立请求/取消、新窗口副本、同窗相邻插入、非法源拒绝、批量关闭的活动标签/顺序/兼容指针/取消边界；`internal/ui/tab_menu_test.go` 用 `ui.Tester` 驱动真实右键与菜单选择，覆盖菜单项和禁用态、非活动目标、同窗复制、新窗口副本、独立移动（含移走最后标签）和关闭其他/左/右。此功能按要求只做代码与自动化测试，未做 e2e 或桌面冒烟。
 - 真实桌面复验（提交 `21e9daf`，隔离 APPDATA + 回环 testsftp）覆盖：指纹确认、密码连接与列表、`+` 紧邻标签及 Ctrl+T/W、Ctrl+L 失焦恢复面包屑、Markdown / 文本 / 图片预览与去重、不支持预览 toast 的 5 秒消失与关闭。预览增强（行号、语法高亮、Markdown 源码切换）由 `ui.Tester` 与人工截图核对覆盖，未在真实桌面重走查。本轮内存优化的**真实桌面冒烟基于 `54745bd`**；最终 `a6d4be9` 以确定性测试 + 高次数压力验证（Shutdown 压力修复后 2500 次 0 失败），未重新实机走查。

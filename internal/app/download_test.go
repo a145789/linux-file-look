@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -224,12 +223,17 @@ func TestStartDownloadSuccessAndProgressThrottle(t *testing.T) {
 		t.Fatal("CanDownload should be available again after completion")
 	}
 
-	// A 4 MiB file is 64 chunks. The app batches progress by elapsed time or
-	// 1 MiB, so it must not post one UI update per 64 KiB chunk.
+	// A 4 MiB file is read in downloadReadChunk-sized chunks. Progress posts
+	// stay throttled by the independent 100 ms / 1 MiB budget, so the app
+	// must not post one UI update per read chunk or per old 64 KiB block.
 	posts := env.sched.postedCount() - postedBefore
-	const chunks = (4 << 20) / (64 << 10)
-	if posts >= chunks || posts > 20 {
-		t.Fatalf("download posted %d UI callbacks for %d chunks, want throttled progress", posts, chunks)
+	const chunks = (4 << 20) / downloadReadChunk
+	maxProgress := int((4<<20 + downloadProgressBytes - 1) / downloadProgressBytes)
+	if posts > maxProgress+2 || posts >= 20 {
+		t.Fatalf("download posted %d UI callbacks for %d read chunks, want throttled progress (<= %d)", posts, chunks, maxProgress+2)
+	}
+	if len(data) <= downloadReadChunk {
+		t.Fatal("test fixture must be larger than one read chunk")
 	}
 }
 
@@ -240,7 +244,7 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 	otherPath := home + "/other.txt"
 	innerPath := docs + "/inner.txt"
 	mod := time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)
-	bigData := bytes.Repeat([]byte("B"), 192*1024)
+	bigData := bytes.Repeat([]byte("B"), downloadReadChunk+64*1024)
 	otherData := []byte("other preview while downloading")
 	innerData := []byte("inside docs")
 	fsys := newFakeFS(home)
@@ -255,10 +259,9 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 	fsys.setDir(docs, fileEntry(innerPath, innerData, mod))
 
 	secondRead := make(chan struct{})
-	var readCalls atomic.Int32
 	var secondOnce sync.Once
 	fsys.setReaderHook(bigPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
-		if readCalls.Add(1) == 2 {
+		if off > 0 {
 			closeChannelOnce(secondRead, &secondOnce)
 			<-ctx.Done()
 			return 0, ctx.Err()
@@ -282,14 +285,14 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 	waitClosed(t, secondRead, "second remote read blocks")
 	env.pumpUntil("first chunk progress", func() bool {
 		d := a.Download.Peek()
-		return d != nil && d.Written == 64<<10 && d.Total == int64(len(bigData)) && !d.UnknownTotal && !d.Canceling
+		return d != nil && d.Written == downloadInitialChunk && d.Total == int64(len(bigData)) && !d.UnknownTotal && !d.Canceling
 	})
 	partData, err := os.ReadFile(part)
 	if err != nil {
 		t.Fatalf("read partial file while blocked: %v", err)
 	}
-	if len(partData) != 64<<10 || !bytes.Equal(partData, bigData[:64<<10]) {
-		t.Fatalf("partial file has %d bytes, want first 64 KiB", len(partData))
+	if len(partData) != downloadInitialChunk || !bytes.Equal(partData, bigData[:downloadInitialChunk]) {
+		t.Fatalf("partial file has %d bytes, want first %d bytes", len(partData), downloadInitialChunk)
 	}
 
 	// Active download disables a second one without disturbing the first.
@@ -309,7 +312,7 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 	if pathExists(otherDest) || pathExists(otherDest+".part") {
 		t.Fatal("rejected second download created files")
 	}
-	if d := a.Download.Peek(); d == nil || d.Dest != dest || d.Written != 64<<10 {
+	if d := a.Download.Peek(); d == nil || d.Dest != dest || d.Written != downloadInitialChunk {
 		t.Fatalf("rejected second start disturbed active state: %#v", d)
 	}
 
@@ -323,7 +326,7 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 	if !otherViewer.CanDownload() {
 		t.Fatal("other.txt viewer should allow downloading its ordinary file")
 	}
-	if d := a.Download.Peek(); d == nil || d.Dest != dest || d.Written != 64<<10 || d.Canceling {
+	if d := a.Download.Peek(); d == nil || d.Dest != dest || d.Written != downloadInitialChunk || d.Canceling {
 		t.Fatalf("opening a viewer disturbed active download: %#v", d)
 	}
 
@@ -343,7 +346,7 @@ func TestDownloadCancelPreservesExistingTargetAndKeepsUIResponsive(t *testing.T)
 	bannerBeforeCancel := a.Banner.Peek()
 	a.CancelDownload()
 	d := a.Download.Peek()
-	if d == nil || !d.Canceling || d.Dest != dest || d.Written != 64<<10 {
+	if d == nil || !d.Canceling || d.Dest != dest || d.Written != downloadInitialChunk {
 		t.Fatalf("DownloadState after CancelDownload = %#v, want active with Canceling=true", d)
 	}
 	notice := downloadWaitNotice(env, NoticeInfo, "canceled download cleanup")
@@ -551,7 +554,7 @@ func TestDownloadUnknownTotalSucceedsWithIndeterminateProgress(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 11, 6, 8, 0, 0, 0, time.UTC)
 	srcPath := home + "/unknown-size.bin"
-	data := append(bytes.Repeat([]byte("u"), 64<<10), []byte("remaining-tail")...)
+	data := append(bytes.Repeat([]byte("u"), downloadReadChunk), []byte("remaining-tail")...)
 	fsys := newFakeFS(home)
 	fsys.setFile(srcPath, data)
 	fsys.setDir(home, fileEntryWithSize(srcPath, -1, mod))
@@ -559,10 +562,9 @@ func TestDownloadUnknownTotalSucceedsWithIndeterminateProgress(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var enterOnce, releaseOnce sync.Once
-	var calls atomic.Int32
 	defer closeChannelOnce(release, &releaseOnce)
 	fsys.setReaderHook(srcPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
-		if calls.Add(1) == 2 {
+		if off > 0 {
 			closeChannelOnce(entered, &enterOnce)
 			select {
 			case <-release:
@@ -589,7 +591,7 @@ func TestDownloadUnknownTotalSucceedsWithIndeterminateProgress(t *testing.T) {
 	waitClosed(t, entered, "second read of unknown-size file")
 	env.pumpUntil("unknown-size progress update", func() bool {
 		d := a.Download.Peek()
-		return d != nil && d.Written == 64<<10 && d.UnknownTotal && d.Total == 0 && !d.Canceling
+		return d != nil && d.Written == downloadInitialChunk && d.UnknownTotal && d.Total == 0 && !d.Canceling
 	})
 	if !pathExists(part) {
 		t.Fatal(".part missing while unknown-size download is blocked")
@@ -679,17 +681,16 @@ func TestDownloadTransportReadErrorDisconnectsAndCanReconnect(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 11, 7, 9, 0, 0, 0, time.UTC)
 	srcPath := home + "/big.bin"
-	data := bytes.Repeat([]byte("R"), 192*1024)
+	data := bytes.Repeat([]byte("R"), downloadReadChunk+64*1024)
 	fsys := newFakeFS(home)
 	fsys.setFile(srcPath, data)
 	fsys.setDir(home, fileEntry(srcPath, data, mod))
 
-	var calls atomic.Int32
 	fsys.setReaderHook(srcPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
-		if calls.Add(1) == 1 {
-			return readAtBytes(r.data, p, off)
+		if off > 0 {
+			return 0, remote.Wrap(remote.KindDisconnected, "read", errors.New("socket reset mid-download"))
 		}
-		return 0, remote.Wrap(remote.KindDisconnected, "read", errors.New("socket reset mid-download"))
+		return readAtBytes(r.data, p, off)
 	})
 	env := newTestEnv(t, fsys)
 	a := env.app
@@ -750,16 +751,15 @@ func TestDisconnectCancelsDownloadAndCleansPartial(t *testing.T) {
 	home := "/home/alice"
 	mod := time.Date(2026, 11, 7, 8, 0, 0, 0, time.UTC)
 	srcPath := home + "/big.bin"
-	data := bytes.Repeat([]byte("D"), 192*1024)
+	data := bytes.Repeat([]byte("D"), downloadReadChunk+64*1024)
 	fsys := newFakeFS(home)
 	fsys.setFile(srcPath, data)
 	fsys.setDir(home, fileEntry(srcPath, data, mod))
 
 	secondRead := make(chan struct{})
 	var secondOnce sync.Once
-	var calls atomic.Int32
 	fsys.setReaderHook(srcPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
-		if calls.Add(1) == 2 {
+		if off > 0 {
 			closeChannelOnce(secondRead, &secondOnce)
 			<-ctx.Done()
 			return 0, ctx.Err()
@@ -782,7 +782,7 @@ func TestDisconnectCancelsDownloadAndCleansPartial(t *testing.T) {
 	waitClosed(t, secondRead, "second read before disconnect")
 	env.pumpUntil("download progress before disconnect", func() bool {
 		d := a.Download.Peek()
-		return d != nil && d.Written == 64<<10
+		return d != nil && d.Written == downloadInitialChunk
 	})
 	if !pathExists(part) {
 		t.Fatal(".part missing before disconnect")
@@ -819,7 +819,7 @@ func TestShutdownCancelsDownloadReleasesStreamAndRemovesPartial(t *testing.T) {
 	mod := time.Date(2026, 11, 8, 8, 0, 0, 0, time.UTC)
 	bigPath := home + "/big.bin"
 	clipPath := home + "/clip.mp4"
-	bigData := bytes.Repeat([]byte("S"), 192*1024)
+	bigData := bytes.Repeat([]byte("S"), downloadReadChunk+64*1024)
 	clipData := []byte("clip-bytes-for-shutdown")
 	fsys := newFakeFS(home)
 	fsys.setFile(bigPath, bigData)
@@ -831,9 +831,8 @@ func TestShutdownCancelsDownloadReleasesStreamAndRemovesPartial(t *testing.T) {
 
 	secondRead := make(chan struct{})
 	var secondOnce sync.Once
-	var calls atomic.Int32
 	fsys.setReaderHook(bigPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
-		if calls.Add(1) == 2 {
+		if off > 0 {
 			closeChannelOnce(secondRead, &secondOnce)
 			<-ctx.Done()
 			return 0, ctx.Err()
@@ -856,7 +855,7 @@ func TestShutdownCancelsDownloadReleasesStreamAndRemovesPartial(t *testing.T) {
 	waitClosed(t, secondRead, "download blocks before shutdown")
 	env.pumpUntil("download progress before shutdown", func() bool {
 		d := a.Download.Peek()
-		return d != nil && d.Written == 64<<10
+		return d != nil && d.Written == downloadInitialChunk
 	})
 
 	clipEntry, ok := findEntry(a.Entries.Peek(), clipPath)
@@ -938,9 +937,8 @@ func TestOldDownloadCallbacksCannotPolluteNewDownload(t *testing.T) {
 	newRelease := make(chan struct{})
 	var enterOnce, releaseOnce sync.Once
 	defer closeChannelOnce(newRelease, &releaseOnce)
-	var newCalls atomic.Int32
 	fsys.setReaderHook(newPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
-		if newCalls.Add(1) == 1 {
+		if off == 0 {
 			closeChannelOnce(newEntered, &enterOnce)
 			select {
 			case <-newRelease:
@@ -1052,7 +1050,7 @@ func TestClosingDownloadInitiatorWindowLeavesSharedDownloadRunning(t *testing.T)
 	home := "/home/alice"
 	mod := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC)
 	srcPath := home + "/shared.bin"
-	data := bytes.Repeat([]byte("0123456789abcdef"), (128<<10)/16)
+	data := bytes.Repeat([]byte("0123456789abcdef"), (downloadReadChunk+64*1024)/16)
 	fsys := newFakeFS(home)
 	fsys.setFile(srcPath, data)
 	fsys.setDir(home, fileEntry(srcPath, data, mod))
@@ -1061,9 +1059,8 @@ func TestClosingDownloadInitiatorWindowLeavesSharedDownloadRunning(t *testing.T)
 	release := make(chan struct{})
 	var enterOnce, releaseOnce sync.Once
 	defer closeChannelOnce(release, &releaseOnce)
-	var reads atomic.Int32
 	fsys.setReaderHook(srcPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
-		if reads.Add(1) == 2 {
+		if off > 0 {
 			closeChannelOnce(entered, &enterOnce)
 			select {
 			case <-release:
@@ -1087,7 +1084,7 @@ func TestClosingDownloadInitiatorWindowLeavesSharedDownloadRunning(t *testing.T)
 	waitClosed(t, entered, "shared download blocks on its second read")
 	env.pumpUntil("first chunk of shared download", func() bool {
 		d := a.Download.Peek()
-		return d != nil && d.Name == "shared.bin" && d.Dest == dest && d.Written == 64<<10 && !d.Canceling
+		return d != nil && d.Name == "shared.bin" && d.Dest == dest && d.Written == downloadInitialChunk && !d.Canceling
 	})
 
 	peer := a.OpenDirectoryInNewWindow(home)
@@ -1110,7 +1107,7 @@ func TestClosingDownloadInitiatorWindowLeavesSharedDownloadRunning(t *testing.T)
 	if a.legacyTab != peerTab {
 		t.Fatal("compatibility tab did not move to the surviving peer")
 	}
-	if d := a.Download.Peek(); d == nil || d.Dest != dest || d.Written != 64<<10 || d.Canceling {
+	if d := a.Download.Peek(); d == nil || d.Dest != dest || d.Written != downloadInitialChunk || d.Canceling {
 		t.Fatalf("closing the initiating window disturbed the download: %#v", d)
 	}
 	if !pathExists(part) {

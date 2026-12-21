@@ -26,7 +26,7 @@ import (
 // the real x/crypto/ssh server and pkg/sftp RequestServer protocol code, with
 // the in-memory POSIX filesystem from testvfs_test.go as handlers.
 type testServer struct {
-	t          *testing.T
+	t          testing.TB
 	listener   net.Listener
 	host       string
 	port       int
@@ -46,7 +46,16 @@ type testServer struct {
 	wg          sync.WaitGroup
 }
 
-func newTestServer(t *testing.T, vfs *memVFS) *testServer {
+func newTestServer(t testing.TB, vfs *memVFS) *testServer {
+	t.Helper()
+	handlers := sftp.Handlers{FileGet: vfs, FilePut: vfs, FileCmd: vfs, FileList: vfs}
+	return newTestServerWithHandlers(t, vfs, handlers)
+}
+
+// newTestServerWithHandlers starts the same in-process SSH + SFTP server with
+// arbitrary sftp.Handlers. Benchmarks use it with a virtual, allocation-free
+// file reader; vfs may be nil for those servers.
+func newTestServerWithHandlers(t testing.TB, vfs *memVFS, handlers sftp.Handlers) *testServer {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -61,10 +70,10 @@ func newTestServer(t *testing.T, vfs *memVFS) *testServer {
 		user:        "tester",
 		password:    "s3cret-password",
 		vfs:         vfs,
+		handlers:    handlers,
 		conns:       make(map[net.Conn]struct{}),
 		allowedKeys: make(map[string]bool),
 	}
-	s.handlers = sftp.Handlers{FileGet: vfs, FilePut: vfs, FileCmd: vfs, FileList: vfs}
 
 	cfg := &ssh.ServerConfig{
 		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
@@ -243,7 +252,7 @@ func (s *testServer) close() {
 	}
 }
 
-func newTestSigner(t *testing.T) ssh.Signer {
+func newTestSigner(t testing.TB) ssh.Signer {
 	t.Helper()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -335,12 +344,18 @@ func rejectAllPrompt() *promptLog {
 // startingConfig returns a password Config pointing at srv. The supplied
 // known_hosts path is usually filepath.Join(t.TempDir(), "known_hosts").
 func startingConfig(srv *testServer, knownHostsPath string) sftpfs.Config {
+	return startingConfigAt(srv.host, srv.port, srv.user, srv.password, knownHostsPath)
+}
+
+// startingConfigAt is startingConfig with an explicit endpoint, used by the
+// WAN benchmarks to dial through a latency/bandwidth proxy.
+func startingConfigAt(host string, port int, user, password, knownHostsPath string) sftpfs.Config {
 	return sftpfs.Config{
-		Host:           srv.host,
-		Port:           srv.port,
-		Username:       srv.user,
+		Host:           host,
+		Port:           port,
+		Username:       user,
 		AuthMethod:     sftpfs.AuthPassword,
-		Password:       srv.password,
+		Password:       password,
 		KnownHostsPath: knownHostsPath,
 		Timeout:        5 * time.Second,
 	}

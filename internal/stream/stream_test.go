@@ -23,8 +23,10 @@ import (
 	"linux-file-look/internal/remote"
 )
 
-// maxStreamRead bounds any single ReadAt issued by ServeContent's copy loop.
-const maxStreamRead = 64 << 10
+// maxStreamRead bounds any single ReadAt issued by the content read layer.
+// It is the prefetch chunk size (bounded read-ahead), not the old 32-64 KiB
+// per-ServeContent-read limit.
+const maxStreamRead = streamPrefetchChunk
 
 func wantHeader(t *testing.T, h http.Header, key, want string) {
 	t.Helper()
@@ -2500,7 +2502,9 @@ func TestConcurrentRequestsUseIndependentReaders(t *testing.T) {
 
 func TestStreamingBoundedBuffer(t *testing.T) {
 	t.Run("full read uses bounded chunks", func(t *testing.T) {
-		const size = 300 << 10
+		// Larger than one prefetch chunk so bounded, repeated read-ahead is
+		// exercised rather than a single full-file ReadAt.
+		const size = 5 << 20
 		fs := &fakeFS{size: size}
 		env := newTestEnv(t, fs, "/videos/clip.mp4")
 		resp, body := doRequest(t, env.client, http.MethodGet, env.tok.URL, nil)
@@ -2518,6 +2522,9 @@ func TestStreamingBoundedBuffer(t *testing.T) {
 		minCalls := int((size + maxStreamRead - 1) / maxStreamRead)
 		if s.ReadCalls < minCalls {
 			t.Fatalf("ReadCalls=%d, want at least %d bounded reads", s.ReadCalls, minCalls)
+		}
+		if s.Lens[0] != streamPrefetchInitial {
+			t.Fatalf("first ReadAt len = %d, want %d (small first fill)", s.Lens[0], streamPrefetchInitial)
 		}
 		if s.MaxChunk <= 0 || s.MaxChunk > maxStreamRead {
 			t.Fatalf("maxChunk=%d, want 1..%d", s.MaxChunk, maxStreamRead)
@@ -2539,7 +2546,9 @@ func TestStreamingBoundedBuffer(t *testing.T) {
 
 	t.Run("large file does not read ahead unboundedly", func(t *testing.T) {
 		const size = 64 << 20 // 64 MiB virtual file
-		const prefixLen = 96 << 10
+		// Consume less than the first bounded fill so the next ReadAt starts
+		// beyond the consumed prefix and blocks in the hook.
+		const prefixLen = streamPrefetchInitial / 2
 		fs := &fakeFS{size: size}
 		blocked := make(chan struct{}, 1)
 		fs.readHook = func(r *fakeReader, p []byte, off int64) (int, error) {
@@ -2592,10 +2601,22 @@ func TestStreamingBoundedBuffer(t *testing.T) {
 			t.Fatal("server never reached a read beyond the consumed prefix")
 		}
 		snap := fs.readerSnaps()[0]
+		if len(snap.Lens) < 2 {
+			t.Fatalf("ReadAt calls = %d, want first small fill plus blocked second fill", len(snap.Lens))
+		}
+		if snap.Lens[0] != streamPrefetchInitial {
+			t.Fatalf("first ReadAt len = %d, want %d", snap.Lens[0], streamPrefetchInitial)
+		}
+		if snap.Lens[1] > streamPrefetchChunk {
+			t.Fatalf("second ReadAt len = %d, want <= %d", snap.Lens[1], streamPrefetchChunk)
+		}
 		if snap.TotalRead >= prefixLen+maxStreamRead {
 			t.Fatalf("remote read-ahead = %d bytes after consuming %d; want < %d", snap.TotalRead, prefixLen, prefixLen+maxStreamRead)
 		}
-		if snap.TotalRead >= size/100 {
+		if snap.TotalRead > int64(streamPrefetchInitial+streamPrefetchChunk) {
+			t.Fatalf("remote read-ahead = %d bytes exceeds bounded prefetch %d", snap.TotalRead, streamPrefetchInitial+streamPrefetchChunk)
+		}
+		if snap.TotalRead >= size/2 {
 			t.Fatalf("remote read-ahead = %d bytes, far too close to file size %d", snap.TotalRead, size)
 		}
 		if snap.MaxChunk <= 0 || snap.MaxChunk > maxStreamRead {

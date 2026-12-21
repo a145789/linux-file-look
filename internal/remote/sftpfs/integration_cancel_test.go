@@ -200,7 +200,7 @@ func (s *appMemSecrets) Delete(key string) error {
 // appHarness runs the App's posted closures on the test goroutine, standing in
 // for the native UI thread.
 type appHarness struct {
-	t  *testing.T
+	t  testing.TB
 	a  *app.App
 	mu sync.Mutex
 	q  []func()
@@ -248,8 +248,15 @@ func (h *appHarness) settle() {
 
 func newAppHarness(t *testing.T, srv *testServer) *appHarness {
 	t.Helper()
+	return newAppHarnessAt(t, srv.host, srv.port, srv.user, srv.password, "/docs")
+}
+
+// newAppHarnessAt builds the app harness against an explicit SFTP endpoint
+// (the WAN benchmarks point it at the proxy in front of the test server).
+func newAppHarnessAt(t testing.TB, host string, port int, user, password, startPath string) *appHarness {
+	t.Helper()
 	khPath := filepath.Join(t.TempDir(), "known_hosts")
-	boot, err := sftpfs.Dial(context.Background(), startingConfig(srv, khPath), acceptAllPrompt().prompt)
+	boot, err := sftpfs.Dial(context.Background(), startingConfigAt(host, port, user, password, khPath), acceptAllPrompt().prompt)
 	if err != nil {
 		t.Fatalf("bootstrap known_hosts: %v", err)
 	}
@@ -279,8 +286,8 @@ func newAppHarness(t *testing.T, srv *testServer) *appHarness {
 	})
 	t.Cleanup(func() { a.Shutdown() })
 	if warning, err := a.SubmitConnection(app.ConnectionInput{
-		Name: "integration", Host: srv.host, Port: srv.port, Username: srv.user,
-		AuthMethod: sftpfs.AuthPassword, Password: srv.password, StartPath: "/docs",
+		Name: "integration", Host: host, Port: port, Username: user,
+		AuthMethod: sftpfs.AuthPassword, Password: password, StartPath: startPath,
 	}); err != nil {
 		t.Fatalf("SubmitConnection: %v (warning=%q)", err, warning)
 	}

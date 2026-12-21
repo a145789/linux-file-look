@@ -79,6 +79,9 @@ type Service struct {
 	errHandler ErrorHandler
 	closed     bool
 
+	// prefetch bounds read-ahead buffers held by concurrent requests.
+	prefetch *prefetchBudget
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -101,12 +104,13 @@ func New() (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{
-		ln:     ln,
-		addr:   ln.Addr().String(),
-		active: make(map[string]*activeToken),
-		ctx:    ctx,
-		cancel: cancel,
-		done:   make(chan struct{}),
+		ln:       ln,
+		addr:     ln.Addr().String(),
+		active:   make(map[string]*activeToken),
+		ctx:      ctx,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		prefetch: newPrefetchBudget(streamPrefetchBudget),
 	}
 	s.baseURL = "http://" + s.addr
 	s.handler = http.HandlerFunc(s.serveHTTP)
@@ -384,10 +388,18 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 
 	// ServeContent owns HTTP Range parsing, 200/206/416 responses, HEAD and
-	// conditional requests. The wrapper records remote read failures and the
-	// number of response-body bytes because ServeContent does not return a
-	// body-copy error, and it deliberately hides the underlying ReaderFrom.
-	content := &trackedReadSeeker{ReadSeeker: io.NewSectionReader(reader, 0, tok.size)}
+	// conditional requests. The prefetch reader bounds remote read-ahead to
+	// the current response/file range and the request's prefetch budget; the
+	// wrapper records remote read failures and the number of response-body
+	// bytes because ServeContent does not return a body-copy error, and it
+	// deliberately hides the underlying ReaderFrom.
+	var budget *prefetchBudget
+	if r.Method == http.MethodGet {
+		budget = s.prefetch
+	}
+	contentReader := newPrefetchReader(reader, tok.size, responseByteSpans(r, tok.size), budget)
+	defer contentReader.release()
+	content := &trackedReadSeeker{ReadSeeker: contentReader}
 	out := &streamResponseWriter{ResponseWriter: w, head: r.Method == http.MethodHead}
 	http.ServeContent(out, r, tok.path, time.Time{}, content)
 
@@ -456,7 +468,11 @@ func (r *trackedReadSeeker) Read(p []byte) (int, error) {
 	if err == nil && n == 0 && len(p) > 0 {
 		err = io.ErrNoProgress
 	}
-	if err != nil && !errors.Is(err, io.EOF) {
+	// Only a bare io.EOF is the normal end of the representation. A
+	// classified remote error can wrap io.EOF (for example a lost
+	// connection); record it so the handler reports the real failure instead
+	// of turning it into a generic unexpected-EOF truncation.
+	if err != nil && err != io.EOF {
 		r.mu.Lock()
 		if r.err == nil {
 			r.err = err
