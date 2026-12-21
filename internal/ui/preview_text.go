@@ -40,9 +40,10 @@ func previewTextView(p *app.PreviewModel) {
 }
 
 // previewSourceArea renders a text file as a read-only code view with line
-// numbers and soft wrapping. When the file's name, or its shebang for a file
-// without a known extension, names a language MyGo knows, the code is
-// syntax-highlighted; everything else stays plain text between the numbers.
+// numbers and soft wrapping. When the file's name, its shebang, or one of
+// the preview's extra script and config languages names a highlighter (see
+// previewSourceLanguage), the code is syntax-highlighted; everything else
+// stays plain text between the numbers.
 func previewSourceArea(name, text string, markdown bool) mgo.Element {
 	return previewSourceEditor(previewSourceState(name, text, markdown))
 }
@@ -57,7 +58,7 @@ func previewSourceArea(name, text string, markdown bool) mgo.Element {
 // surface (folding marks, the active line, whitespace dots, carets) are off.
 func previewSourceState(name, text string, markdown bool) *editor.State {
 	buf := editor.NewBuffer(text)
-	lang := editor.LanguageForText(name, text)
+	lang := previewSourceLanguage(name, text)
 	if markdown {
 		lang = editor.LanguageNamed("Markdown")
 	}
@@ -76,13 +77,25 @@ func previewSourceState(name, text string, markdown bool) *editor.State {
 		NoScrollPastEnd: true,
 		CursorShape:     editor.CursorNone,
 		KeepScrollbars:  true,
-		Theme: &editor.Theme{
-			Background:       colCodeBg,
-			LineNumber:       s.Palette.TextMuted,
-			ActiveLineNumber: s.Palette.TextMuted,
-			GutterBorder:     colDivider,
-		},
+		Theme:           previewSourceTheme(),
 	}
+}
+
+// previewSourceTheme is MyGo's default editor palette with the preview's
+// surface colours and one addition: variables ($name in shells, PowerShell
+// and Perl, %name% in batch, declared variables in other languages) take an
+// accent colour instead of blending into the text.
+func previewSourceTheme() *editor.Theme {
+	th := &editor.Theme{
+		Background:       colCodeBg,
+		LineNumber:       s.Palette.TextMuted,
+		ActiveLineNumber: s.Palette.TextMuted,
+		GutterBorder:     colDivider,
+	}
+	th.Tokens[editor.TokenVariable] = editor.TokenStyle{
+		Color: s.LightDark(s.Hex("#0550ae"), s.Hex("#79c0ff")),
+	}
+	return th
 }
 
 // previewSourceEditor mounts a prepared source state. The editor scrolls

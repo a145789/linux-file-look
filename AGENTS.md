@@ -29,7 +29,7 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - 文本候选先做单次后台预检（同一路径并发请求合并，不重读）：最多读前 `256 KiB`，先嗅探前 `8 KiB`；含 NUL 或非法 UTF-8 字节比例 >10% 判为二进制 → 丢弃结果、不建窗、不注册。单个激活只发定向 `NoticeInfo`「不支持预览此类型」；批量只计入跳过数。空文件与读取错误仍建可重试查看窗并复用预检结果。超过 256 KiB 明确提示截断。
 - 多选批量预览：N 计所选普通文件（含已知二进制，不含目录 / 符号链接）；全部探测与打开结算后，仅当跳过数 K>0 时在发起标签当前浏览窗发一条汇总通知；标签关闭 / 断线 / 取消时不发通知、不建迟到查看窗。
 - 图片上限：远程大小 64 MiB、单边 16384 px、总像素约 1 亿（解码前用 `DecodeConfig` 拒绝超限声明）；GIF 只显示首帧；损坏 / 超限给错误说明与下载入口，不崩溃。
-- 文本 / 代码视图用 MyGo 只读 `ui/editor`（`ReadOnly`、`SoftWrap`、`LineNumbersOn`，关闭折叠 / 当前行 / 自动闭合 / 光标等编辑装饰）；行号由 gutter 绘制，不进入复制文本；`editor.LanguageForText` 按文件名 / 扩展名 / shebang 识别语言，识别不到只显示行号。Markdown 非空且已解析时顶部显示「预览 / 源码」分段（默认预览；切换不重读、不改 `PreviewModel`；新模型 / 重试重置为预览）。
+- 文本 / 代码视图用 MyGo 只读 `ui/editor`（`ReadOnly`、`SoftWrap`、`LineNumbersOn`，关闭折叠 / 当前行 / 自动闭合 / 光标等编辑装饰）；行号由 gutter 绘制，不进入复制文本。语言识别入口是 `preview_language.go` 的 `previewSourceLanguage`：先用 `editor.LanguageForText`（文件名 / 扩展名 / shebang），识别不到再映射预览补充的名字（`.jsonl/.ndjson/.geojson→JSON`、`.es6→JavaScript`、`.phtml→PHP`、`.ru→Ruby`、额外 shell 启动文件、`Dockerfile.*`/`Containerfile.*`、`Makefile.*`、`cpanfile`、`bun` shebang→JavaScript 等；`.json5/.jsonc`、`.bashrc`、`.envrc` 已由 MyGo 内置识别），并使用 MyGo 没有的脚本/配置语言：PowerShell（`.ps1/.psm1/.psd1`，`pwsh/powershell`）、Windows 批处理（`.bat/.cmd`，自写逐行 tokenizer：`::`/`REM` 注释、`%var%`/`!var!`、标签、关键字、字符串）、Perl（`.pl/.pm`，`perl`）、AWK（`.awk`，`awk/gawk/mawk/nawk`）、dotenv（`.env`、`.env.*`、`*.env`）；均为纯着色定义，不执行也不改文本，MyGo 内置语言优先。预览主题在 MyGo 默认配色上给 `TokenVariable` 加深/浅色强调色（shell、PowerShell、批处理、Perl 的变量可见）。识别不到只显示行号。Markdown 非空且已解析时顶部显示「预览 / 源码」分段（默认预览；切换不重读、不改 `PreviewModel`；新模型 / 重试重置为预览；源码侧强制 Markdown）。
 
 **生命周期、线程与取消**
 
@@ -77,7 +77,8 @@ internal/stream/       127.0.0.1 回环 HTTP Range 服务、多 token 独立撤�
 internal/app/          App 状态机：连接 / 凭据 / 主机指纹、BrowserWindow / BrowserTab、Viewer / previewProbe / previewBatch、
                        导航 / 历史 / 排序 / 隐藏文件、下载、Quick Access、Notice 序列；只在 UI 线程改信号
 internal/ui/           原生视图：Root / browserRoot、标签条、窗口管理 windowManager、工具栏 / 地址栏、侧栏、
-                       文件表 / 右键菜单 / 状态栏、顶部横幅 / 右下角通知、独立查看窗 preview_*、连接与指纹弹窗、theme / icons
+                       文件表 / 右键菜单 / 状态栏、顶部横幅 / 右下角通知、独立查看窗 preview_*（preview_language.go 补充脚本语言与识别）、
+                       连接与指纹弹窗、theme / icons
 tools/testsftp/        本地只读 SFTP 验收夹具（不参与产品逻辑）
 CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告，不代表已实施；不是规范
 ```
@@ -103,7 +104,7 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告，
 
 ## 测试与验证现状
 
-- 自动化（不依赖真实服务器）：`internal/app` 用 fake FS / Connector / Secrets 与可控调度覆盖连接、凭据、主机指纹、多标签窗口、Quick Access、查看器与批量预检、下载、通知；`internal/ui` 用 `ui.NewTester` 覆盖交互、布局几何、通知计时、只读编辑器行号 / 折行 / 复制 / 高亮、Markdown 渲染与源码切换；`internal/remote/sftpfs` 用真实 `x/crypto/ssh` + `pkg/sftp` 回环测试服务器覆盖认证、known_hosts、取消隔离、wrapped EOF 与跨层 token 集成；`internal/stream` 用 `httptest` + fake `ReaderAt` 覆盖 Range、多 token、撤销；`preview` / `config` 覆盖边界与降级。
+- 自动化（不依赖真实服务器）：`internal/app` 用 fake FS / Connector / Secrets 与可控调度覆盖连接、凭据、主机指纹、多标签窗口、Quick Access、查看器与批量预检、下载、通知；`internal/ui` 用 `ui.NewTester` 覆盖交互、布局几何、通知计时、只读编辑器行号 / 折行 / 复制 / 高亮、Markdown 渲染与源码切换，以及 `preview_language_test.go` 的语言识别表（主流、脚本、shebang）、token 种类与真实渲染像素差异（JSON、Shell、JS、Python、Go、Rust、YAML、SQL、HTML/CSS、Ruby、PHP、Lua、PowerShell、批处理、Perl、AWK、dotenv 等与同文本 `.txt` 对比）；`internal/remote/sftpfs` 用真实 `x/crypto/ssh` + `pkg/sftp` 回环测试服务器覆盖认证、known_hosts、取消隔离、wrapped EOF 与跨层 token 集成；`internal/stream` 用 `httptest` + fake `ReaderAt` 覆盖 Range、多 token、撤销；`preview` / `config` 覆盖边界与降级。
 - 真实桌面复验（提交 `21e9daf`，隔离 APPDATA + 回环 testsftp）覆盖：指纹确认、密码连接与列表、`+` 紧邻标签及 Ctrl+T/W、Ctrl+L 失焦恢复面包屑、Markdown / 文本 / 图片预览与去重、不支持预览 toast 的 5 秒消失与关闭。预览增强（行号、语法高亮、Markdown 源码切换）由 `ui.Tester` 与人工截图核对覆盖，未在真实桌面重走查。
 - 未实机验证，不要宣称已验证：真实 MP4 / 系统解码器与多视频同播、下载保存对话框、真实 OS 符号链接、真实远程 Linux / WAN 链路、真实右键菜单（automation 限制，仅组件测试）、正常退出路径；本机无 C 编译器，`-race` 未跑。改动后重新跑测试并如实报告实测范围。
 - 除非用户明确要求，不执行 git commit / push。

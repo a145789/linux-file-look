@@ -9,7 +9,7 @@
 - 像资源管理器一样浏览远程文件夹：双击进入、前进 / 后退 / 上一级、直接输入路径、排序、显示隐藏文件。
 - **标签页和多窗口**：一个窗口里开多个标签；标签可以拖出来变成独立窗口；同一个目录也能在新窗口里打开。
 - **预览文件**：双击文件，在独立的小窗口里查看，可以同时打开多个。
-  - **文本和代码**：带行号、自动换行，常见编程语言有语法高亮（Go、Python、JS/TS、Java、Shell、JSON、YAML、SQL、HTML/CSS、Makefile、Dockerfile 等）。
+  - **文本和代码**：带行号、自动换行。常见编程语言和脚本都有语法高亮：Go、Python、JavaScript/TypeScript、Java、C/C++、Rust、Shell、JSON、YAML、TOML、SQL、HTML/CSS、Ruby、PHP、Lua，以及 Perl、PowerShell、Windows 批处理、AWK、`.env` 配置、Makefile、Dockerfile 等。常见写法也能认出来，比如 `.jsonl`、`.mjs`、`.bashrc`、`.env.local`、`Dockerfile.dev`；脚本第一行写了 `#!/bin/bash`、`#!/usr/bin/env python3`、`#!/usr/bin/env node` 之类，即使没有扩展名也会按对应语言着色。
   - **Markdown**：默认显示排版后的效果，顶部可切换「预览 / 源码」。
   - **图片**：JPG、PNG、GIF（第一帧）、WebP、BMP，自动适应窗口大小。
   - **视频**：支持播放 / 暂停、拖动进度、音量、全屏。
