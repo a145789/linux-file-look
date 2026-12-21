@@ -36,6 +36,9 @@ func TestPreviewLimitConstants(t *testing.T) {
 	if ImageMaxPixels != 100_000_000 {
 		t.Errorf("ImageMaxPixels = %d, want 100000000", ImageMaxPixels)
 	}
+	if ImageDisplayMaxSide != 4096 {
+		t.Errorf("ImageDisplayMaxSide = %d, want 4096", ImageDisplayMaxSide)
+	}
 }
 
 func testPatternImage(width, height int) *image.RGBA {
@@ -453,6 +456,145 @@ func TestDecodeImageRejectsOversizedSlice(t *testing.T) {
 	}
 	if !strings.Contains(ImageFriendlyError(err), "过大") {
 		t.Fatalf("friendly message = %q, want oversize explanation", ImageFriendlyError(err))
+	}
+}
+
+func TestDownscaleImage(t *testing.T) {
+	t.Run("nil image and non-positive limit return original", func(t *testing.T) {
+		if got := DownscaleImage(nil, 4); got != nil {
+			t.Fatalf("DownscaleImage(nil, 4) = %v, want nil", got)
+		}
+		src := testPatternImage(8, 4)
+		for _, limit := range []int{0, -1} {
+			if got := DownscaleImage(src, limit); got != src {
+				t.Fatalf("DownscaleImage(src, %d) copied or changed the image", limit)
+			}
+		}
+	})
+
+	tests := []struct {
+		name          string
+		width, height int
+		maxSide       int
+		wantWidth     int
+		wantHeight    int
+		wantSame      bool
+	}{
+		{name: "within limit unchanged", width: 8, height: 4, maxSide: 8, wantWidth: 8, wantHeight: 4, wantSame: true},
+		{name: "smaller unchanged", width: 3, height: 2, maxSide: 4096, wantWidth: 3, wantHeight: 2, wantSame: true},
+		{name: "wide", width: 8, height: 4, maxSide: 4, wantWidth: 4, wantHeight: 2},
+		{name: "tall", width: 4, height: 8, maxSide: 4, wantWidth: 2, wantHeight: 4},
+		{name: "square", width: 5, height: 5, maxSide: 4, wantWidth: 4, wantHeight: 4},
+		{name: "extreme wide keeps one pixel high", width: 9, height: 1, maxSide: 4, wantWidth: 4, wantHeight: 1},
+		{name: "extreme tall keeps one pixel wide", width: 1, height: 9, maxSide: 4, wantWidth: 1, wantHeight: 4},
+		{name: "display limit wide", width: 5000, height: 8, maxSide: ImageDisplayMaxSide, wantWidth: 4096, wantHeight: 6},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := testPatternImage(tt.width, tt.height)
+			got := DownscaleImage(src, tt.maxSide)
+			if tt.wantSame {
+				if got != src {
+					t.Fatal("image within limit should be returned unchanged")
+				}
+				return
+			}
+			rgba, ok := got.(*image.RGBA)
+			if !ok {
+				t.Fatalf("DownscaleImage returned %T, want *image.RGBA", got)
+			}
+			wantRect := image.Rect(0, 0, tt.wantWidth, tt.wantHeight)
+			if rgba.Rect != wantRect {
+				t.Fatalf("bounds = %v, want %v", rgba.Rect, wantRect)
+			}
+			if rgba.Stride != tt.wantWidth*4 {
+				t.Fatalf("stride = %d, want %d", rgba.Stride, tt.wantWidth*4)
+			}
+			if len(rgba.Pix) != tt.wantWidth*tt.wantHeight*4 || cap(rgba.Pix) != len(rgba.Pix) {
+				t.Fatalf("pixels len=%d cap=%d, want tight %d bytes", len(rgba.Pix), cap(rgba.Pix), tt.wantWidth*tt.wantHeight*4)
+			}
+		})
+	}
+
+	t.Run("non-zero source origin", func(t *testing.T) {
+		src := image.NewRGBA(image.Rect(10, 20, 18, 24))
+		for i := 0; i < len(src.Pix); i += 4 {
+			src.Pix[i], src.Pix[i+1], src.Pix[i+2], src.Pix[i+3] = 240, 20, 10, 255
+		}
+		got := DownscaleImage(src, 4)
+		rgba, ok := got.(*image.RGBA)
+		if !ok {
+			t.Fatalf("DownscaleImage returned %T, want *image.RGBA", got)
+		}
+		if rgba.Rect != image.Rect(0, 0, 4, 2) {
+			t.Fatalf("bounds = %v, want (0,0)-(4,2)", rgba.Rect)
+		}
+		for y := 0; y < 2; y++ {
+			for x := 0; x < 4; x++ {
+				gotColor := rgba.RGBAAt(x, y)
+				if gotColor.A != 255 || gotColor.R < 200 || gotColor.G > 60 || gotColor.B > 40 {
+					t.Fatalf("pixel (%d,%d) = %#v, want opaque source red", x, y, gotColor)
+				}
+			}
+		}
+	})
+
+	t.Run("alpha is downscaled premultiplied", func(t *testing.T) {
+		src := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+		src.SetNRGBA(0, 0, color.NRGBA{R: 255, G: 0, B: 0, A: 255})
+		src.SetNRGBA(1, 0, color.NRGBA{R: 0, G: 0, B: 255, A: 0})
+		got := DownscaleImage(src, 1)
+		rgba, ok := got.(*image.RGBA)
+		if !ok {
+			t.Fatalf("DownscaleImage returned %T, want *image.RGBA", got)
+		}
+		c := rgba.RGBAAt(0, 0)
+		if c.R < 120 || c.R > 136 || c.A < 120 || c.A > 136 || c.G > 4 || c.B > 4 {
+			t.Fatalf("premultiplied alpha pixel = %#v, want about R=128 A=128 with no blue bleed", c)
+		}
+	})
+}
+
+func TestDownscaleImageAcrossFormats(t *testing.T) {
+	base := testPatternImage(7, 5)
+	tests := []struct {
+		name       string
+		data       []byte
+		wantWidth  int
+		wantHeight int
+		wantFormat string
+		firstGIF   bool
+	}{
+		{name: "PNG", data: encodePNGForTest(t, base), wantWidth: 7, wantHeight: 5, wantFormat: "png"},
+		{name: "JPEG", data: encodeJPEGForTest(t, base), wantWidth: 7, wantHeight: 5, wantFormat: "jpeg"},
+		{name: "GIF first frame", data: encodeAnimatedGIFForTest(t, 7, 5), wantWidth: 7, wantHeight: 5, wantFormat: "gif", firstGIF: true},
+		{name: "BMP", data: encodeBMPForTest(t, base), wantWidth: 7, wantHeight: 5, wantFormat: "bmp"},
+		{name: "WebP", data: readWebPFixture(t), wantWidth: 150, wantHeight: 100, wantFormat: "webp"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := DecodeImage(tt.data)
+			if err != nil {
+				t.Fatalf("DecodeImage: %v", err)
+			}
+			if res.Width != tt.wantWidth || res.Height != tt.wantHeight || res.Format != tt.wantFormat {
+				t.Fatalf("DecodeImage = %dx%d %q, want %dx%d %q", res.Width, res.Height, res.Format, tt.wantWidth, tt.wantHeight, tt.wantFormat)
+			}
+			got := DownscaleImage(res.Image, 4)
+			rgba, ok := got.(*image.RGBA)
+			if !ok {
+				t.Fatalf("DownscaleImage returned %T, want *image.RGBA", got)
+			}
+			if rgba.Rect != image.Rect(0, 0, 4, 2) {
+				t.Fatalf("bounds = %v, want (0,0)-(4,2)", rgba.Rect)
+			}
+			if tt.firstGIF {
+				c := rgba.RGBAAt(0, 0)
+				if c.R < 200 || c.G > 60 || c.B > 60 || c.A != 255 {
+					t.Fatalf("GIF first pixel = %#v, want first-frame red", c)
+				}
+			}
+		})
 	}
 }
 

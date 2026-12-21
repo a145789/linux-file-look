@@ -248,6 +248,78 @@ func TestViewerImageVariants(t *testing.T) {
 	}
 }
 
+func TestRunPreviewTaskPreparesImageBitmap(t *testing.T) {
+	home := "/home/alice"
+	imagePath := home + "/wide.png"
+	data := testPNG(t, 5000, 8)
+	fsys := newFakeFS(home)
+	fsys.setFile(imagePath, data)
+	entry := fileEntry(imagePath, data, time.Date(2026, 10, 2, 8, 0, 0, 0, time.UTC))
+
+	type outcome struct {
+		result *previewTaskResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	// The task is CPU-bound preparation, as in Viewer.reload's background goroutine.
+	go func() {
+		result, err := runPreviewTask(context.Background(), fsys, entry, preview.KindImage)
+		done <- outcome{result: result, err: err}
+	}()
+
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(defaultWait):
+		t.Fatal("runPreviewTask did not finish")
+	}
+	if got.err != nil {
+		t.Fatalf("runPreviewTask: %v", got.err)
+	}
+	if got.result == nil || got.result.bitmap == nil {
+		t.Fatalf("runPreviewTask result = %+v, want prepared bitmap", got.result)
+	}
+	if got.result.imageWidth != 5000 || got.result.imageHeight != 8 {
+		t.Fatalf("original dimensions = %dx%d, want 5000x8", got.result.imageWidth, got.result.imageHeight)
+	}
+	if w, h := got.result.bitmap.Size(); w != preview.ImageDisplayMaxSide || h != 6 {
+		t.Fatalf("bitmap size = %dx%d, want 4096x6", w, h)
+	}
+	if !fsys.allReadersClosed() {
+		t.Fatalf("image task readers left open: %v", fsys.readerSnapshot())
+	}
+}
+
+func TestViewerImageKeepsOriginalDimensionsWhenBitmapIsDownscaled(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 10, 2, 8, 0, 0, 0, time.UTC)
+	imagePath := home + "/wide.png"
+	data := testPNG(t, 5000, 8)
+	fsys := newFakeFS(home)
+	fsys.setFile(imagePath, data)
+	fsys.setDir(home, fileEntry(imagePath, data, mod))
+	env := newTestEnv(t, fsys)
+	env.connectOK()
+
+	v := env.activateViewer(imagePath)
+	m := env.waitViewer("wide image viewer", v, PreviewReady)
+	if m.Kind != PreviewImage || m.Image == nil || m.Name != "wide.png" || m.TypeLabel != "PNG" {
+		t.Fatalf("wide image viewer = %+v", m)
+	}
+	if m.ImageWidth != 5000 || m.ImageHeight != 8 {
+		t.Fatalf("header dimensions = %dx%d, want original 5000x8", m.ImageWidth, m.ImageHeight)
+	}
+	if w, h := m.Image.Size(); w != 4096 || h != 6 {
+		t.Fatalf("display bitmap size = %dx%d, want 4096x6", w, h)
+	}
+	if m.Size != int64(len(data)) || !m.CanDownload || m.CanRetry || m.Message != "" {
+		t.Fatalf("wide image metadata/flags = %+v", m)
+	}
+	if !fsys.allReadersClosed() {
+		t.Fatalf("image viewer readers left open: %v", fsys.readerSnapshot())
+	}
+}
+
 // TestViewerVideoTokensAndIndependentRevocation keeps the URL/token shape
 // checks of the old single preview pane, but validates the new lifetime rule:
 // every video viewer owns an independent token. Opening a second video or

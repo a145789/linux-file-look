@@ -14,9 +14,11 @@ import (
 )
 
 type previewTaskResult struct {
-	text     preview.TextResult
-	image    *preview.ImageResult
-	markdown *richtext.Text
+	text        preview.TextResult
+	bitmap      *ui.Bitmap
+	imageWidth  int
+	imageHeight int
+	markdown    *richtext.Text
 }
 
 func previewBase(entry remote.Entry, ordinary bool) PreviewModel {
@@ -350,7 +352,24 @@ func runPreviewTask(ctx context.Context, fs remote.FS, entry remote.Entry, kind 
 		if err != nil {
 			return nil, err
 		}
-		return &previewTaskResult{image: decoded}, nil
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// Downscale and bitmap conversion are CPU-bound; doing both here keeps
+		// them off the UI thread. finish only publishes the prepared bitmap.
+		display := preview.DownscaleImage(decoded.Image, preview.ImageDisplayMaxSide)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		bitmap := ui.NewBitmap(display)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return &previewTaskResult{
+			bitmap:      bitmap,
+			imageWidth:  decoded.Width,
+			imageHeight: decoded.Height,
+		}, nil
 	}
 
 	text, err := preview.ReadText(reader, entry.Size)
@@ -457,7 +476,7 @@ func (v *Viewer) finish(kind preview.Kind, result *previewTaskResult, err error)
 	}
 	base := previewBase(entry, ordinary)
 	if kind == preview.KindImage {
-		if result.image == nil {
+		if result.bitmap == nil {
 			m := base
 			m.Phase = PreviewError
 			m.Kind = PreviewImage
@@ -465,15 +484,14 @@ func (v *Viewer) finish(kind preview.Kind, result *previewTaskResult, err error)
 			v.Preview.Set(&m)
 			return
 		}
-		bitmap := ui.NewBitmap(result.image.Image)
 		m := base
 		m.Phase = PreviewReady
 		m.Kind = PreviewImage
-		m.Image = bitmap
-		m.ImageWidth = result.image.Width
-		m.ImageHeight = result.image.Height
+		m.Image = result.bitmap
+		m.ImageWidth = result.imageWidth
+		m.ImageHeight = result.imageHeight
 		v.Preview.Set(&m)
-		a.logf("viewer ready id=%s path=%q kind=image %dx%d", v.ID, entry.Path, result.image.Width, result.image.Height)
+		a.logf("viewer ready id=%s path=%q kind=image %dx%d", v.ID, entry.Path, result.imageWidth, result.imageHeight)
 		return
 	}
 

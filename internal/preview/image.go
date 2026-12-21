@@ -10,6 +10,7 @@ import (
 	_ "image/png"
 
 	_ "golang.org/x/image/bmp"
+	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
 
@@ -20,6 +21,9 @@ const (
 	ImageMaxSide = 16384
 	// ImageMaxPixels 是图片允许的最大总像素数（约 1 亿）。
 	ImageMaxPixels = 100_000_000
+	// ImageDisplayMaxSide 是交给显示位图的单边最大像素数。更大的图片
+	// 仍可按上面的上限完整解码，只为显示等比缩小；原始尺寸另行保留。
+	ImageDisplayMaxSide = 4096
 )
 
 var (
@@ -134,6 +138,30 @@ func DecodeImage(data []byte) (*ImageResult, error) {
 		Width:  width,
 		Height: height,
 	}, nil
+}
+
+// DownscaleImage 返回用于显示的图片：当任一边超过 maxSide 时，按原宽高比
+// 用 ApproxBiLinear 缩小到单边不超过 maxSide 的紧致、零原点、预乘 RGBA；
+// 否则原样返回，不放大也不复制。maxSide<=0 或 nil 图片原样返回。
+// 它只影响显示位图，不改变 DecodeImage 的尺寸上限、格式或首帧语义。
+func DownscaleImage(img image.Image, maxSide int) image.Image {
+	if img == nil || maxSide <= 0 {
+		return img
+	}
+	bounds := img.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
+	if width <= 0 || height <= 0 || (width <= maxSide && height <= maxSide) {
+		return img
+	}
+	targetWidth, targetHeight := maxSide, maxSide
+	if width > height {
+		targetHeight = max(1, int(int64(height)*int64(maxSide)/int64(width)))
+	} else {
+		targetWidth = max(1, int(int64(width)*int64(maxSide)/int64(height)))
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, targetWidth, targetHeight))
+	xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, bounds, xdraw.Over, nil)
+	return dst
 }
 
 // decodeConfigSafely 隔离畸形样本可能触发的解码器 panic；配置解析阶段只读取
