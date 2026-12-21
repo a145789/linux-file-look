@@ -567,3 +567,64 @@ func TestShellThumbnailKeepsSortSelectionMenuRowHeightAndPreview(t *testing.T) {
 	})
 	shellTestCheckDiagnostics(t, tt)
 }
+
+func TestShellThumbnailNewImageAfterRefreshKeepsHelperActive(t *testing.T) {
+	fs := shellTestNewFS()
+	now := time.Date(2026, 12, 20, 10, 30, 0, 0, time.UTC)
+	photo := uiFileEntry("/home/u/photo.png", 100, now.Add(-80*time.Minute))
+	fs.setDir("/home/u", append(fs.dirs["/home/u"], photo)...)
+	p := newUIThumbProvider(func(ctx context.Context, req thumbhelper.Request) (thumbhelper.Result, error) {
+		return thumbhelper.Result{Status: thumbhelper.StatusOK, Format: thumbhelper.FormatPNG, Width: 8, Height: 6, Data: uiThumbPNG(t)}, nil
+	})
+	h := uiThumbMount(t, fs, p, 1000, 700)
+	tt := h.tt
+	h.connect("sftp.example.test", "alice", 22)
+	if err := h.a.EnableThumbnails(); err != nil {
+		t.Fatalf("EnableThumbnails: %v", err)
+	}
+	h.waitFor("existing photo thumbnail active", func() bool {
+		tab := h.a.BrowserWindows()[0].ActiveTabPeek()
+		return h.a.ThumbnailState.Peek().Active && h.a.ThumbnailFor(tab, photo).Bitmap != nil
+	})
+
+	// A new image appears and the directory refreshes, as after an upload or
+	// an external change. Existing cached thumbnails are invalidated, then
+	// both the old and new visible image rows request thumbnails together.
+	fs.addFile("/home/u/new.png", []byte("new image bytes"))
+	tab := h.a.BrowserWindows()[0].ActiveTabPeek()
+	tab.Refresh()
+	var newEntry remote.Entry
+	h.waitFor("new image listed and thumbnailed", func() bool {
+		if tab.NavPhase.Peek() != app.NavReady {
+			return false
+		}
+		for _, entry := range tab.Entries.Peek() {
+			if entry.Path == "/home/u/new.png" {
+				newEntry = entry
+				return h.a.ThumbnailFor(tab, entry).Bitmap != nil
+			}
+		}
+		return false
+	})
+	tt.Frame()
+	newRect, ok := tt.Find("new.png")
+	if !ok {
+		t.Fatalf("new image row missing after refresh; texts=%q", tt.Texts())
+	}
+	if n := uiFindMagentaPixels(tt.Image(), newRect); n == 0 {
+		t.Fatal("new image row did not paint the prepared thumbnail")
+	}
+	if newEntry.Path == "" {
+		t.Fatal("new image entry was not captured")
+	}
+	if st := h.a.ThumbnailState.Peek(); !st.Active || !st.Enabled {
+		t.Fatalf("refresh disabled the thumbnail helper: %+v", st)
+	}
+	if n := h.a.Notice.Peek(); n != nil && strings.Contains(n.Title, "缩略图助手已停用") {
+		t.Fatalf("adding an image raised a disabled-helper notice: %#v", n)
+	}
+	if p.startCount() != 1 {
+		t.Fatalf("helper restarted during refresh: starts=%d", p.startCount())
+	}
+	shellTestCheckDiagnostics(t, tt)
+}

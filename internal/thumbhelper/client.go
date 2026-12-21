@@ -146,7 +146,16 @@ func (s *stdioSession) sendCredit(n uint32) error {
 	return s.writeFrame(Frame{Type: FrameCredit, Payload: EncodeCredit(n)})
 }
 
-func (s *stdioSession) allocID() uint32 {
+// registerNew atomically allocates a fresh request id and installs its pending
+// call. Concurrent Thumbnail/CacheStats/ClearCache calls share one session, so
+// allocating and reserving must happen under the same lock or two callers can
+// choose the same id and collide at the helper.
+func (s *stdioSession) registerNew(kind FrameType, buffer int) (uint32, *pendingCall, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.isDone() {
+		return 0, nil, false
+	}
 	for {
 		id := s.nextID
 		s.nextID++
@@ -156,16 +165,12 @@ func (s *stdioSession) allocID() uint32 {
 		if id == 0 {
 			continue
 		}
-		s.mu.Lock()
-		_, used := s.pending[id]
-		if !used && !s.isDone() {
-			s.mu.Unlock()
-			return id
+		if _, used := s.pending[id]; used {
+			continue
 		}
-		s.mu.Unlock()
-		if s.isDone() {
-			return 0
-		}
+		pc := &pendingCall{kind: kind, ch: make(chan callEvent, buffer)}
+		s.pending[id] = pc
+		return id, pc, true
 	}
 }
 
@@ -204,17 +209,6 @@ func (s *stdioSession) fail(err error) {
 		s.mu.Unlock()
 		close(s.done)
 	})
-}
-
-func (s *stdioSession) register(id uint32, kind FrameType, buffer int) (*pendingCall, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.isDone() {
-		return nil, false
-	}
-	pc := &pendingCall{kind: kind, ch: make(chan callEvent, buffer)}
-	s.pending[id] = pc
-	return pc, true
 }
 
 func (s *stdioSession) unregister(id uint32, pc *pendingCall) {
@@ -345,11 +339,7 @@ func (s *stdioSession) Thumbnail(ctx context.Context, req Request) (Result, erro
 	if !ValidCanonicalPath(req.Path) {
 		return Result{Status: StatusInvalidRequest}, nil
 	}
-	id := s.allocID()
-	if id == 0 {
-		return Result{}, s.fatal()
-	}
-	pc, ok := s.register(id, FrameThumbData, 16)
+	id, pc, ok := s.registerNew(FrameThumbData, 16)
 	if !ok {
 		return Result{}, s.fatal()
 	}
@@ -451,11 +441,7 @@ func (s *stdioSession) CacheStats(ctx context.Context) (CacheStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	id := s.allocID()
-	if id == 0 {
-		return CacheStats{}, s.fatal()
-	}
-	pc, ok := s.register(id, FrameCacheStats, 1)
+	id, pc, ok := s.registerNew(FrameCacheStats, 1)
 	if !ok {
 		return CacheStats{}, s.fatal()
 	}
@@ -484,11 +470,7 @@ func (s *stdioSession) ClearCache(ctx context.Context) (ClearResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	id := s.allocID()
-	if id == 0 {
-		return ClearResult{}, s.fatal()
-	}
-	pc, ok := s.register(id, FrameCacheCleared, 1)
+	id, pc, ok := s.registerNew(FrameCacheCleared, 1)
 	if !ok {
 		return ClearResult{}, s.fatal()
 	}
