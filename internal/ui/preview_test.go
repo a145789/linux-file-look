@@ -221,30 +221,30 @@ func TestPreviewIdleAndHeader(t *testing.T) {
 }
 
 func TestPreviewTextAreaWrapsAndScrollsVertically(t *testing.T) {
-	st := mgo.NewScrollState()
 	longLine := strings.Repeat("0123456789", 40)
 	text := longLine + "\n" + strings.Repeat("line of text\n", 80)
+	st := previewSourceState("long.txt", text, false)
 	tt := mgo.NewTester(func() {
-		previewTextArea(text, st)
+		previewSourceEditor(st)
 	}, 300, 200)
 	defer tt.Close()
 	tt.Frame()
-	if st.MaxX() != 0 {
-		t.Errorf("long line overflows horizontally: MaxX=%v", st.MaxX())
+	if got := st.MaxScrollX(); got != 0 {
+		t.Errorf("long line overflows horizontally: MaxScrollX=%v", got)
 	}
-	if st.MaxY() <= 0 {
-		t.Errorf("many lines do not overflow vertically: MaxX=%v MaxY=%v", st.MaxX(), st.MaxY())
+	if content := st.LineTop(st.Buffer.LineCount()); content <= st.ViewportHeight() {
+		t.Errorf("many lines do not overflow vertically: content=%v viewport=%v", content, st.ViewportHeight())
 	}
-	if st.X() != 0 || st.Y() != 0 {
-		t.Errorf("starts scrolled at %v,%v", st.X(), st.Y())
+	if st.ScrollX() != 0 || st.ScrollY() != 0 {
+		t.Errorf("starts scrolled at %v,%v", st.ScrollX(), st.ScrollY())
 	}
-	st.ScrollTo(math.MaxFloat32, math.MaxFloat32)
+	st.SetScrollY(math.MaxFloat64)
 	tt.Frame()
-	if st.X() != 0 {
-		t.Errorf("ScrollTo moved horizontally: X=%v", st.X())
+	if st.ScrollX() != 0 {
+		t.Errorf("scrolling moved horizontally: X=%v", st.ScrollX())
 	}
-	if st.Y() <= 0 {
-		t.Errorf("ScrollTo did not move vertically: Y=%v", st.Y())
+	if st.ScrollY() <= 0 {
+		t.Errorf("SetScrollY did not move vertically: Y=%v", st.ScrollY())
 	}
 }
 
@@ -254,8 +254,12 @@ func TestPreviewTextStates(t *testing.T) {
 	// Normal text.
 	h.v.Preview.Set(previewTextModel("notes.txt", "alpha beta\ngamma delta"))
 	h.tt.Frame()
-	if !h.tt.HasText("alpha beta") {
-		t.Errorf("text missing; texts=%q", h.tt.Texts())
+	field, ok := h.tt.AccessByRole(mgo.RoleTextField, "文本内容")
+	if !ok {
+		t.Fatalf("text preview not exposed as text field 文本内容; access=%+v", h.tt.AccessAll())
+	}
+	if field.Value != "alpha beta\ngamma delta" || !field.ReadOnly || !field.Multiline {
+		t.Errorf("text field = %+v, want read-only multiline text with the file content", field)
 	}
 	if !h.tt.HasExactText("notes.txt") || !h.tt.HasExactText("TXT · 22 B") {
 		t.Errorf("header wrong; texts=%q", h.tt.Texts())
@@ -264,7 +268,10 @@ func TestPreviewTextStates(t *testing.T) {
 		t.Errorf("text area not found by label")
 	}
 	if active, _ := h.tt.TextInputActive(); active {
-		t.Errorf("preview text takes text input; it must be read-only")
+		t.Errorf("unfocused text preview reports active text input")
+	}
+	if _, ok := h.tt.AccessByRole(mgo.RoleRadio, "源码"); ok {
+		t.Errorf("plain text preview shows a Markdown source switch")
 	}
 
 	// Empty file.
@@ -289,8 +296,8 @@ func TestPreviewTextStates(t *testing.T) {
 	if !h.tt.HasExactText("仅显示前 256 KiB，内容已截断") {
 		t.Errorf("truncation notice missing; texts=%q", h.tt.Texts())
 	}
-	if !h.tt.HasText("abcdefghij") {
-		t.Errorf("truncated body missing; texts=%q", h.tt.Texts())
+	if field, ok := h.tt.AccessByRole(mgo.RoleTextField, "文本内容"); !ok || field.Value != body || !field.ReadOnly {
+		t.Errorf("truncated body field = %+v ok=%v, want the shown prefix as read-only text", field, ok)
 	}
 	notice, ok1 := h.tt.Find("仅显示前 256 KiB，内容已截断")
 	area, ok2 := h.tt.Find("文本内容")
@@ -316,17 +323,32 @@ func TestPreviewTextSelectableCopy(t *testing.T) {
 	body := "first line\nsecond line"
 	h.v.Preview.Set(previewTextModel("copy.txt", body))
 	h.tt.Frame()
-	if err := h.tt.Click(body); err != nil {
-		t.Fatalf("click text: %v", err)
+	area, ok := h.tt.Find("文本内容")
+	if !ok || area.W <= 0 || area.H <= 0 {
+		t.Fatalf("text area not found; texts=%q", h.tt.Texts())
 	}
-	if active, _ := h.tt.TextInputActive(); active {
-		t.Fatalf("text area turned into an editable input")
+	// Click the text right of the line-number gutter to focus the editor.
+	h.tt.ClickAt(mgo.Point{X: area.X + area.W/2, Y: area.Y + area.H/2})
+	h.tt.Frame()
+	if active, noIME := h.tt.TextInputActive(); active && !noIME {
+		t.Fatalf("preview text behaves as an editable input")
+	}
+	field, ok := h.tt.AccessByRole(mgo.RoleTextField, "文本内容")
+	if !ok || !field.ReadOnly || !field.Multiline {
+		t.Fatalf("text field = %+v ok=%v, want read-only multiline", field, ok)
 	}
 	h.tt.Key(mgo.Ctrl, mgo.KeyA)
 	h.tt.Key(mgo.Ctrl, mgo.KeyC)
 	got := h.tt.Clipboard()
-	if !strings.Contains(got, "first line") || !strings.Contains(got, "second line") {
-		t.Errorf("clipboard after Ctrl+A/C = %q, want the previewed text", got)
+	// Copying selects the buffer only: the gutter's line numbers never leak
+	// into copied text.
+	if got != body {
+		t.Errorf("clipboard after Ctrl+A/C = %q, want exactly the previewed text %q", got, body)
+	}
+	h.tt.Type("MUST-NOT-EDIT")
+	h.tt.Frame()
+	if after, ok := h.tt.AccessByRole(mgo.RoleTextField, "文本内容"); !ok || after.Value != body {
+		t.Errorf("read-only text changed after typing: %+v ok=%v", after, ok)
 	}
 }
 
@@ -1880,8 +1902,9 @@ func TestPreviewViewerLoadsTextFromFakeFSAndRetries(t *testing.T) {
 		p := v.Preview.Peek()
 		return p != nil && p.Phase == app.PreviewReady && p.Kind == app.PreviewText && p.Text == body
 	})
-	if !tt.HasText("first line") || !tt.HasText("second line") {
-		t.Errorf("loaded text not shown; texts=%q", tt.Texts())
+	field, ok := tt.AccessByRole(mgo.RoleTextField, "文本内容")
+	if !ok || field.Value != body || !field.ReadOnly || !field.Multiline {
+		t.Errorf("loaded text field = %+v ok=%v, want the file body as read-only text; texts=%q", field, ok, tt.Texts())
 	}
 	if _, ok := tt.Find("文本内容"); !ok {
 		t.Errorf("text area not labelled 文本内容 after retry")
@@ -1892,20 +1915,26 @@ func TestPreviewViewerLoadsTextFromFakeFSAndRetries(t *testing.T) {
 	if _, ok := tt.AccessByRole(mgo.RoleButton, "下载此文件"); !ok {
 		t.Errorf("header download button missing for ready text")
 	}
-	if active, _ := tt.TextInputActive(); active {
-		t.Errorf("preview text takes text input; it must be read-only")
-	}
 	// Selectable, read-only copy still works inside the independent viewer.
-	if err := tt.Click(body); err != nil {
-		t.Fatalf("click text: %v", err)
+	area, ok := tt.Find("文本内容")
+	if !ok || area.W <= 0 || area.H <= 0 {
+		t.Fatalf("text area not found; texts=%q", tt.Texts())
 	}
-	if active, _ := tt.TextInputActive(); active {
-		t.Fatalf("text area turned into an editable input")
+	tt.ClickAt(mgo.Point{X: area.X + area.W/2, Y: area.Y + area.H/2})
+	tt.Frame()
+	field, ok = tt.AccessByRole(mgo.RoleTextField, "文本内容")
+	if !ok || !field.ReadOnly || !field.Multiline {
+		t.Fatalf("text field = %+v ok=%v, want read-only multiline", field, ok)
 	}
 	tt.Key(mgo.Ctrl, mgo.KeyA)
 	tt.Key(mgo.Ctrl, mgo.KeyC)
-	if got := tt.Clipboard(); !strings.Contains(got, "first line") || !strings.Contains(got, "second line") {
+	if got := tt.Clipboard(); got != body {
 		t.Errorf("clipboard after Ctrl+A/C = %q, want the previewed text", got)
+	}
+	tt.Type("MUST-NOT-EDIT")
+	tt.Frame()
+	if after, ok := tt.AccessByRole(mgo.RoleTextField, "文本内容"); !ok || after.Value != body {
+		t.Errorf("read-only preview text changed after typing: %+v ok=%v", after, ok)
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("untracked reads: %v", u)

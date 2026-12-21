@@ -3,9 +3,16 @@ package ui
 import (
 	s "github.com/egoist/mygo/style"
 	mgo "github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/richtext"
 
 	"linux-file-look/internal/app"
+)
+
+// markdownModes are the segments of a Markdown preview's view switch.
+const (
+	markdownRendered = iota
+	markdownSource
 )
 
 func previewTextView(p *app.PreviewModel) {
@@ -25,43 +32,112 @@ func previewTextView(p *app.PreviewModel) {
 			})
 		}
 		if p.Markdown && p.MarkdownText != nil {
-			previewMarkdownArea(*p.MarkdownText)
+			previewMarkdownView(*p.MarkdownText, p.Name, p.Text)
 		} else {
-			previewTextArea(p.Text)
+			previewSourceArea(p.Name, p.Text, false)
 		}
 	})
 }
 
-// previewTextArea is the read-only plain text view: monospaced, selectable
-// text wrapped to the container's width. BreakAll also breaks long words and
-// strings without spaces, so the container only scrolls vertically.
-func previewTextArea(text string, trackers ...*mgo.ScrollState) mgo.Element {
-	area := mgo.Box().Style(
-		s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
-		s.Overflow(s.Scroll), s.Padding(14, 16), s.Background(colCodeBg),
-	).Label("文本内容").Children(func() {
-		mgo.Text(text).Style(
-			s.Width(s.Fill), s.Font("monospace"), s.FontSize(13),
-			s.LineHeight(1.55), s.BreakAll(true),
-		).Selectable()
-	})
-	for _, st := range trackers {
-		if st != nil {
-			area.TrackScroll(st)
-		}
+// previewSourceArea renders a text file as a read-only code view with line
+// numbers and soft wrapping. When the file's name, or its shebang for a file
+// without a known extension, names a language MyGo knows, the code is
+// syntax-highlighted; everything else stays plain text between the numbers.
+func previewSourceArea(name, text string, markdown bool) mgo.Element {
+	return previewSourceEditor(previewSourceState(name, text, markdown))
+}
+
+// previewSourceState builds the editor state behind a read-only source view.
+// markdown forces Markdown highlighting for the source side of a Markdown
+// document whose extension (for example .mkdn) ui/syntax does not know.
+//
+// The state is built once per preview model and reused when the Markdown
+// source is shown again. Nothing in it can edit the buffer: ReadOnly disables
+// every command that would change the text, and the decorations of an editing
+// surface (folding marks, the active line, whitespace dots, carets) are off.
+func previewSourceState(name, text string, markdown bool) *editor.State {
+	buf := editor.NewBuffer(text)
+	lang := editor.LanguageForText(name, text)
+	if markdown {
+		lang = editor.LanguageNamed("Markdown")
 	}
-	return area
+	buf.SetLanguage(lang)
+	return &editor.State{
+		Buffer:          buf,
+		Label:           "文本内容",
+		ReadOnly:        true,
+		SoftWrap:        true,
+		LineNumbers:     editor.LineNumbersOn,
+		Whitespace:      editor.WhitespaceNone,
+		NoFolding:       true,
+		NoAutoClose:     true,
+		NoActiveLine:    true,
+		NoStickyScroll:  true,
+		NoScrollPastEnd: true,
+		CursorShape:     editor.CursorNone,
+		KeepScrollbars:  true,
+		Theme: &editor.Theme{
+			Background:       colCodeBg,
+			LineNumber:       s.Palette.TextMuted,
+			ActiveLineNumber: s.Palette.TextMuted,
+			GutterBorder:     colDivider,
+		},
+	}
 }
 
-// previewMarkdownArea renders parsed Markdown in MyGo's read-only rich text
-// editor. The document is made once here, when the DynamicOn branch for a
-// preview model is built on the main thread; resizing only relayouts it.
-func previewMarkdownArea(text richtext.Text) mgo.Element {
+// previewSourceEditor mounts a prepared source state. The editor scrolls
+// itself and keeps its text selectable and copyable, but not editable.
+func previewSourceEditor(st *editor.State) mgo.Element {
+	return editor.View(st).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+}
+
+// previewMarkdownView shows a Markdown document as rendered rich text, with
+// a switch above it to read its highlighted source instead. The choice is
+// local to this preview: a new model, another file or a retry resets it to
+// the rendered view.
+func previewMarkdownView(text richtext.Text, name, raw string) {
+	mode := mgo.NewSignal(markdownRendered)
+	// Both sides are prepared once here, on the main thread, and reused when
+	// the switch returns to them, so toggling rebuilds neither document nor
+	// source buffer.
+	doc := richtext.NewDocument(text)
+	source := previewSourceState(name, raw, true)
+	mgo.Column().Style(
+		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(colPreviewBg),
+	).Children(func() {
+		previewMarkdownToolbar(mode)
+		mgo.TabPanels(mode,
+			func() { previewMarkdownArea(doc) },
+			func() { previewSourceEditor(source) },
+		)
+	})
+}
+
+// previewMarkdownToolbar sits above a Markdown document and carries the
+// rendered/source switch. Assistive technology sees a radio group whose
+// checked segment is the view on screen.
+func previewMarkdownToolbar(mode *mgo.Signal[int]) mgo.Element {
+	return mgo.Row().Style(
+		s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Gap(8), s.Padding(6, 12),
+		s.Background(colPreviewBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+	).Children(func() {
+		mgo.Text("Markdown").Style(
+			s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted),
+			s.SingleLine(true), s.Grow(1),
+		)
+		mgo.Segmented(mode, "预览", "源码").Label("Markdown 查看方式")
+	})
+}
+
+// previewMarkdownArea renders a parsed Markdown document in MyGo's read-only
+// rich text editor. The document is made once with the preview model;
+// resizing only relayouts it and switching back from the source reuses it.
+func previewMarkdownArea(doc *richtext.Document) mgo.Element {
 	return mgo.Column().Style(
 		s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
 		s.Background(colPreviewBg), s.Padding(6, 10),
 	).Children(func() {
-		previewMarkdownEditor(richtext.NewDocument(text))
+		previewMarkdownEditor(doc)
 	})
 }
 
