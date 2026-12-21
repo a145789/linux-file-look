@@ -225,11 +225,12 @@ type App struct {
 	closed     bool
 
 	// Public reactive state read by the UI.
-	Profiles         *ui.Signal[[]config.Connection]
-	LastConnectionID *ui.Signal[string]
-	Phase            *ui.Signal[Phase]
-	ActiveProfile    *ui.Signal[*config.Connection]
-	HomePath         *ui.Signal[string]
+	Profiles            *ui.Signal[[]config.Connection]
+	LastConnectionID    *ui.Signal[string]
+	DefaultConnectionID *ui.Signal[string]
+	Phase               *ui.Signal[Phase]
+	ActiveProfile       *ui.Signal[*config.Connection]
+	HomePath            *ui.Signal[string]
 	// QuickAccessPaths holds the pinned directories of the profile whose
 	// Quick Access is displayed (the active connection's profile; after a
 	// disconnect the last shown profile's pins stay listed, disabled in UI).
@@ -273,6 +274,9 @@ type App struct {
 	noticeSeq       uint64
 	sessionKeyBytes []byte
 	sessionKeyType  string
+	// autoConnectAttempted makes startup auto-connect a once-per-process
+	// action, even when the first window view is rebuilt.
+	autoConnectAttempted bool
 
 	// Optional thumbnail helper state (owned by the UI thread).
 	thumbProvider   thumbhelper.Provider
@@ -357,6 +361,11 @@ func New(opts Options) (*App, error) {
 	if warning == "" && len(cfg.Connections) == 0 && cfg.LastConnectionID != "" {
 		cfg.LastConnectionID = ""
 	}
+	if warning == "" && cfg.DefaultConnectionID != "" {
+		if _, ok := profileByID(cfg.Connections, cfg.DefaultConnectionID); !ok {
+			cfg.DefaultConnectionID = ""
+		}
+	}
 
 	layout := parseTableLayout(cfg.TableColumns)
 	profiles := append([]config.Connection(nil), cfg.Connections...)
@@ -373,31 +382,32 @@ func New(opts Options) (*App, error) {
 		secrets:           opts.Secrets,
 		connector:         opts.Connector,
 		stream:            svc,
-		Profiles:          ui.NewSignalFunc(profiles, slices.Equal),
-		LastConnectionID:  ui.NewSignal(cfg.LastConnectionID),
-		Phase:             ui.NewSignal(PhaseDisconnected),
-		ActiveProfile:     ui.NewSignal[*config.Connection](nil),
-		HomePath:          ui.NewSignal(""),
-		QuickAccessPaths:  ui.NewSignalFunc([]string{}, slices.Equal),
-		CurrentPath:       ui.NewSignal(""),
-		Entries:           ui.NewSignalFunc([]remote.Entry{}, slices.Equal),
-		NavPhase:          ui.NewSignal(NavIdle),
-		NavError:          ui.NewSignal(""),
-		ShowHidden:        ui.NewSignal(cfg.ShowHidden),
-		TableLayout:       ui.NewSignalFunc(layout, ui.TableLayout.Equal),
-		Selected:          ui.NewSet[string](),
-		Download:          ui.NewSignal[*DownloadState](nil),
-		Upload:            ui.NewSignal[*UploadState](nil),
-		UploadPrompt:      ui.NewSignal[*UploadPrompt](nil),
-		Banner:            ui.NewSignal[*Banner](nil),
-		Notice:            ui.NewSignal[*Notice](nil),
-		ThumbnailState:    ui.NewSignal(ThumbnailStatus{}),
-		ThumbnailRevision: ui.NewSignal(uint64(0)),
-		PendingHostKey:    ui.NewSignal[*HostKeyRequest](nil),
-		CanBack:           ui.NewSignal(false),
-		CanForward:        ui.NewSignal(false),
-		RetryAvailable:    ui.NewSignal(false),
-		Dropped:           ui.NewSignal(false),
+		Profiles:            ui.NewSignalFunc(profiles, slices.Equal),
+		LastConnectionID:    ui.NewSignal(cfg.LastConnectionID),
+		DefaultConnectionID: ui.NewSignal(cfg.DefaultConnectionID),
+		Phase:               ui.NewSignal(PhaseDisconnected),
+		ActiveProfile:       ui.NewSignal[*config.Connection](nil),
+		HomePath:            ui.NewSignal(""),
+		QuickAccessPaths:    ui.NewSignalFunc([]string{}, slices.Equal),
+		CurrentPath:         ui.NewSignal(""),
+		Entries:             ui.NewSignalFunc([]remote.Entry{}, slices.Equal),
+		NavPhase:            ui.NewSignal(NavIdle),
+		NavError:            ui.NewSignal(""),
+		ShowHidden:          ui.NewSignal(cfg.ShowHidden),
+		TableLayout:         ui.NewSignalFunc(layout, ui.TableLayout.Equal),
+		Selected:            ui.NewSet[string](),
+		Download:            ui.NewSignal[*DownloadState](nil),
+		Upload:              ui.NewSignal[*UploadState](nil),
+		UploadPrompt:        ui.NewSignal[*UploadPrompt](nil),
+		Banner:              ui.NewSignal[*Banner](nil),
+		Notice:              ui.NewSignal[*Notice](nil),
+		ThumbnailState:      ui.NewSignal(ThumbnailStatus{}),
+		ThumbnailRevision:   ui.NewSignal(uint64(0)),
+		PendingHostKey:      ui.NewSignal[*HostKeyRequest](nil),
+		CanBack:             ui.NewSignal(false),
+		CanForward:          ui.NewSignal(false),
+		RetryAvailable:      ui.NewSignal(false),
+		Dropped:             ui.NewSignal(false),
 	}
 	a.viewers = make(map[string]*Viewer)
 	a.viewerByPath = make(map[string]*Viewer)
@@ -578,6 +588,7 @@ func (a *App) publishProfiles() {
 	}
 	a.Profiles.Set(profiles)
 	a.LastConnectionID.Set(a.cfg.LastConnectionID)
+	a.DefaultConnectionID.Set(a.cfg.DefaultConnectionID)
 }
 
 func (a *App) persistConfig() error {
@@ -593,17 +604,24 @@ func (a *App) savePreference(context string) {
 
 // ConnectionByID returns the saved connection profile.
 func (a *App) ConnectionByID(id string) (config.Connection, bool) {
-	for _, c := range a.cfg.Connections {
-		if c.ID == id {
-			return c, true
-		}
-	}
-	return config.Connection{}, false
+	return profileByID(a.cfg.Connections, id)
 }
 
 // InitialConnection returns the last used saved connection, if it still exists.
 func (a *App) InitialConnection() (config.Connection, bool) {
 	return a.ConnectionByID(a.cfg.LastConnectionID)
+}
+
+func profileByID(connections []config.Connection, id string) (config.Connection, bool) {
+	if id == "" {
+		return config.Connection{}, false
+	}
+	for _, c := range connections {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return config.Connection{}, false
 }
 
 // SavedSecrets reports which credentials currently exist for a profile, for

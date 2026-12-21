@@ -31,6 +31,7 @@ var (
 	icoDrive          = lineIcon(`<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 13.5h18"/><circle cx="7" cy="16.7" r="0.9" fill="currentColor" stroke="none"/><path d="M15 16.7h3"/>`)
 	icoServer         = lineIcon(`<rect x="4" y="4" width="16" height="6.5" rx="2"/><rect x="4" y="13.5" width="16" height="6.5" rx="2"/><circle cx="8" cy="7.25" r="0.8" fill="currentColor" stroke="none"/><circle cx="8" cy="16.75" r="0.8" fill="currentColor" stroke="none"/><path d="M12 7.25h4"/><path d="M12 16.75h4"/>`)
 	icoSliders        = lineIcon(`<path d="M4 7h8"/><path d="M17 7h3"/><circle cx="14.5" cy="7" r="2.2"/><path d="M4 17h3"/><path d="M12 17h8"/><circle cx="9.5" cy="17" r="2.2"/>`)
+	icoGear           = lineIcon(`<circle cx="12" cy="12" r="3.2"/><path d="M12 3.2v2.3"/><path d="M12 18.5v2.3"/><path d="M3.2 12h2.3"/><path d="M18.5 12h2.3"/><path d="M5.8 5.8l1.6 1.6"/><path d="M16.6 16.6l1.6 1.6"/><path d="M18.2 5.8l-1.6 1.6"/><path d="M7.4 16.6l-1.6 1.6"/>`)
 	icoEye            = lineIcon(`<path d="M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.6"/>`)
 	icoPhoto          = lineIcon(`<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M4.5 17l4.6-4.6 3.2 3.2 2.6-2.8 4.6 4.2"/>`)
 	icoPanelRight     = lineIcon(`<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M14.5 4v16"/><path d="M17.6 8h1"/><path d="M17.6 11h1"/>`)

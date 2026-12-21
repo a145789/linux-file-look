@@ -39,12 +39,13 @@ const (
 // 结构中没有密码、私钥口令、私钥内容等秘密字段；秘密由应用层通过
 // SecretKeys 生成固定键名后交给系统凭据存储。
 type Config struct {
-	SchemaVersion    int             `json:"schema_version"`
-	LastConnectionID string          `json:"last_connection_id"`
-	ShowHidden       bool            `json:"show_hidden"`
-	PreviewVisible   bool            `json:"preview_visible"`
-	TableColumns     json.RawMessage `json:"table_columns"`
-	Connections      []Connection    `json:"connections"`
+	SchemaVersion       int             `json:"schema_version"`
+	LastConnectionID    string          `json:"last_connection_id"`
+	DefaultConnectionID string          `json:"default_connection_id,omitempty"`
+	ShowHidden          bool            `json:"show_hidden"`
+	PreviewVisible      bool            `json:"preview_visible"`
+	TableColumns        json.RawMessage `json:"table_columns"`
+	Connections         []Connection    `json:"connections"`
 	// QuickAccess maps a saved connection profile ID to the remote
 	// directories pinned to the sidebar while that profile is shown. It is
 	// non-sensitive navigation state only. Empty maps are omitted from JSON

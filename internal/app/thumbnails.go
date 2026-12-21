@@ -43,15 +43,17 @@ type ThumbnailCacheInfo struct {
 
 // ThumbnailStatus is the immutable snapshot shown by the thumbnail dialog.
 type ThumbnailStatus struct {
-	Supported  bool
-	Enabled    bool
-	Active     bool
-	Starting   bool
-	BuildID    string
-	Version    string
-	Message    string
-	CacheKnown bool
-	Cache      ThumbnailCacheInfo
+	Supported     bool
+	Enabled       bool
+	Active        bool
+	Starting      bool
+	BuildID       string
+	Version       string
+	RemoteVersion string
+	RemoteBuildID string
+	Message       string
+	CacheKnown    bool
+	Cache         ThumbnailCacheInfo
 }
 
 // ThumbnailView is what a list cell binds to: a small prepared bitmap or nil
@@ -148,7 +150,7 @@ func (a *App) initThumbnails() {
 	if !a.thumbStatus.Supported {
 		a.thumbStatus.Message = "当前版本未提供可用的缩略图助手。"
 	} else {
-		a.thumbStatus.Message = "缩略图助手默认关闭；连接后可在此显式启用。"
+		a.thumbStatus.Message = "缩略图助手默认关闭；可在“设置”中显式启用。"
 	}
 	a.ThumbnailState.Set(a.thumbStatus)
 }
@@ -539,7 +541,7 @@ func (a *App) onSessionConnected(gen uint64, profile config.Connection) {
 		version = a.thumbProvider.Version()
 	}
 	enabled := a.thumbnailProfileEnabled(profile)
-	message := "缩略图助手默认关闭；可点击“缩略图”显式启用。"
+	message := "缩略图助手默认关闭；可在“设置”中显式启用。"
 	if !supported {
 		message = "当前版本未提供可用的缩略图助手。"
 	} else if profile.ThumbnailsEnabled && profile.ThumbnailsBuildID != "" && profile.ThumbnailsBuildID != buildID {
@@ -571,6 +573,8 @@ func (a *App) startThumbnailHelper(gen uint64) {
 		st.Enabled = true
 		st.Active = false
 		st.Starting = true
+		st.RemoteVersion = ""
+		st.RemoteBuildID = ""
 		st.Message = "正在通过独立 SSH 连接准备缩略图助手…"
 	})
 	cfg := thumbhelper.ConnectConfig{
@@ -616,12 +620,22 @@ func (a *App) startThumbnailHelper(gen uint64) {
 			}
 			a.thumbSession = sess
 			a.thumbActive = true
+			remoteVersion := sess.RemoteVersion()
+			remoteBuildID := sess.RemoteBuildID()
+			if remoteVersion == "" {
+				remoteVersion = a.thumbProvider.Version()
+			}
+			if remoteBuildID == "" {
+				remoteBuildID = a.thumbProvider.BuildID()
+			}
 			a.setThumbStatus(func(st *ThumbnailStatus) {
 				st.Active = true
 				st.Starting = false
+				st.RemoteVersion = remoteVersion
+				st.RemoteBuildID = remoteBuildID
 				st.Message = "缩略图助手已启用；只请求当前可见的图片。"
 			})
-			a.logf("thumbnail helper active build=%s", a.thumbProvider.BuildID())
+			a.logf("thumbnail helper active build=%s remote_version=%s", remoteBuildID, remoteVersion)
 			a.scheduleThumbnails()
 			a.RefreshThumbnailCache()
 		})
@@ -679,6 +693,8 @@ func (a *App) stopThumbnailRuntime(clearViews bool, keepEnabled bool) {
 		a.setThumbStatus(func(st *ThumbnailStatus) {
 			st.Active = false
 			st.Starting = false
+			st.RemoteVersion = ""
+			st.RemoteBuildID = ""
 			st.CacheKnown = false
 			st.Cache = ThumbnailCacheInfo{}
 			if !keepEnabled {
@@ -757,6 +773,8 @@ func (a *App) EnableThumbnails() error {
 		st.Supported = true
 		st.BuildID = buildID
 		st.Version = a.thumbProvider.Version()
+		st.RemoteVersion = ""
+		st.RemoteBuildID = ""
 	})
 	if !a.thumbActive && !a.thumbStarting {
 		a.startThumbnailHelper(a.gen)

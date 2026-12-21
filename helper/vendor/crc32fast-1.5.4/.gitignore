@@ -4,3 +4,4 @@
 /fuzz/in
 **/*.rs.bk
 Cargo.lock
+!Cargo.lock

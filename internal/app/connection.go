@@ -226,6 +226,9 @@ func (a *App) DeleteConnection(id string) error {
 	if next.LastConnectionID == id {
 		next.LastConnectionID = ""
 	}
+	if next.DefaultConnectionID == id {
+		next.DefaultConnectionID = ""
+	}
 	if _, pinned := a.cfg.QuickAccess[id]; pinned {
 		// Copy the map instead of deleting in place: a failed save below must
 		// leave the in-memory pins untouched.
@@ -262,6 +265,107 @@ func (a *App) DeleteConnection(id string) error {
 	}
 	a.logf("connection deleted conn=%s", id)
 	return nil
+}
+
+// DefaultConnection returns the saved connection configured to auto-connect
+// when the application starts, if it still exists.
+func (a *App) DefaultConnection() (config.Connection, bool) {
+	return profileByID(a.cfg.Connections, a.cfg.DefaultConnectionID)
+}
+
+// SetDefaultConnection chooses a saved connection for automatic startup, or
+// clears the preference when id is empty. It may be changed while connected;
+// it only affects the next application start.
+func (a *App) SetDefaultConnection(id string) error {
+	if a.closed {
+		return errors.New("应用正在退出")
+	}
+	id = strings.TrimSpace(id)
+	if id != "" {
+		if _, ok := profileByID(a.cfg.Connections, id); !ok {
+			return errors.New("连接不存在")
+		}
+	}
+	if a.cfg.DefaultConnectionID == id {
+		return nil
+	}
+	next := a.cfg
+	next.DefaultConnectionID = id
+	if err := config.Save(a.cfgPath, next); err != nil {
+		return fmt.Errorf("无法保存默认连接：%w", err)
+	}
+	a.cfg = next
+	a.publishProfiles()
+	if id == "" {
+		a.logf("default connection cleared")
+	} else {
+		a.logf("default connection set conn=%s", id)
+	}
+	return nil
+}
+
+// AutoConnectDefault performs the configured startup auto-connect at most
+// once per App. It uses only the saved credential; when a required credential
+// is absent it leaves the main session disconnected and shows an actionable
+// banner instead of prompting or reading a secret from anywhere else.
+func (a *App) AutoConnectDefault() error {
+	if a.closed || a.autoConnectAttempted {
+		return nil
+	}
+	a.autoConnectAttempted = true
+	if a.Phase.Peek() != PhaseDisconnected {
+		return nil
+	}
+	profile, ok := a.DefaultConnection()
+	if !ok {
+		return nil
+	}
+	if err := config.ValidateConnection(profile); err != nil {
+		a.autoConnectFailed(profile, err)
+		return err
+	}
+	creds, err := a.loadAutoConnectCreds(profile)
+	if err != nil {
+		a.autoConnectFailed(profile, err)
+		return err
+	}
+	a.logf("auto-connect default conn=%s host=%s port=%d user=%s", profile.ID, profile.Host, profile.Port, profile.Username)
+	return a.beginConnect(profile, creds, "")
+}
+
+func (a *App) loadAutoConnectCreds(profile config.Connection) (sessionCreds, error) {
+	var creds sessionCreds
+	pwKey, ppKey := config.SecretKeys(profile.ID)
+	if profile.AuthMethod == config.AuthPassword {
+		if !profile.RememberSecret {
+			return creds, errors.New("未保存密码，请先手动连接并勾选“记住密码/口令”")
+		}
+		value, found, err := a.secrets.Get(pwKey)
+		if err != nil {
+			return creds, errors.New("无法读取已保存的密码，请手动连接")
+		}
+		if !found || value == "" {
+			return creds, errors.New("未找到已保存的密码，请手动连接并勾选“记住密码/口令”后重新保存")
+		}
+		creds.password = value
+		return creds, nil
+	}
+	if profile.AuthMethod == config.AuthKey && profile.RememberSecret {
+		value, found, err := a.secrets.Get(ppKey)
+		if err != nil {
+			return creds, errors.New("无法读取已保存的私钥口令，请手动连接")
+		}
+		if found {
+			creds.passphrase = value
+		}
+	}
+	return creds, nil
+}
+
+func (a *App) autoConnectFailed(profile config.Connection, err error) {
+	message := fmt.Sprintf("无法自动连接“%s”：%s", config.DisplayName(profile), err.Error())
+	a.Banner.Set(&Banner{Kind: BannerError, Message: message, Action: ActionNone})
+	a.logf("auto-connect default failed conn=%s: %v", profile.ID, err)
 }
 
 func (a *App) beginConnect(profile config.Connection, creds sessionCreds, resume string) error {

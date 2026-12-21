@@ -246,6 +246,12 @@ func TestClientHandshakeChunkingCreditAndCache(t *testing.T) {
 		}
 	})
 	defer cleanup()
+	if got := s.RemoteVersion(); got != "1.0.0" {
+		t.Errorf("RemoteVersion = %q, want hello_ack version 1.0.0", got)
+	}
+	if got := s.RemoteBuildID(); got != "test-build" {
+		t.Errorf("RemoteBuildID = %q, want hello_ack build test-build", got)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

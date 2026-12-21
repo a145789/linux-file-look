@@ -221,6 +221,12 @@ type embeddedSession struct {
 	closeErr   error
 }
 
+// RemoteVersion implements Session using the identity confirmed in hello_ack.
+func (s *embeddedSession) RemoteVersion() string { return s.stdio.RemoteVersion() }
+
+// RemoteBuildID implements Session using the identity confirmed in hello_ack.
+func (s *embeddedSession) RemoteBuildID() string { return s.stdio.RemoteBuildID() }
+
 func (s *embeddedSession) Thumbnail(ctx context.Context, req Request) (Result, error) {
 	return s.stdio.Thumbnail(ctx, req)
 }

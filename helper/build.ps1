@@ -5,7 +5,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'scripts\rust-env.ps1')
-Initialize-HelperRustEnv -HelperDir $PSScriptRoot
+Initialize-HelperRustEnv -HelperDir $PSScriptRoot -RequireMuslTargets
 
 $helperDir = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 $worktreeRoot = Split-Path -Parent $helperDir
@@ -86,6 +86,21 @@ function Assert-HelperStaticElf {
     }
 }
 
+function Get-Sha256Hex {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            return (($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) -join '')
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 $targets = [ordered]@{
     amd64 = @{
         rust = 'x86_64-unknown-linux-musl'
@@ -125,7 +140,7 @@ foreach ($name in @('amd64', 'arm64')) {
     $target.elf = Assert-HelperStaticElf -Path $source -ExpectedMachine $target.machine
     $dest = Join-Path $outFull $target.file
     Copy-Item -Force -LiteralPath $source -Destination $dest
-    $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = Get-Sha256Hex -Path $dest
     $target.sha256 = $hash
     $target.size = (Get-Item -LiteralPath $dest).Length
     $target.path = $dest

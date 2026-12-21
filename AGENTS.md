@@ -9,6 +9,7 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - 唯一活动连接；多个同级的浏览窗口 / 标签页共享同一连接，没有主窗口；标签可重排、拖出为独立浏览窗；目录可在新浏览窗打开。
 - 预览在独立只读查看窗：文本 / 代码（行号、软折行、语法高亮）、Markdown（默认只读富文本，可切源码、带行号与高亮）、图片、视频；同一路径只开一个查看窗，再次激活只聚焦。
 - 其他：Quick Access（按连接固定目录）、单文件下载到本地、复制远程路径、右下角被动通知与顶部横幅、拖拽（滑动框选、拖出复制到资源管理器/桌面、从资源管理器/桌面拖入上传）。
+- 设置（顶部齿轮按钮，不在工具栏单列缩略图入口）：① 从已保存连接中选一个默认连接；设置后下次启动自动使用已保存凭据连接并进入起始目录（未保存必需凭据时只显示顶部错误横幅，不弹窗、不循环重试）。② 按连接开关图片缩略图 helper；打开开关先显示原显式同意说明，确认后才部署；关闭立即恢复图片原图标。启用后在开关下方显示远端 `hello_ack` 返回的版本/构建号和运行状态（正在启动 / 运行中 / 未运行），并保留服务端缓存用量、刷新与清空。
 - 可选缩略图 helper（默认关闭，按连接显式启用）：详情列表的普通图片行在 20–24 DIP 固定槽位显示 128 px 以内的小缩略图；首版只有 `list` 档。它使用独立 Rust Linux helper、独立伴随 SSH 连接与账号私有服务端缓存，不改动主 SFTP 浏览路径。
 - 明确不做：除拖入上传外的远程写操作（远程删除 / 重命名 / 编辑保存 / 新建空文件或目录）、远程命令或终端；大图标/网格视图、视频缩略图、文件夹拼图、文件搜索、多连接并发、分栏、文件夹或批量下载、断点续传、PDF / Office / 压缩包 / 十六进制预览、插件、本机持久缩略图缓存、自动更新、多语言、自定义主题、托盘 / 开机启动 / 系统右键集成、SSH config / agent / ProxyJump / 端口转发 / 键盘交互认证、非 Windows x64 平台。不要为“顺手”加需求。
 
@@ -29,6 +30,7 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - 缩略图行为：仅当前可见的普通图片行请求（表格虚拟化挂载/卸载驱动，视口顺序、同路径去重、全局并发最多 2、滚走取消）；目录列表先显示，不等缩略图；迟到/取消结果按 `!closed && gen==App.gen && thumbEpoch 匹配 && Phase==Connected` 静默丢弃。首版最大边 96–128 px（默认 128），等比不裁切不变形；JPEG/PNG/GIF 首帧/WebP/BMP，应用 EXIF orientation，透明源必须输出 PNG 保留 alpha，GIF/WebP 动画只取首帧；编码输出 ≤128 KiB，源默认 ≤32 MiB、≤32 MP、单张约 2 s，可配置且严于手动预览。失败/超限/取消/未启用/不可用都显示原图标；客户端不通过 SFTP 下载原图、不在 UI 线程解码、不保留原图大小缓冲，仅保留有界内存 LRU（192 项 / 8 MiB 估算）且无本机持久缓存。手动打开查看窗的预览逻辑与上限完全不变。
 - 主机密钥必须严格校验：应用自有 `known_hosts`；首次未知主机需用户确认（显示 `host:port`、算法、SHA-256 指纹）；不一致 / 吊销直接拒绝连接；严禁 `InsecureIgnoreHostKey` 或任何跳过开关。首次信任写入失败仍可完成本次连接，但必须警告“下次会再次询问”。
 - 秘密（密码、私钥口令、私钥内容）绝不写入 `config.json`、日志、错误文本或 URL；走 `mygo.Secrets`（Windows 凭据管理器），固定键 `conn/<id>/password`、`conn/<id>/key_passphrase`。保存失败只发警告，不阻断本次连接。
+- 启动自动连接只能使用 `default_connection_id` 指向的已保存连接及其已保存凭据；每个 App 进程最多尝试一次，由启动窗在 dispatcher 安装后 `Post` 触发。缺失密码/口令时保持未连接并显示可操作横幅；不得绕过主机密钥首次确认或严格校验，不得把密码写入配置/日志。删除默认连接时必须在同一次配置保存中清空 `default_connection_id`；配置里的悬空 ID 启动时丢弃。
 - 视频流服务（`internal/stream`）只监听 `127.0.0.1:0`；每个查看窗一个独立随机 token（≥24 字节 `crypto/rand`，base64 URL-safe 无填充，32 字符），URL 形如 `/v/<token>`，不含远程路径；多 token 并存，`Revoke(id)` 只撤销自己，`RevokeAll/Close` 撤销全部；未知或已撤销 token 返回 404；仅接受 GET / HEAD；Range 由 `http.ServeContent` 承担（200 / 206 / 416 / HEAD）；每个 HTTP 请求独立 Open 一个只读句柄，不落盘、不整片读入内存；撤销或客户端断开时取消在途请求并关闭句柄。**有界预读**（`prefetch.go`）：内容读取层用单缓冲按需预读，单次 `ReadAt` 最大 `streamPrefetchChunk=2 MiB`，首次及每次 Seek 后首次填充为 `streamPrefetchInitial=64 KiB`，随后按 2 MiB 分块（每块让 `pkg/sftp` 并发取满 64 个 32 KiB 包）；只读当前响应 byte span 内字节（镜像 `ServeContent` 的 Range 解析：单段/多段各段起点按段长截断，无 Range、无效/被忽略 Range、If-Range 或总和超过文件时按整文件；位置不在任何段起点时只受文件尾约束，绝不截断数据）；Seek 丢弃旧缓冲并重置首填；全局预读缓冲预算 `streamPrefetchBudget=16 MiB`（并发请求按缓冲容量预留，不足时降级为 32 KiB 基线直读且不占预算；HEAD 不预留；请求结束/撤销/关闭时 `release()` 归还，幂等）；单路预读缓冲 ≤2 MiB、无后台 goroutine、不整文件读入内存、不关闭共享 SFTP 客户端。`trackedReadSeeker` 只把裸 `io.EOF` 当正常结尾；被分类远程错误包装的 `io.EOF` 记录并上报原错误，不转成 `ErrUnexpectedEOF`；提前裸 EOF/短读中止响应、通知并关闭句柄。
 - 下载：仅单个普通文件；先写 `<目标>.part`，校验写入字节数后原子重命名；取消 / 失败清理 `.part` 且不破坏原目标；全局同时只允许一个下载任务；取消 / 断线 / 退出都要清理。**读取流水线**（`internal/app/download.go`）：单次 `ReadAt` 最大 `downloadReadChunk=512 KiB`，初始块 `downloadInitialChunk=64 KiB`（单独发出，降低首进度延迟且不与投机读竞争），最多 `downloadReadSlots=2` 个在途读取（总缓冲 1 MiB；结果按发出顺序写入本地文件与上报进度）；已知大小按剩余字节截断尾块，已知字节读完后发 `downloadTailProbe=32 KiB` 探测是否变长（探测未返回前不投机越过已知大小；确已变长后按整块续读至 EOF 并报大小变化）；未知大小始终整块读；短读（`n<requested` 且无错误）重同步到实际字节并退回顺序读取、丢弃投机结果；零进度返回 `io.ErrNoProgress`；只有裸 `io.EOF` 是正常结尾，wrapped EOF 原样传播；取消立即停止并关闭句柄/清理 `.part`（在途读取由句柄关闭解除）。进度上报与读取块大小解耦，保持约 100 ms / 1 MiB 节流。
 - Markdown 预览：只有 `http / https / mailto` 链接经 `SafeToOpen` 交给系统打开；解析时把 `javascript: / vbscript: / data:` 剔除为文本；不加载内嵌图片或任何外部资源，不执行 HTML / 脚本；源码视图里的链接只是文本。
@@ -121,6 +123,9 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 - 常用命令（PowerShell）：
 
 ```powershell
+.\build.ps1                            # 统一构建：Rust amd64+arm64 → 内嵌清单 → MyGo exe + 安装包
+.\build.cmd                            # 同上，可从 cmd / 双击运行
+
 $env:GOTOOLCHAIN='go1.27.3'
 $env:GOPROXY='https://goproxy.cn,direct'
 $env:GOSUMDB='sum.golang.google.cn'
@@ -130,10 +135,12 @@ go vet ./...
 go tool mygo vet ./...                 # 信号 / 所有权静态检查，必须零告警
 go build ./...
 go tool mygo dev                       # 运行调试
-go tool mygo build .                   # 生产构建 → build/windows-amd64/（重建前先退出运行中的 exe）
+go tool mygo build .                   # 仅 Go/MyGo 生产构建 → build/windows-amd64/（重建前先退出运行中的 exe）
 ```
 
-- 可选 Rust helper（独立 crate `helper/`，不链接 MyGo、不使用 FFI）固定工具链 `1.98.1` 与 `Cargo.lock`，目标 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`；依赖随仓库 vendor/离线缓存，构建不联网。常用：`cd helper; cargo test --offline`；发布与清单：`pwsh ./helper/build.ps1`（或按脚本说明分别 `cargo build --locked --offline --release --target ...`），产物复制到 `internal/thumbhelper/assets/` 并生成 SHA-256 清单。helper 协议契约见 `docs/THUMBNAIL_HELPER_PROTOCOL.md`。
+- 统一构建入口为仓库根 `build.ps1`（及 `build.cmd` 包装）：先调用 `helper/build.ps1` 离线编译两个 Linux musl helper、复制二进制并生成 `internal/thumbhelper/assets/manifest.json`，再执行 `go tool mygo build .` 生成 `build/windows-amd64/Linux File Look.exe` 与 `linux-file-look-setup-0.1.0-amd64.exe`。脚本默认把 Go 缓存、Go/MyGo 临时目录放在工作区内（`.gocache`/`.gotmp`，已忽略），避免系统 TEMP 权限导致 MyGo staging 失败；`-SkipInstaller` 或额外 MyGo 参数可透传。
+- 可选 Rust helper（独立 crate `helper/`，不链接 MyGo、不使用 FFI）固定工具链 `1.98.1` 与 `Cargo.lock`，目标 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`；依赖随仓库 vendor/离线缓存，构建不联网。`helper/scripts/rust-env.ps1` 会优先选择同时装有 rustc 1.98.1 与两个 musl target 的已安装 toolchain（本机为 `stable-x86_64-pc-windows-msvc`；仅名为 `1.98.1-*` 但没装 musl target 的 toolchain 会被跳过）。常用：`pwsh ./helper/test.ps1`（等价 `cd helper; cargo test --offline`）；只构建 helper：`pwsh ./helper/build.ps1`。helper 协议契约见 `docs/THUMBNAIL_HELPER_PROTOCOL.md`。
+- vendor 可复现性：`.gitattributes` 对 `helper/vendor/**` 关闭文本换行转换（`-text`），保持 LF 原字节；`.cargo-checksum.json` 与 `.gitignore` 已调整/补齐，使 `color_quant` 的隐藏元数据、`Cargo.lock` 及 `generic-array` 的 LF 校验都可随仓库提交；根 `build.ps1` 在编译前会把 vendor 文本文件按字节归一为 LF（兼容旧工作区 CRLF 检出）。不要重新引入被 crate `.gitignore` 隐藏的缺文件。
 
 - `automation_e2e.go` 仅在 `-tags e2e` 时编译（引入 MyGo automation 插件），产品构建不含。
 - 本机验收夹具 `tools/testsftp`：只监听 `127.0.0.1:18022`、只读、账号 `viewer / viewer-pass`；构建 `go build -o .mygo\testsftp\testsftp.exe .\tools\testsftp`，初始化 `.\.mygo\testsftp\testsftp.exe -init-fixtures`，再 `-addr 127.0.0.1:18022 -root "$env:TEMP\lfl-e2e\root" -host-key-file "$env:TEMP\lfl-e2e\host_key"`；`-authorized-key` 启用公钥认证。细节见 `tools/testsftp/README.md`。
@@ -142,7 +149,7 @@ go tool mygo build .                   # 生产构建 → build/windows-amd64/�
 
 ```text
 main.go                入口；MyGo 生命周期、启动时首个同级浏览窗（StateKey "main" 仅记忆其几何与状态，不赋予主窗特权）、生产适配器 mygoSecrets / sftpConnector、app.log
-internal/config/       Config / Connection 模型、Normalize / Validate、quick_access 规范化、原子写、损坏备份降级
+internal/config/       Config / Connection 模型、Normalize / Validate、default_connection_id、quick_access 规范化、原子写、损坏备份降级
 internal/remote/       Entry、只读 FS / Reader 接口、可选 UploadFS / Writer 接口、ErrorKind 分类与 Friendly 中文映射（不依赖 UI）
 internal/remote/sftpfs 密码 / OpenSSH 私钥（含口令）认证、严格 known_hosts、取消安全的 Client / fileReader；
                        upload.go 的 MkdirAll / Create(fileWriter 取消隔离) / Remove / Rename（仅拖入上传使用）
@@ -158,12 +165,14 @@ internal/app/          App 状态机：连接 / 凭据 / 主机指纹、BrowserW
                        隐藏文件（无过滤只读借用）/ 选区所有权、下载（512 KiB x 2 在途流水线）、Quick Access、Notice 序列；
                        dragout.go 拖出本地暂存（会话临时目录 / 缓存 / ≤2 并发 / 取消与清理 / IsStagedDragPath）；
                        upload.go 拖入上传（后台本地扫描、远端预检与 UploadPrompt、临时名+改名、覆盖确认、队列/取消/刷新/通知）；
-                       thumbnails.go 管 opt-in/重新确认、
-                       可见行调度(≤2)/去重/取消/迟到丢弃、有界 LRU、helper 失败隔离与缓存统计/清空；只在 UI 线程改信号
+                       connection.go 管连接/凭据/主机指纹、SetDefaultConnection / DefaultConnection / 一次性 AutoConnectDefault；
+                       thumbnails.go 管 opt-in/重新确认、可见行调度(≤2)/去重/取消/迟到丢弃、有界 LRU、helper 失败隔离与缓存统计/清空；
+                       ThumbnailStatus 记录远端 hello_ack 返回的 RemoteVersion / RemoteBuildID；只在 UI 线程改信号
 internal/ui/           原生视图：Root / browserRoot（根内容列挂拖入放置目标）、标签条与 tab_menu.go 右键菜单、同级目录窗管理 windowManager（清理与调度交接）、工具栏 / 地址栏、侧栏、
                        文件表（DragSelect 滑动框选；选区 watch 接管新 Keys 切片；图标/文件名文字为拖出手柄、名称 Text 用 Shrink(1)；thumbnails.go 22 DIP 占位/缩略图回退）/ 右键菜单 / 状态栏（下载与上传卡片）、
-                       顶部横幅 / 右下角通知、thumbnails.go 显式同意/状态/缓存用量与清空对话框、upload.go 覆盖确认对话框与放置处理、
+                       顶部横幅 / 右下角通知、settings.go 设置对话框（默认连接下拉、helper 开关、显式同意、远端版本/运行状态、缓存用量与清空）、upload.go 覆盖确认对话框与放置处理、
                        filedrag.go 拖出控制器（暂存就绪后按鼠标键状态启动原生拖拽；filedrag_windows.go GetAsyncKeyState）、
+                       工具栏不再有单独“缩略图”按钮，改为“设置”齿轮入口；启动窗在 dispatcher 就绪后 Post 调用 AutoConnectDefault；
                        独立查看窗 preview_*（preview_language.go 补充脚本语言与识别；preview_text.go 懒建 Markdown 源码编辑器）、
                        连接与指纹弹窗、theme / icons
 tools/testsftp/        本地只读 SFTP 验收夹具（不参与产品逻辑）
@@ -187,7 +196,7 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 ## 数据与配置
 
 - 路径全部走 `mygo.App.Path`：`PathUserData`（`config.json`、`known_hosts`）、`PathDownloads`（保存对话框默认目录）、`PathLogs`（`app.log`）；不硬编码 `%APPDATA%`。
-- `config.json`：`schema_version(1)`、`last_connection_id`、`show_hidden`、`preview_visible`（v0.1 遗留，保留读写但界面不用）、`table_columns`（`ui.TableLayout` JSON 形态）、`quick_access`（`omitempty`）、可选 `thumbnail`（`max_side / source_max_bytes / source_max_pixels / timeout_ms / cache_max_bytes / cache_ttl_hours / jpeg_quality`，全零字段用内置默认，非法值记日志并回退默认）、`connections[]`（`id / name / host / port / username / auth_method("password"|"key") / key_path / start_path / remember_secret`，可选 `thumbnails_enabled` / `thumbnails_build_id` 按连接保存显式 opt-in 与已确认构建）。没有任何秘密字段；helper 连接复用内存中的会话凭据，不另存密码。启动不自动连接；损坏配置备份为 `config.json.corrupt-*`，以默认配置启动并警告。
+- `config.json`：`schema_version(1)`、`last_connection_id`、可选 `default_connection_id`（`omitempty`，空表示不自动连接；选择已保存连接时立即保存；删除该连接时同次保存清空；悬空 ID 启动时内存中丢弃）、`show_hidden`、`preview_visible`（v0.1 遗留，保留读写但界面不用）、`table_columns`（`ui.TableLayout` JSON 形态）、`quick_access`（`omitempty`）、可选 `thumbnail`（`max_side / source_max_bytes / source_max_pixels / timeout_ms / cache_max_bytes / cache_ttl_hours / jpeg_quality`，全零字段用内置默认，非法值记日志并回退默认）、`connections[]`（`id / name / host / port / username / auth_method("password"|"key") / key_path / start_path / remember_secret`，可选 `thumbnails_enabled` / `thumbnails_build_id` 按连接保存显式 opt-in 与已确认构建）。没有任何秘密字段；helper 连接复用内存中的会话凭据，不另存密码。未设置 `default_connection_id` 时启动不自动连接；设置后启动窗在 dispatcher 安装后自动连接一次。损坏配置备份为 `config.json.corrupt-*`，以默认配置启动并警告。
 - 日志记录连接、列目录、打开、预览、下载、拖出暂存与上传（路径/字节数）与错误分类；不记密码、口令、私钥内容、token URL、文件内容。
 
 ## 测试与验证现状
@@ -200,6 +209,7 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 - 除非用户明确要求，不执行 git commit / push。
 - 可选缩略图本轮新增自动化：`internal/thumbhelper/protocol_test.go`（帧/载荷/畸形/信用分块/取消后迟到帧/超时/摘要致命）、`loopback_test.go`（独立回环 SSH+SFTP+exec 夹具：钉定主机密钥/root 拒绝/架构探测/O_EXCL 上传/0700 回读/仅 SFTP 拒绝/损坏回读/崩溃/精确清理）、`internal/app/thumbnails_test.go`（默认关闭/显式同意/保存偏好/构建变化重确认/重连自动启动/可见顺序/去重/≤2 并发/滚走取消/迟到丢弃/损坏与 source_changed 回退/致命失败隔离/启动失败/root/cache 统计清空/LRU 界）、`internal/ui/thumbnails_test.go`（`ui.Tester` 像素断言占位→缩略图→失败回退、显式同意/取消/关闭、虚拟化仅可见请求及滚动、排序/选择/右键/38 DIP 行高/双击预览不变、诊断零告警）；`helper/` 自带 Rust 测试（见该目录与 `docs/THUMBNAIL_HELPER_PROTOCOL.md`）。现有 `tools/testsftp` 的写/exec 拒绝约束未放宽、未改动。
 - 拖拽本轮新增自动化：`internal/remote/sftpfs/upload_test.go` + `testvfs_test.go` 的可写内存 VFS（`writable` 模式，默认仍只读并记录违规）覆盖 MkdirAll/Create 多块写入/截断/PosixRename 覆盖/Remove、取消在途写入后会话仍可用与句柄释放、只读服务器拒绝写；`internal/app/fake_upload_test.go` 扩展 fakeFS 实现 UploadFS，`dragout_test.go` 覆盖暂存内容/缓存命中/身份变化重暂存/失败重试/断线取消/Shutdown 清理/Windows 文件名清洗，`upload_test.go` 覆盖文件与文件夹递归上传、覆盖确认与拒绝、取消清理临时文件且保留目标、写入失败清理、FIFO 队列与守卫、发起窗口关闭时取消提示；`internal/ui/filedrag_test.go` 用 `ui.Tester` 覆盖名称列空白处 DragSelect 范围选择、图标与文件名拖出异步暂存→原生拖拽启动、缓存后同步拖出、多选拖出、松键过早提示、暂存失败提示；`internal/ui/drop_upload_test.go` 覆盖悬停覆盖层显示/隐藏、文件与文件夹拖入上传并刷新列表、忽略自身暂存副本、冲突对话框「覆盖并上传」/「取消」、状态栏上传进度与取消（`leftMouseButtonDown` / `startFallbackDataDrag` 为测试钩子）。未在真实桌面验证 OLE 拖入/拖出（Windows 资源管理器/桌面实际复制、`StartDataDrag` 在松手前的接管、跨进程 `CF_HDROP`），不要宣称已实机验证。
+- 设置/统一构建本轮新增自动化：`internal/app/settings_test.go` 覆盖默认连接持久化/清除/删除清理/悬空 ID、已保存密码自动连接进入起始目录、缺密码只显示横幅不拨号、每进程仅尝试一次；`internal/ui/settings_test.go` 用 `ui.Tester` 在 900×560 覆盖设置对话框、默认连接下拉保存/清除、启动自动连接进入目录；`internal/ui/thumbnails_test.go` 改为在设置内验证 helper 开关、显式同意、远端版本/运行中状态、关闭恢复图标与缓存用量；`internal/thumbhelper/protocol_test.go` 断言 `hello_ack` 版本/构建号透传。`internal/ui/settings_test.go`、`internal/app/settings_test.go` 与更新后的设置 helper 用例 `-count=10` 通过；`pwsh ./helper/test.ps1` 43 个 Rust 测试通过；`pwsh ./build.ps1` 实际产出 `build/windows-amd64/Linux File Look.exe` 与 `linux-file-look-setup-0.1.0-amd64.exe`。全量 Go 测试在把 `TEMP/TMP` 指到工作区 `.gotmp` 时全部通过（本机系统 TEMP 目录 ACL 会让两个既有 `known_hosts` 目录用例报 Access is denied，main 基线同样复现；`go vet ./...`、`go tool mygo vet ./...`、`go build ./...` 零告警通过）。设置功能未做真实桌面点击走查，按自动化覆盖范围报告。
 - 验证边界：本机为 Windows，无 Docker/WSL/可用 Linux 主机，**未执行** Linux 实机验收（只读家目录、无写权限、`noexec`、仅 SFTP、异常图片、helper 被杀/断线清理、真实跨客户端缓存复用、首屏耗时/网络字节/远端 CPU/峰值内存/WAN 实测）；不得宣称已实机验证。Go 侧以 fake provider 与独立回环协议夹具覆盖，Rust 测试在 Windows 上运行，Linux 静态二进制由 musl 交叉构建产出但未在本机执行。
 
 ## 文档约定

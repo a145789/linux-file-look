@@ -45,6 +45,8 @@ func testThumbResult(t *testing.T) thumbhelper.Result {
 type fakeThumbSession struct {
 	mu         sync.Mutex
 	fn         func(context.Context, thumbhelper.Request) (thumbhelper.Result, error)
+	version    string
+	buildID    string
 	requests   []thumbhelper.Request
 	active     int
 	maxActive  int
@@ -90,6 +92,18 @@ func (s *fakeThumbSession) ClearCache(ctx context.Context) (thumbhelper.ClearRes
 	defer s.mu.Unlock()
 	s.clearCalls++
 	return s.clear, s.clearErr
+}
+
+func (s *fakeThumbSession) RemoteVersion() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.version
+}
+
+func (s *fakeThumbSession) RemoteBuildID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buildID
 }
 
 func (s *fakeThumbSession) Close() error {
@@ -163,7 +177,7 @@ func (p *fakeThumbProvider) Start(ctx context.Context, cfg thumbhelper.ConnectCo
 	if err != nil {
 		return nil, err
 	}
-	s := &fakeThumbSession{fn: fn, stats: stats, clear: clear}
+	s := &fakeThumbSession{fn: fn, stats: stats, clear: clear, version: p.version, buildID: p.buildID}
 	p.mu.Lock()
 	p.sessions = append(p.sessions, s)
 	p.mu.Unlock()
@@ -272,6 +286,9 @@ func TestThumbnailsDefaultOffExplicitOptInAndDisable(t *testing.T) {
 		t.Fatalf("EnableThumbnails: %v", err)
 	}
 	waitThumbActive(e)
+	if st := e.app.ThumbnailState.Peek(); st.RemoteVersion != "1.0.0" || st.RemoteBuildID != "build-1" {
+		t.Fatalf("active helper remote identity = %q/%q, want 1.0.0/build-1", st.RemoteVersion, st.RemoteBuildID)
+	}
 	if p.startCount() != 1 {
 		t.Fatalf("starts = %d, want 1", p.startCount())
 	}
@@ -301,6 +318,9 @@ func TestThumbnailsDefaultOffExplicitOptInAndDisable(t *testing.T) {
 	e.app.DisableThumbnails()
 	if st := e.app.ThumbnailState.Peek(); st.Enabled || st.Active || st.Starting {
 		t.Fatalf("status after disable = %+v", st)
+	}
+	if st := e.app.ThumbnailState.Peek(); st.RemoteVersion != "" || st.RemoteBuildID != "" {
+		t.Fatalf("remote identity remained after disable: %+v", st)
 	}
 	if v := e.app.ThumbnailFor(e.app.primaryTab(), entry); v.Bitmap != nil {
 		t.Fatal("thumbnail still exposed after disable")

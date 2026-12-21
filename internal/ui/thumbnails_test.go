@@ -40,6 +40,8 @@ func uiThumbPNG(t *testing.T) []byte {
 type uiThumbSession struct {
 	mu         sync.Mutex
 	fn         func(context.Context, thumbhelper.Request) (thumbhelper.Result, error)
+	version    string
+	buildID    string
 	requests   []thumbhelper.Request
 	closed     bool
 	cacheCalls int
@@ -71,6 +73,18 @@ func (s *uiThumbSession) ClearCache(context.Context) (thumbhelper.ClearResult, e
 	return thumbhelper.ClearResult{RemovedBytes: 8192, RemovedEntries: 3}, nil
 }
 
+func (s *uiThumbSession) RemoteVersion() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.version
+}
+
+func (s *uiThumbSession) RemoteBuildID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buildID
+}
+
 func (s *uiThumbSession) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -89,6 +103,7 @@ type uiThumbProvider struct {
 	buildID   string
 	version   string
 	available bool
+	startErr  error
 	starts    int
 	fn        func(context.Context, thumbhelper.Request) (thumbhelper.Result, error)
 	session   *uiThumbSession
@@ -120,7 +135,10 @@ func (p *uiThumbProvider) Start(ctx context.Context, cfg thumbhelper.ConnectConf
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.starts++
-	p.session = &uiThumbSession{fn: p.fn}
+	if p.startErr != nil {
+		return nil, p.startErr
+	}
+	p.session = &uiThumbSession{fn: p.fn, version: p.version, buildID: p.buildID}
 	return p.session, nil
 }
 
@@ -224,20 +242,29 @@ func TestShellThumbnailOptInConsentDialogAndDisable(t *testing.T) {
 	if p.startCount() != 0 {
 		t.Fatal("helper started on connect without opt-in")
 	}
-	if err := tt.Click("缩略图"); err != nil {
-		t.Fatalf("open thumbnail dialog: %v", err)
+	if tt.HasExactText("缩略图") {
+		t.Fatalf("top toolbar must not show a separate thumbnail entry; texts=%q", tt.Texts())
 	}
-	if !tt.HasText("图片缩略图（可选 helper）") || !tt.HasExactText("启用缩略图…") {
-		t.Fatalf("dialog missing title/default-off action; texts=%q", tt.Texts())
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("open settings dialog: %v", err)
+	}
+	if !tt.HasExactText("设置") || !tt.HasExactText("默认连接") || !tt.HasExactText("图片缩略图 helper") {
+		t.Fatalf("settings dialog missing sections; texts=%q", tt.Texts())
+	}
+	if tt.Checked("启用缩略图 helper") {
+		t.Fatal("helper switch should start off")
 	}
 	if p.startCount() != 0 {
-		t.Fatal("opening dialog deployed helper")
+		t.Fatal("opening settings deployed helper")
 	}
-	if err := tt.Click("启用缩略图…"); err != nil {
-		t.Fatalf("click enable: %v", err)
+	if err := tt.Click("启用缩略图 helper"); err != nil {
+		t.Fatalf("toggle helper on: %v", err)
 	}
 	if !tt.HasText("应用将向此远端账号上传并执行固定程序，读取列表中可见的图片以生成小缩略图，并在该账号私有目录写入缩略图缓存") {
 		t.Fatalf("consent text missing; texts=%q", tt.Texts())
+	}
+	if tt.Checked("启用缩略图 helper") {
+		t.Fatal("helper switch turned on before consent was confirmed")
 	}
 	if p.startCount() != 0 {
 		t.Fatal("consent text shown but helper started before agreeing")
@@ -248,8 +275,8 @@ func TestShellThumbnailOptInConsentDialogAndDisable(t *testing.T) {
 	if p.startCount() != 0 {
 		t.Fatal("helper started after declining consent")
 	}
-	if err := tt.Click("启用缩略图…"); err != nil {
-		t.Fatalf("enable again: %v", err)
+	if err := tt.Click("启用缩略图 helper"); err != nil {
+		t.Fatalf("toggle helper on again: %v", err)
 	}
 	if err := tt.Click("同意并启用"); err != nil {
 		t.Fatalf("agree: %v", err)
@@ -261,16 +288,21 @@ func TestShellThumbnailOptInConsentDialogAndDisable(t *testing.T) {
 	if p.startCount() != 1 {
 		t.Fatalf("helper starts = %d, want 1", p.startCount())
 	}
-	if !tt.HasText("服务端私有缓存") || !tt.HasExactText("清空缓存") || !tt.HasExactText("关闭缩略图") {
-		t.Fatalf("active dialog missing cache controls; texts=%q", tt.Texts())
+	if !tt.Checked("启用缩略图 helper") {
+		t.Fatal("helper switch should be on after enabling")
+	}
+	if !tt.HasExactText("运行中") || !tt.HasExactText("远端应用版本") || !tt.HasText("ui-build-1") {
+		t.Fatalf("enabled settings missing remote version/running status; texts=%q", tt.Texts())
+	}
+	if !tt.HasText("服务端私有缓存") || !tt.HasExactText("清空缓存") {
+		t.Fatalf("enabled settings missing cache controls; texts=%q", tt.Texts())
 	}
 	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "已用 8.00 KB") {
 		t.Fatalf("cache usage not displayed; texts=%q", tt.Texts())
 	}
-	// Enabling closes the consent panel but keeps the dialog open so cache
-	// usage is visible.
-	if err := tt.Click("关闭缩略图"); err != nil {
-		t.Fatalf("disable: %v", err)
+	// Turning the switch off immediately restores icons and closes the helper.
+	if err := tt.Click("启用缩略图 helper"); err != nil {
+		t.Fatalf("toggle helper off: %v", err)
 	}
 	h.waitFor("thumbnail helper disabled", func() bool {
 		st := h.a.ThumbnailState.Peek()
@@ -284,8 +316,8 @@ func TestShellThumbnailOptInConsentDialogAndDisable(t *testing.T) {
 		_, closed, _, _ := s.snapshot()
 		return closed
 	})
-	if !tt.HasExactText("启用缩略图…") {
-		t.Fatalf("disabled dialog missing enable action; texts=%q", tt.Texts())
+	if tt.Checked("启用缩略图 helper") {
+		t.Fatal("helper switch should be off after disabling")
 	}
 	if err := tt.Click("完成"); err != nil {
 		t.Fatalf("close dialog: %v", err)

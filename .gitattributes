@@ -1,0 +1,6 @@
+# Vendored Rust crates carry cargo checksum hashes of their original LF files.
+# Keep them byte-for-byte unchanged on Windows checkouts so offline builds
+# can verify the vendor directory.
+helper/vendor/** -text
+# helper/build.ps1 writes this manifest with LF line endings.
+internal/thumbhelper/assets/manifest.json -text

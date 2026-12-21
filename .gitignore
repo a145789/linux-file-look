@@ -1,3 +1,5 @@
 /build/
 /.mygo/
+/.gocache/
+/.gotmp/
 mygo_windows_*.syso

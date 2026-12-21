@@ -3,7 +3,8 @@
 
 function Initialize-HelperRustEnv {
     param(
-        [string]$HelperDir = (Split-Path $PSScriptRoot -Parent)
+        [string]$HelperDir = (Split-Path $PSScriptRoot -Parent),
+        [switch]$RequireMuslTargets
     )
 
     $ErrorActionPreference = 'Stop'
@@ -32,24 +33,40 @@ function Initialize-HelperRustEnv {
         if ($rustupHome -and (Test-Path -LiteralPath $toolchainsDir)) {
             $entries = Get-ChildItem -LiteralPath $toolchainsDir -Directory
         }
-        $selected = $null
+        $candidates = @()
         foreach ($entry in $entries) {
-            if ($entry.Name -like '1.98.1-*') { $selected = $entry.Name; break }
+            $exe = Join-Path $entry.FullName 'bin\rustc.exe'
+            if (-not (Test-Path -LiteralPath $exe)) {
+                $exe = Join-Path $entry.FullName 'bin/rustc'
+            }
+            if (-not (Test-Path -LiteralPath $exe)) { continue }
+            $version = (& $exe --version 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $version -notmatch '^rustc 1\.98\.1\s') { continue }
+            $rustlib = Join-Path $entry.FullName 'lib\rustlib'
+            $hasMuslTargets = (Test-Path -LiteralPath (Join-Path $rustlib 'x86_64-unknown-linux-musl')) -and
+                (Test-Path -LiteralPath (Join-Path $rustlib 'aarch64-unknown-linux-musl'))
+            if ($RequireMuslTargets -and -not $hasMuslTargets) { continue }
+            $candidates += [pscustomobject]@{
+                Name       = $entry.Name
+                HasTargets = $hasMuslTargets
+                Named      = $entry.Name -like '1.98.1-*'
+            }
+        }
+        # Prefer a 1.98.1-named toolchain, but only among toolchains that can
+        # actually build both Linux musl helper targets. Hosts often keep the
+        # compiler under "stable" with the musl targets installed there.
+        $selected = ($candidates | Where-Object { $_.Named -and $_.HasTargets } | Select-Object -First 1).Name
+        if (-not $selected) {
+            $selected = ($candidates | Where-Object { $_.HasTargets } | Select-Object -First 1).Name
         }
         if (-not $selected) {
-            foreach ($entry in $entries) {
-                $exe = Join-Path $entry.FullName 'bin\rustc.exe'
-                if (-not (Test-Path -LiteralPath $exe)) {
-                    $exe = Join-Path $entry.FullName 'bin/rustc'
-                }
-                if (Test-Path -LiteralPath $exe) {
-                    $version = (& $exe --version 2>$null)
-                    if ($LASTEXITCODE -eq 0 -and $version -match '^rustc 1\.98\.1\s') {
-                        $selected = $entry.Name
-                        break
-                    }
-                }
-            }
+            $selected = ($candidates | Where-Object { $_.Named } | Select-Object -First 1).Name
+        }
+        if (-not $selected) {
+            $selected = ($candidates | Select-Object -First 1).Name
+        }
+        if (-not $selected -and $RequireMuslTargets) {
+            throw 'Rust 1.98.1 with x86_64-unknown-linux-musl and aarch64-unknown-linux-musl targets is required (install both with rustup target add).'
         }
         if ($selected) {
             $env:RUSTUP_TOOLCHAIN = $selected

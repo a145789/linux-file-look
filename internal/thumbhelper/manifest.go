@@ -160,6 +160,10 @@ type Session interface {
 	Thumbnail(ctx context.Context, req Request) (Result, error)
 	CacheStats(ctx context.Context) (CacheStats, error)
 	ClearCache(ctx context.Context) (ClearResult, error)
+	// RemoteVersion and RemoteBuildID are the identity reported by the
+	// running helper in its hello_ack handshake.
+	RemoteVersion() string
+	RemoteBuildID() string
 	Close() error
 }
 

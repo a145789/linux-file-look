@@ -40,6 +40,11 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 		installNotices(a, win.ID, replayStartup)
 		mgr := managerFor(a)
 		mgr.attachDispatcher(win.ID, c.Post, c.After)
+		if replayStartup {
+			// Run after the window's dispatcher is installed and the initial
+			// view is built. App performs this at most once per process.
+			c.Post(func() { _ = a.AutoConnectDefault() })
+		}
 		native := mygo.CurrentWindow()
 		if native != nil {
 			mgr.attachBrowser(win, native)
@@ -47,8 +52,8 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 
 		connUI := newConnectionUI(a)
 		connUI.Dialogs()
-		thumbUI := newThumbnailUI(a)
-		thumbUI.Dialogs()
+		settingsUI := newSettingsUI(a)
+		settingsUI.Dialogs()
 		uploadUI := newUploadUI(a, win.ID)
 		uploadUI.Dialogs()
 		dragCtl := newFileDragController(a, win, native)
@@ -119,7 +124,7 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 					return
 				}
 				mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-					shellToolbar(a, tab, connUI, thumbUI)
+					shellToolbar(a, tab, connUI, settingsUI)
 					mgo.Row().Style(
 						s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch),
 					).Children(func() {

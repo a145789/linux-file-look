@@ -25,10 +25,12 @@ type pendingCall struct {
 
 // stdioSession is the multiplexing protocol client for one helper process.
 type stdioSession struct {
-	manifest Manifest
-	settings Settings
-	stdin    io.WriteCloser
-	stdout   io.Reader
+	manifest      Manifest
+	settings      Settings
+	remoteVersion string
+	remoteBuildID string
+	stdin         io.WriteCloser
+	stdout        io.Reader
 
 	writeMu sync.Mutex
 
@@ -98,9 +100,17 @@ func newStdioSession(ctx context.Context, stdin io.WriteCloser, stdout io.Reader
 	if err := s.sendCredit(InitialCredit); err != nil {
 		return nil, fmt.Errorf("grant helper credit: %w", err)
 	}
+	s.remoteVersion = ack.Version
+	s.remoteBuildID = ack.BuildID
 	go s.readLoop()
 	return s, nil
 }
+
+// RemoteVersion returns the helper version reported in hello_ack.
+func (s *stdioSession) RemoteVersion() string { return s.remoteVersion }
+
+// RemoteBuildID returns the helper build id reported in hello_ack.
+func (s *stdioSession) RemoteBuildID() string { return s.remoteBuildID }
 
 func readFrameWithContext(ctx context.Context, r io.Reader) (Frame, error) {
 	type result struct {
