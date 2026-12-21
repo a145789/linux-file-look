@@ -1,7 +1,10 @@
 package app
 
 import (
+	"fmt"
 	"reflect"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -210,18 +213,29 @@ func TestFilterHidden(t *testing.T) {
 	if got, want := entryNames(visible), []string{"a.txt", "visible.DOT"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("FilterHidden(false) names = %v, want %v", got, want)
 	}
+	// Filtering allocated a new slice; changing it must not touch the input.
+	visible[0].Name = "changed visible"
+	if !reflect.DeepEqual(input, before) {
+		t.Fatalf("FilterHidden(false) result aliases input when hidden entries are removed: %#v", input)
+	}
+
 	all := FilterHidden(input, true)
 	if !reflect.DeepEqual(all, input) {
-		t.Fatalf("FilterHidden(true) = %#v, want unchanged input copy", all)
+		t.Fatalf("FilterHidden(true) = %#v, want input contents", all)
 	}
-	if len(all) > 0 {
-		all[0].Name = "mutated"
+	if len(all) == 0 || &all[0] != &input[0] {
+		t.Fatal("FilterHidden(true) copied a list it did not filter")
 	}
-	if !reflect.DeepEqual(input, before) {
-		t.Fatalf("FilterHidden output shares storage with input or input was mutated: %#v", input)
+
+	noHidden := []remote.Entry{{Path: "/a.txt", Name: "a.txt"}, {Path: "/b.txt", Name: "b.txt"}}
+	if got := FilterHidden(noHidden, false); len(got) != len(noHidden) || &got[0] != &noHidden[0] {
+		t.Fatal("FilterHidden(false) copied a list with no hidden entries")
 	}
 	if empty := FilterHidden(nil, false); len(empty) != 0 {
 		t.Fatalf("FilterHidden(nil) len=%d, want 0", len(empty))
+	}
+	if empty := FilterHidden(nil, true); len(empty) != 0 {
+		t.Fatalf("FilterHidden(nil, true) len=%d, want 0", len(empty))
 	}
 }
 
@@ -413,9 +427,9 @@ func entryPaths(entries []remote.Entry) []string {
 	return out
 }
 
-func TestFoldASCIIOnlyAffectsAZ(t *testing.T) {
-	if got := foldASCII("Az-09_Ä"); got != "az-09_Ä" {
-		t.Fatalf("foldASCII = %q, want ASCII-only folding", got)
+func TestCompareNamesFoldsOnlyASCII(t *testing.T) {
+	if got := compareFoldedASCII("Az-09_Ä", "az-09_Ä"); got != 0 {
+		t.Fatalf("compareFoldedASCII folded non-ASCII bytes: got %d, want 0", got)
 	}
 	// Non-ASCII case variants are compared by their original bytes, while the
 	// ASCII letters in their names are still folded.
@@ -424,6 +438,158 @@ func TestFoldASCIIOnlyAffectsAZ(t *testing.T) {
 	out := SortEntries([]remote.Entry{b, a}, ui.SortOrder{Column: "name"})
 	if got, want := entryPaths(out), []string{"/a", "/b"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("non-ASCII tie-break order = %v, want %v (bytewise raw name)", got, want)
+	}
+}
+
+func foldASCIIReference(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func compareNamesReference(a, b string) int {
+	if c := strings.Compare(foldASCIIReference(a), foldASCIIReference(b)); c != 0 {
+		return c
+	}
+	return strings.Compare(a, b)
+}
+
+func TestCompareNamesMatchesFoldReference(t *testing.T) {
+	// Every possible byte pair as one-byte strings: only A-Z may fold, and
+	// every other byte must keep its bytewise ordering.
+	for x := 0; x < 256; x++ {
+		a := string([]byte{byte(x)})
+		for y := 0; y < 256; y++ {
+			b := string([]byte{byte(y)})
+			if got, want := compareNames(a, b), compareNamesReference(a, b); got != want {
+				t.Fatalf("compareNames(%q, %q) = %d, want %d", a, b, got, want)
+			}
+		}
+	}
+
+	corpus := []string{
+		"", "A", "a", "Z", "z", "@", "[", "`", "{", "AZ", "Az", "aZ", "az",
+		"Alpha", "alpha", "aLPHA", "alpha-", "alpha_", "alpha.txt", "ALPHA.TXT",
+		"Ä", "ä", "ÄZ", "äz", "Äz", "äZ", "ß", "ẞ", "İ", "ı", "éclair", "ÉCLAIR",
+		"数据", "数据.TXT", "数据.txt", "\x00", "\x00a", "\x7f", "\x80", "\xff", "a\xff", "A\xff",
+	}
+	for _, a := range corpus {
+		for _, b := range corpus {
+			if got, want := compareNames(a, b), compareNamesReference(a, b); got != want {
+				t.Fatalf("compareNames(%q, %q) = %d, want %d", a, b, got, want)
+			}
+		}
+	}
+}
+
+var compareNamesSink int
+
+func TestCompareNamesDoesNotAllocate(t *testing.T) {
+	if allocs := testing.AllocsPerRun(1000, func() {
+		compareNamesSink = compareNames("Alpha.TXT", "alpha.txt")
+	}); allocs != 0 {
+		t.Fatalf("compareNames allocated %.1f times per comparison, want 0", allocs)
+	}
+}
+
+// sortEntriesReference is the straightforward implementation SortEntries
+// replaced: labels and folded names are recomputed for every comparison.
+func sortEntriesReference(entries []remote.Entry, order ui.SortOrder) []remote.Entry {
+	out := make([]remote.Entry, len(entries))
+	copy(out, entries)
+	column := order.Column
+	if column == "" {
+		column = "name"
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.IsDir != b.IsDir {
+			return a.IsDir
+		}
+		var c int
+		switch column {
+		case "modified":
+			c = a.ModTime.Compare(b.ModTime)
+			if c == 0 {
+				c = compareNamesReference(a.Name, b.Name)
+			}
+		case "type":
+			c = compareNamesReference(EntryTypeLabel(a), EntryTypeLabel(b))
+			if c == 0 {
+				c = compareNamesReference(a.Name, b.Name)
+			}
+		case "size":
+			if a.Size < b.Size {
+				c = -1
+			} else if a.Size > b.Size {
+				c = 1
+			} else {
+				c = compareNamesReference(a.Name, b.Name)
+			}
+		default:
+			c = compareNamesReference(a.Name, b.Name)
+		}
+		if c == 0 {
+			return false
+		}
+		if order.Descending {
+			c = -c
+		}
+		return c < 0
+	})
+	return out
+}
+
+func TestSortEntriesMatchesReferenceAcrossColumns(t *testing.T) {
+	names := []string{
+		"Alpha", "alpha", "aLPHA", "Beta", "beta", "ÄZ.txt", "äz.txt", "Zeta", "zeta",
+		"éclair", "ÉCLAIR", "a", "A", "a-", "a_", "a.txt", "A.TXT", "a.Txt",
+		"file.tar.gz", "file.tar.GZ", "README", "readme", ".env", "数据.txt", "数据.TXT",
+		"case.ä", "case.Ä", "Case.ä", "x", "X", "x\x00", "x\x00a", "same", "same", "same",
+	}
+	base := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+	input := make([]remote.Entry, 0, len(names)*2)
+	for pass := 0; pass < 2; pass++ {
+		for i, name := range names {
+			entry := remote.Entry{
+				Path:      fmt.Sprintf("/dir/%d-%d", pass, i),
+				Name:      name,
+				IsDir:     (i+pass)%5 == 0,
+				IsSymlink: (i+pass)%7 == 0,
+				Size:      int64((i*7+pass*3)%6 - 1),
+				Mode:      0o644,
+				Type:      "file",
+			}
+			switch (i + pass) % 4 {
+			case 0:
+				entry.ModTime = base
+			case 1:
+				entry.ModTime = base.Add(time.Hour)
+			case 2:
+				entry.ModTime = base.Add(-time.Hour)
+			}
+			input = append(input, entry)
+		}
+	}
+	before := append([]remote.Entry(nil), input...)
+	columns := []string{"", "name", "modified", "type", "size", "unknown"}
+	for _, column := range columns {
+		for _, descending := range []bool{false, true} {
+			order := ui.SortOrder{Column: column, Descending: descending}
+			got := SortEntries(input, order)
+			want := sortEntriesReference(input, order)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("SortEntries(column=%q, desc=%v) differs from reference:\n got %v\nwant %v",
+					column, descending, entryPaths(got), entryPaths(want))
+			}
+			if !reflect.DeepEqual(input, before) {
+				t.Fatalf("SortEntries(column=%q, desc=%v) modified its input", column, descending)
+			}
+		}
 	}
 }
 

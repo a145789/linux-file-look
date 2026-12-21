@@ -131,7 +131,7 @@ func shellCountsText(a *app.App, tab *app.BrowserTab) string {
 		return ""
 	}
 	s := fmt.Sprintf("%d 项", len(tab.Entries.Get()))
-	if n := len(tab.Selected.Keys()); n > 0 {
+	if n := tab.Selected.Len(); n > 0 {
 		s += fmt.Sprintf(" · 已选 %d 项", n)
 	}
 	return s

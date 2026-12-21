@@ -24,15 +24,15 @@ type shellListState struct {
 // empty. The context menu on the pane covers its blank areas; the table's
 // cells have the same menu.
 func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI) {
-	// Mirror the table's selection into the tab. The tab's Selected set is
-	// the source of truth; SyncSelection ignores the redundant notifications.
+	// Mirror the table's selection into the tab. Selected is the source of
+	// truth, and Keys returns a fresh slice owned by this watch. SyncSelection
+	// sorts that slice once and adopts it as the normalized snapshot; the
+	// watch reruns only when the set's revision actually changes.
 	mgo.WatchFunc(func() []string {
-		keys := tab.Selected.Keys()
-		slices.Sort(keys)
-		return keys
+		return tab.Selected.Keys()
 	}, func(keys, _ []string) {
 		tab.SyncSelection(keys)
-	}, slices.Equal)
+	}, nil)
 
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Height(s.Fill),

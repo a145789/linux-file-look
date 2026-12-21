@@ -151,15 +151,29 @@ func EntryTypeLabel(entry remote.Entry) string {
 	return strings.ToUpper(strings.TrimPrefix(ext, "."))
 }
 
-// FilterHidden removes dotfiles unless showHidden is true. The input slice is
-// never modified.
+// FilterHidden removes dotfiles unless showHidden is true. It never modifies
+// entries. When nothing is filtered out it returns entries itself, so callers
+// must treat both slices as read-only.
 func FilterHidden(entries []remote.Entry, showHidden bool) []remote.Entry {
-	out := make([]remote.Entry, 0, len(entries))
-	for _, entry := range entries {
-		if !showHidden && strings.HasPrefix(entry.Name, ".") {
-			continue
+	if showHidden {
+		return entries
+	}
+	firstHidden := -1
+	for i := range entries {
+		if strings.HasPrefix(entries[i].Name, ".") {
+			firstHidden = i
+			break
 		}
-		out = append(out, entry)
+	}
+	if firstHidden < 0 {
+		return entries
+	}
+	out := make([]remote.Entry, 0, len(entries)-1)
+	out = append(out, entries[:firstHidden]...)
+	for _, entry := range entries[firstHidden+1:] {
+		if !strings.HasPrefix(entry.Name, ".") {
+			out = append(out, entry)
+		}
 	}
 	return out
 }
@@ -169,33 +183,46 @@ func DefaultSortOrder() ui.SortOrder {
 	return ui.SortOrder{Column: "name"}
 }
 
-// foldASCII lowercases only ASCII A-Z, as the sorting contract requires.
-func foldASCII(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + ('a' - 'A')
-		}
-	}
-	return string(b)
-}
-
 func compareNames(a, b string) int {
-	if c := strings.Compare(foldASCII(a), foldASCII(b)); c != 0 {
+	if c := compareFoldedASCII(a, b); c != 0 {
 		return c
 	}
 	return strings.Compare(a, b)
+}
+
+// compareFoldedASCII compares bytewise after folding only ASCII A-Z, as the
+// sorting contract requires, without allocating folded copies.
+func compareFoldedASCII(a, b string) int {
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca < cb {
+			return -1
+		}
+		if ca > cb {
+			return 1
+		}
+	}
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	default:
+		return 0
+	}
 }
 
 func compareEntries(a, b remote.Entry, column string) int {
 	switch column {
 	case "modified":
 		if c := a.ModTime.Compare(b.ModTime); c != 0 {
-			return c
-		}
-		return compareNames(a.Name, b.Name)
-	case "type":
-		if c := compareNames(EntryTypeLabel(a), EntryTypeLabel(b)); c != 0 {
 			return c
 		}
 		return compareNames(a.Name, b.Name)
@@ -215,6 +242,9 @@ func compareEntries(a, b remote.Entry, column string) int {
 // SortEntries returns a sorted copy. Directories always precede non-directories
 // regardless of the requested direction.
 func SortEntries(entries []remote.Entry, order ui.SortOrder) []remote.Entry {
+	if order.Column == "type" {
+		return sortEntriesByType(entries, order.Descending)
+	}
 	out := make([]remote.Entry, len(entries))
 	copy(out, entries)
 	column := order.Column
@@ -235,6 +265,39 @@ func SortEntries(entries []remote.Entry, order ui.SortOrder) []remote.Entry {
 		}
 		return c < 0
 	})
+	return out
+}
+
+// sortEntriesByType computes each type label once per entry, then sorts
+// indices so the labels stay paired with their entries without copying either
+// into an intermediate entry wrapper.
+func sortEntriesByType(entries []remote.Entry, descending bool) []remote.Entry {
+	n := len(entries)
+	indices := make([]int, n)
+	labels := make([]string, n)
+	for i, entry := range entries {
+		indices[i] = i
+		labels[i] = EntryTypeLabel(entry)
+	}
+	sort.SliceStable(indices, func(i, j int) bool {
+		left, right := indices[i], indices[j]
+		a, b := entries[left], entries[right]
+		if a.IsDir != b.IsDir {
+			return a.IsDir
+		}
+		c := compareNames(labels[left], labels[right])
+		if c == 0 {
+			c = compareNames(a.Name, b.Name)
+		}
+		if descending {
+			c = -c
+		}
+		return c < 0
+	})
+	out := make([]remote.Entry, n)
+	for i, src := range indices {
+		out[i] = entries[src]
+	}
 	return out
 }
 

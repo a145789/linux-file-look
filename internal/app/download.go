@@ -19,12 +19,12 @@ func (t *BrowserTab) CanDownload() bool {
 	if a.Phase.Get() != PhaseConnected || a.Download.Get() != nil {
 		return false
 	}
-	keys := t.Selected.Keys()
-	if len(keys) != 1 {
+	if t.Selected.Len() != 1 {
 		return false
 	}
+	key := t.Selected.PeekKeys()[0]
 	entries := t.Entries.Get()
-	entry, ok := findEntry(entries, keys[0])
+	entry, ok := findEntry(entries, key)
 	return ok && isOrdinaryFile(entry)
 }
 

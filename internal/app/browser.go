@@ -57,6 +57,9 @@ type BrowserTab struct {
 	CanForward  *ui.Signal[bool]
 	SortOrder   *ui.Signal[ui.SortOrder]
 
+	// allEntries is the full read-only listing. Entries may share its backing
+	// array when FilterHidden keeps every entry, so neither slice may be
+	// modified in place; SortEntries works on its own copy.
 	allEntries     []remote.Entry
 	back           []string
 	forward        []string

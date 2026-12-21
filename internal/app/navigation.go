@@ -95,7 +95,8 @@ func (a *App) GoRoot() {
 
 func (a *App) SelectionChanged(keys []string) {
 	if t := a.primaryTab(); t != nil {
-		t.SyncSelection(keys)
+		// SyncSelection takes ownership of its slice; keep the caller's copy.
+		t.SyncSelection(append([]string(nil), keys...))
 	}
 }
 
@@ -328,20 +329,23 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 	}()
 }
 
-// SyncSelection mirrors the file table's selected paths into this tab. The
-// tab's Selected set stays the source of truth; this only records the
-// normalized snapshot used to ignore redundant callbacks.
+// SyncSelection records a normalized snapshot of the selected paths in this
+// tab. The tab's Selected set stays the source of truth. keys is sorted in
+// place and its storage becomes the snapshot, transferring ownership to the
+// tab; callers must not reuse or modify it afterward.
 func (t *BrowserTab) SyncSelection(keys []string) {
 	a := t.app
 	if a.closed || t.closed {
 		return
 	}
-	normalized := sortedKeys(keys)
-	if slices.Equal(normalized, t.lastSelection) {
-		return
+	slices.Sort(keys)
+	changed := !slices.Equal(keys, t.lastSelection)
+	// Keep the fresh slice even when the paths are unchanged, so an equal
+	// re-sync does not retain both the old snapshot and this one.
+	t.setLastSelection(keys)
+	if changed {
+		a.logf("tab selection changed tab=%s count=%d", t.ID, len(keys))
 	}
-	t.setLastSelection(normalized)
-	a.logf("tab selection changed tab=%s count=%d", t.ID, len(normalized))
 }
 
 // SetShowHidden toggles dotfile visibility, persists the preference and

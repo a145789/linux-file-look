@@ -1657,6 +1657,22 @@ func TestShellStatusBarDownload(t *testing.T) {
 	if !tt.HasText("3 项 · 已选 2 项") {
 		t.Errorf("selection count missing; texts: %q", tt.Texts())
 	}
+	shellTestWantDisabled(t, tt, "下载", true)
+
+	// Count-only bindings still follow the selection: one ordinary file
+	// enables download, clearing removes the count and disables it again.
+	h.a.Selected.Replace("/home/u/app.log")
+	tt.Frame()
+	if !tt.HasText("3 项 · 已选 1 项") {
+		t.Errorf("single-selection count missing; texts: %q", tt.Texts())
+	}
+	shellTestWantDisabled(t, tt, "下载", false)
+	h.a.Selected.Clear()
+	tt.Frame()
+	if !tt.HasText("3 项") || tt.HasText("已选") {
+		t.Errorf("count after clearing selection is wrong; texts: %q", tt.Texts())
+	}
+	shellTestWantDisabled(t, tt, "下载", true)
 
 	shellTestCheckDiagnostics(t, tt)
 }

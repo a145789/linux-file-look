@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"linux-file-look/internal/remote"
 )
 
@@ -892,5 +894,94 @@ func TestActivateEntrySymlinkFollowsTargetsAndReportsErrors(t *testing.T) {
 	}
 	if got := a.Viewers(); len(got) != 1 || got[0] != reopened {
 		t.Fatalf("Viewers() after reopening symlink = %v, want only the new viewer", got)
+	}
+}
+
+func TestSyncSelectionSortsAndAdoptsSnapshot(t *testing.T) {
+	a := &App{}
+	tab := newBrowserTab(a)
+	a.legacyTab = tab
+	keys := []string{"/z.txt", "/a.txt", "/m.txt"}
+	want := []string{"/a.txt", "/m.txt", "/z.txt"}
+
+	tab.SyncSelection(keys)
+	if !reflect.DeepEqual(keys, want) {
+		t.Fatalf("SyncSelection did not sort its owned slice in place: %v", keys)
+	}
+	if !reflect.DeepEqual(tab.lastSelection, want) || !reflect.DeepEqual(a.lastSelection, want) {
+		t.Fatalf("snapshots = tab:%v legacy:%v, want %v", tab.lastSelection, a.lastSelection, want)
+	}
+	if &tab.lastSelection[0] != &keys[0] || &a.lastSelection[0] != &keys[0] {
+		t.Fatal("SyncSelection copied the owned slice instead of adopting it")
+	}
+
+	// An equal re-sync adopts the fresh slice, releasing the old snapshot.
+	again := []string{"/z.txt", "/m.txt", "/a.txt"}
+	tab.SyncSelection(again)
+	if !reflect.DeepEqual(tab.lastSelection, want) {
+		t.Fatalf("snapshot after equal re-sync = %v, want %v", tab.lastSelection, want)
+	}
+	if &tab.lastSelection[0] != &again[0] || &a.lastSelection[0] != &again[0] {
+		t.Fatal("equal re-sync retained the old snapshot instead of adopting the fresh slice")
+	}
+}
+
+func TestSelectionChangedCopiesCallerSlice(t *testing.T) {
+	a := &App{}
+	tab := newBrowserTab(a)
+	a.legacyTab = tab
+	caller := []string{"/z.txt", "/a.txt"}
+	original := append([]string(nil), caller...)
+
+	a.SelectionChanged(caller)
+	if !reflect.DeepEqual(caller, original) {
+		t.Fatalf("SelectionChanged modified the caller's slice: %v, want %v", caller, original)
+	}
+	want := []string{"/a.txt", "/z.txt"}
+	if !reflect.DeepEqual(tab.lastSelection, want) || !reflect.DeepEqual(a.lastSelection, want) {
+		t.Fatalf("snapshots = tab:%v legacy:%v, want %v", tab.lastSelection, a.lastSelection, want)
+	}
+}
+
+func TestTabEntriesShareReadOnlyListingWhenNothingFiltered(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+	aPath := home + "/a.txt"
+	bPath := home + "/b.md"
+	docs := home + "/docs"
+	fsys := newFakeFS(home)
+	fsys.setFile(aPath, []byte("alpha"))
+	fsys.setFile(bPath, []byte("# beta"))
+	fsys.setDir(home,
+		fileEntry(bPath, []byte("# beta"), mod),
+		dirEntry(docs, mod),
+		fileEntry(aPath, []byte("alpha"), mod),
+	)
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+	tab := a.primaryTab()
+
+	entries := tab.Entries.Peek()
+	if len(entries) == 0 || &entries[0] != &tab.allEntries[0] {
+		t.Fatal("unfiltered directory did not share Entries with allEntries")
+	}
+	before := append([]remote.Entry(nil), entries...)
+	sorted := SortEntries(entries, ui.SortOrder{Column: "type", Descending: true})
+	if len(sorted) == 0 {
+		t.Fatal("SortEntries returned no entries")
+	}
+	sorted[0].Name = "changed sorted copy"
+	if !reflect.DeepEqual(tab.Entries.Peek(), before) || !reflect.DeepEqual(tab.allEntries, before) {
+		t.Fatal("mutating the sorted copy changed the shared read-only listing")
+	}
+
+	a.SetShowHidden(true)
+	shown := tab.Entries.Peek()
+	if len(shown) != len(before) || &shown[0] != &tab.allEntries[0] {
+		t.Fatal("showing hidden entries copied an unfiltered listing")
+	}
+	if got := entryPaths(tab.Entries.Peek()); !reflect.DeepEqual(got, entryPaths(before)) {
+		t.Fatalf("tab entries after showing hidden = %v, want %v", got, entryPaths(before))
 	}
 }
