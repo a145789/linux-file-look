@@ -187,6 +187,21 @@ func (m *windowManager) openDirectoryInNewWindow(dir string) *app.BrowserWindow 
 	return nw
 }
 
+// duplicateTabInNewWindow asks the app for a new peer window containing an
+// independent copy of tab, then shows that window. The source window and tab
+// stay open and unchanged.
+func (m *windowManager) duplicateTabInNewWindow(tab *app.BrowserTab) *app.BrowserWindow {
+	if m == nil || m.a == nil || tab == nil {
+		return nil
+	}
+	nw := m.a.DuplicateTabInNewWindow(tab)
+	if nw == nil {
+		return nil
+	}
+	m.openBrowserWindow(nw, nil)
+	return nw
+}
+
 // detachTab removes tab from win, creates its detached browser window and
 // shows it at the drop position reported by ui.TabsBase.OnDragMissed. The
 // pointer coordinate is in the source window's content; the new window is
@@ -208,14 +223,30 @@ func (m *windowManager) detachTab(win *app.BrowserWindow, tab *app.BrowserTab, a
 		}
 		pos = &mygo.Point{X: gx, Y: gy}
 	}
+	m.moveTabToNewWindowAt(win, tab, pos)
+}
+
+// moveTabToNewWindow moves tab out of win into its own new peer window,
+// cascading from the source when it came from a context-menu action. The
+// source window closes only if moving the tab leaves it empty.
+func (m *windowManager) moveTabToNewWindow(win *app.BrowserWindow, tab *app.BrowserTab) {
+	m.moveTabToNewWindowAt(win, tab, nil)
+}
+
+func (m *windowManager) moveTabToNewWindowAt(win *app.BrowserWindow, tab *app.BrowserTab, pos *mygo.Point) {
+	if m == nil || win == nil || tab == nil {
+		return
+	}
 	newWin := win.DetachTab(tab)
 	if newWin == nil {
 		return
 	}
+	// Show the destination before closing a source left empty, so the new
+	// window can still cascade from the source that initiated the move.
+	m.openBrowserWindow(newWin, pos)
 	if len(win.Tabs.Peek()) == 0 {
 		m.closeBrowserWindow(win)
 	}
-	m.openBrowserWindow(newWin, pos)
 }
 
 // moveTabToEnd handles a tab dropped on the strip beside the tab list, as

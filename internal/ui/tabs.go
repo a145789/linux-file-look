@@ -86,8 +86,8 @@ func browserWindowTitle(win *app.BrowserWindow) string {
 
 // browserTabBar is the Explorer-style tab strip: one tab per browser tab,
 // a close button on each tab, a "+" button for a new tab, drag to reorder
-// within the strip and drag a tab out of the window to open it in a new
-// browser window.
+// within the strip, drag a tab out of the window to open it in a new browser
+// window, and a per-tab context menu for copying, moving and closing tabs.
 func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 	var strip mgo.Element
 	mgo.Row().Ref(&strip).Style(styleTabStrip).Children(func() {
@@ -124,6 +124,7 @@ func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 						}
 						return s.Of(s.TextColor(s.Palette.TextMuted))
 					})).
+					ContextMenu(tabMenuBuilder(a, win, tab, mgr)).
 					OnDragMissed(func(at mgo.Point) {
 						// The list ends at the last tab, so a drop just past it
 						// lands on "+" or on the strip's empty tail. Inside

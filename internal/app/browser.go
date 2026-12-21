@@ -189,6 +189,94 @@ func (a *App) OpenDirectoryInNewWindow(dir string) *BrowserWindow {
 	return w
 }
 
+// tabWindow returns the open window that currently holds tab and its index.
+// It returns nil when tab is nil, closed, or no longer belongs to a window.
+func (a *App) tabWindow(tab *BrowserTab) (*BrowserWindow, int) {
+	if a == nil || a.closed || tab == nil || tab.closed {
+		return nil, -1
+	}
+	for _, w := range a.windows {
+		if i := slices.Index(w.Tabs.Peek(), tab); i >= 0 {
+			return w, i
+		}
+	}
+	return nil, -1
+}
+
+// cloneBrowserTab makes an independent tab in dest with a snapshot of source's
+// browsing state. Loaded listings are immutable snapshots and may be shared;
+// history, selection snapshots and signals are copied so either tab can
+// navigate, refresh or close without disturbing the other. A loading source
+// has no completed snapshot to copy, so its copy loads the same path
+// independently and returns that target for the caller to start after the tab
+// is registered in its window.
+func cloneBrowserTab(a *App, source *BrowserTab, dest *BrowserWindow) (*BrowserTab, string) {
+	clone := newBrowserTab(a)
+	clone.window = dest
+	clone.SortOrder.Set(source.SortOrder.Peek())
+	clone.CurrentPath.Set(source.CurrentPath.Peek())
+	clone.lastPath = source.lastPath
+	clone.back = slices.Clone(source.back)
+	clone.forward = slices.Clone(source.forward)
+	clone.updateHistorySignals()
+
+	if source.NavPhase.Peek() == NavLoading {
+		target := source.CurrentPath.Peek()
+		if strings.HasPrefix(target, "/") && a.Phase.Peek() == PhaseConnected && a.sessionFS != nil {
+			return clone, target
+		}
+		clone.NavPhase.Set(NavIdle)
+		return clone, ""
+	}
+
+	clone.allEntries = source.allEntries
+	clone.Entries.Set(source.Entries.Peek())
+	clone.NavPhase.Set(source.NavPhase.Peek())
+	clone.NavError.Set(source.NavError.Peek())
+	clone.Selected.Replace(source.Selected.PeekKeys()...)
+	clone.setLastSelection(slices.Clone(source.lastSelection))
+	return clone, ""
+}
+
+// DuplicateTab creates an independent copy of source immediately to its right
+// in the same window and selects the copy. The source stays in place and keeps
+// its own state. A copy of a loading tab starts its own load of that path.
+func (a *App) DuplicateTab(source *BrowserTab) *BrowserTab {
+	w, idx := a.tabWindow(source)
+	if w == nil {
+		return nil
+	}
+	clone, loadTarget := cloneBrowserTab(a, source, w)
+	w.Tabs.Set(slices.Insert(slices.Clone(w.Tabs.Peek()), idx+1, clone))
+	w.Active.Set(idx + 1)
+	if loadTarget != "" {
+		clone.startLoad(a.gen, loadTarget, false)
+	}
+	a.logf("tab duplicated tab=%s copy=%s window=%s", source.ID, clone.ID, w.ID)
+	return clone
+}
+
+// DuplicateTabInNewWindow creates a new peer browser window containing an
+// independent copy of source and leaves the source window and tab untouched.
+// A copy of a loading tab starts its own load after the new window is
+// registered.
+func (a *App) DuplicateTabInNewWindow(source *BrowserTab) *BrowserWindow {
+	sourceWindow, _ := a.tabWindow(source)
+	if sourceWindow == nil {
+		return nil
+	}
+	nw := newBrowserWindow(a)
+	clone, loadTarget := cloneBrowserTab(a, source, nw)
+	nw.Tabs.Set([]*BrowserTab{clone})
+	nw.Active.Set(0)
+	a.windows = append(a.windows, nw)
+	if loadTarget != "" {
+		clone.startLoad(a.gen, loadTarget, false)
+	}
+	a.logf("tab duplicated in new window tab=%s copy=%s from=%s to=%s", source.ID, clone.ID, sourceWindow.ID, nw.ID)
+	return nw
+}
+
 // MoveTab reorders the tab list: the tab at from moves before the tab at to
 // (to == len(tabs) means the end), matching ui.TabsBase.Reorder. The tab
 // strip sets Active to follow the chosen tab after this returns.
@@ -230,6 +318,64 @@ func (w *BrowserWindow) CloseTab(i int) {
 	w.Tabs.Set(tabs)
 	w.Active.Set(active)
 	w.app.rebindLegacyTabIfClosed(t, tabs[0])
+}
+
+// CloseOtherTabs closes every tab of w except keep. The window itself stays
+// open with keep; if the active tab was closed, keep becomes active.
+func (w *BrowserWindow) CloseOtherTabs(keep *BrowserTab) {
+	w.closeTabsExcept(keep, func(int, int) bool { return true })
+}
+
+// CloseTabsToLeft closes every tab left of target while keeping target and
+// all tabs to its right. If the active tab was closed, target becomes active.
+func (w *BrowserWindow) CloseTabsToLeft(target *BrowserTab) {
+	w.closeTabsExcept(target, func(i, keepIdx int) bool { return i < keepIdx })
+}
+
+// CloseTabsToRight closes every tab right of target while keeping target and
+// all tabs to its left. If the active tab was closed, target becomes active.
+func (w *BrowserWindow) CloseTabsToRight(target *BrowserTab) {
+	w.closeTabsExcept(target, func(i, keepIdx int) bool { return i > keepIdx })
+}
+
+func (w *BrowserWindow) closeTabsExcept(keep *BrowserTab, match func(i, keepIdx int) bool) {
+	if w == nil || keep == nil || keep.closed {
+		return
+	}
+	tabs := w.Tabs.Peek()
+	keepIdx := slices.Index(tabs, keep)
+	if keepIdx < 0 {
+		return
+	}
+	active := w.ActiveTabPeek()
+	remaining := make([]*BrowserTab, 0, len(tabs))
+	closedAny, closedLegacy := false, false
+	for i, t := range tabs {
+		if i != keepIdx && match(i, keepIdx) {
+			if t == w.app.legacyTab {
+				closedLegacy = true
+			}
+			t.close()
+			closedAny = true
+			continue
+		}
+		remaining = append(remaining, t)
+	}
+	if !closedAny {
+		return
+	}
+	nextActive := slices.Index(remaining, active)
+	if nextActive < 0 {
+		nextActive = slices.Index(remaining, keep)
+	}
+	if nextActive < 0 {
+		nextActive = 0
+	}
+	w.Tabs.Set(remaining)
+	w.Active.Set(nextActive)
+	if closedLegacy {
+		w.app.bindLegacyTab(keep)
+	}
 }
 
 // DetachTab removes t from the window and returns a new detached window that
