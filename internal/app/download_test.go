@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"linux-file-look/internal/remote"
+	"linux-file-look/internal/remote/sftpfs"
 )
 
 func downloadWaitFinished(env *testEnv, kind BannerKind, desc string) *Banner {
@@ -792,6 +794,7 @@ func TestDisconnectCancelsDownloadAndCleansPartial(t *testing.T) {
 	if a.Phase.Peek() != PhaseDisconnected || a.Download.Peek() != nil {
 		t.Fatalf("Disconnect state phase=%v download=%#v", a.Phase.Peek(), a.Download.Peek())
 	}
+	env.waitCloserCount(1)
 	if env.closer.count() != 1 {
 		t.Fatalf("closer count after Disconnect=%d, want 1", env.closer.count())
 	}
@@ -1127,5 +1130,143 @@ func TestClosingDownloadInitiatorWindowLeavesSharedDownloadRunning(t *testing.T)
 	}
 	if !fsys.allReadersClosed() {
 		t.Fatal("download reader remains open after completion")
+	}
+}
+
+type blockingReadCloseReader struct {
+	entered   chan struct{}
+	release   chan struct{}
+	closedCh  chan struct{}
+	enterOnce sync.Once
+	closeOnce sync.Once
+}
+
+func (r *blockingReadCloseReader) ReadAt(p []byte, off int64) (int, error) {
+	r.enterOnce.Do(func() { close(r.entered) })
+	<-r.release
+	return 0, context.Canceled
+}
+
+func (r *blockingReadCloseReader) Close() error {
+	r.closeOnce.Do(func() { close(r.closedCh) })
+	return nil
+}
+
+func TestDownloadWaitsForReadChildrenAfterReaderClose(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 11, 21, 8, 0, 0, 0, time.UTC)
+	srcPath := home + "/blocked.bin"
+	reader := &blockingReadCloseReader{
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+		closedCh: make(chan struct{}),
+	}
+	fsys := newFakeFS(home)
+	fsys.setDir(home, fileEntryWithSize(srcPath, 1024, mod))
+	fsys.setOpenHook(srcPath, func(ctx context.Context, p string) (remote.Reader, error) {
+		return reader, nil
+	})
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+	a.Selected.Replace(srcPath)
+	dest := filepath.Join(t.TempDir(), "blocked.out")
+	if err := a.StartDownload(dest); err != nil {
+		t.Fatalf("StartDownload: %v", err)
+	}
+	waitClosed(t, reader.entered, "download read child entered")
+	postedBefore := env.sched.postedCount()
+	a.CancelDownload()
+	waitClosed(t, reader.closedCh, "download reader Close called")
+
+	bgDone := make(chan struct{})
+	go func() {
+		a.background.Wait()
+		close(bgDone)
+	}()
+	select {
+	case <-bgDone:
+		close(reader.release)
+		t.Fatal("download background finished while its read child was still blocked")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := env.sched.postedCount(); got != postedBefore {
+		close(reader.release)
+		t.Fatalf("download completion posted before read child exit: %d -> %d", postedBefore, got)
+	}
+	close(reader.release)
+	waitClosed(t, bgDone, "download background after read child exits")
+	env.waitDrain("download cancellation callback", postedBefore+1)
+	if pathExists(dest) || pathExists(dest+".part") {
+		t.Fatalf("canceled download left output files: dest=%v part=%v", pathExists(dest), pathExists(dest+".part"))
+	}
+}
+
+func TestStartDownloadEntryForGenRejectsStaleGeneration(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 11, 22, 8, 0, 0, 0, time.UTC)
+	srcPath := home + "/same-name.bin"
+	dataA := []byte("host A content")
+	dataB := []byte("host B content")
+	if len(dataA) != len(dataB) {
+		t.Fatal("fixture bug: payloads must have equal length")
+	}
+	fsysA := newFakeFS(home)
+	fsysA.setFile(srcPath, dataA)
+	fsysA.setDir(home, fileEntry(srcPath, dataA, mod))
+	env := newTestEnv(t, fsysA)
+	a := env.app
+	env.connectOK()
+	genA := a.SessionGen()
+	a.Disconnect()
+	env.waitCloserCount(1)
+	staleWhileDisconnected := filepath.Join(t.TempDir(), "stale-disconnected.out")
+	if err := a.StartDownloadEntryForGen(genA, fileEntry(srcPath, dataA, mod), staleWhileDisconnected); err == nil {
+		t.Fatal("stale generation while disconnected unexpectedly succeeded")
+	}
+	if a.Banner.Peek() != nil || a.Download.Peek() != nil || pathExists(staleWhileDisconnected) || pathExists(staleWhileDisconnected+".part") {
+		t.Fatalf("stale disconnected result touched state: banner=%#v download=%#v exists=%v", a.Banner.Peek(), a.Download.Peek(), pathExists(staleWhileDisconnected))
+	}
+
+	fsysB := newFakeFS(home)
+	fsysB.setFile(srcPath, dataB)
+	fsysB.setDir(home, fileEntry(srcPath, dataB, mod))
+	env.connector.set(func(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
+		return fsysB, env.closer, "", nil
+	})
+	env.submitOK(defaultTestInput())
+	env.waitConnected("host B connected")
+	genB := a.SessionGen()
+	if genB == genA {
+		t.Fatalf("SessionGen did not advance after reconnect: %d", genB)
+	}
+	entry := fileEntry(srcPath, dataB, mod)
+	staleDest := filepath.Join(t.TempDir(), "stale.out")
+	if err := a.StartDownloadEntryForGen(genA, entry, staleDest); err == nil || !strings.Contains(err.Error(), "连接已变更") {
+		t.Fatalf("stale StartDownloadEntryForGen error = %v, want generation rejection", err)
+	}
+	if a.Download.Peek() != nil || fsysB.openCount(srcPath) != 0 || pathExists(staleDest) || pathExists(staleDest+".part") {
+		t.Fatalf("stale generation started download: state=%#v opens=%d exists=%v", a.Download.Peek(), fsysB.openCount(srcPath), pathExists(staleDest))
+	}
+	if a.Banner.Peek() != nil {
+		t.Fatalf("stale generation raised banner: %#v", a.Banner.Peek())
+	}
+
+	directDest := filepath.Join(t.TempDir(), "direct.out")
+	if err := a.StartDownloadEntryForGen(genB, entry, directDest); err != nil {
+		t.Fatalf("current-generation StartDownloadEntryForGen: %v", err)
+	}
+	downloadWaitNotice(env, NoticeSuccess, "current generation direct download")
+	if got := fileText(t, directDest); got != string(dataB) {
+		t.Fatalf("current generation download content = %q, want host B", got)
+	}
+
+	legacyDest := filepath.Join(t.TempDir(), "legacy.out")
+	if err := a.StartDownloadEntry(entry, legacyDest); err != nil {
+		t.Fatalf("legacy StartDownloadEntry: %v", err)
+	}
+	downloadWaitNotice(env, NoticeSuccess, "legacy wrapper download")
+	if got := fileText(t, legacyDest); got != string(dataB) {
+		t.Fatalf("legacy wrapper download content = %q, want host B", got)
 	}
 }

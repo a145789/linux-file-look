@@ -31,12 +31,16 @@ The script:
   `cargo build --locked --offline --release --target ...`;
 - uses the toolchain's bundled `rust-lld.exe` (with the target's
   self-contained musl CRT/libc) when no host `cc` is available;
-- applies `--remap-path-prefix` for the helper, worktree, and Cargo registry
-  paths, plus release LTO, `codegen-units=1`, `opt-level="z"`, `strip`,
-  `panic="abort"`;
+- passes linker/remap flags through `CARGO_ENCODED_RUSTFLAGS` (0x1f-separated,
+  with `RUSTFLAGS` cleared) so paths with spaces work and an inherited
+  `CARGO_ENCODED_RUSTFLAGS` cannot drop them; `CARGO_HOME` defaults to
+  `~/.cargo` when unset; builds a static non-PIE executable
+  (`relocation-model=static`) with release LTO, `codegen-units=1`,
+  `opt-level="z"`, `strip`, `panic="abort"`;
 - verifies each output is little-endian ELF64 with the expected machine
-  (`62` x86-64, `183` AArch64), no `PT_INTERP`, and no `DT_NEEDED` dynamic
-  dependency (x86-64 is a static PIE `ET_DYN`, arm64 is `ET_EXEC`);
+  (`62` x86-64, `183` AArch64), valid 64-bit program-header bounds (rejecting
+  `phnum == 0`/`PN_XNUM`), at least one `PT_LOAD`, no `PT_INTERP` and no
+  `PT_DYNAMIC`;
 - writes `lfl-thumb-helper-linux-amd64`,
   `lfl-thumb-helper-linux-arm64`, and `manifest.json` with lowercase
   SHA-256 and exact byte sizes.
@@ -60,7 +64,7 @@ not relink.
 ```powershell
 pwsh -File helper/test.ps1
 # or, after setting RUSTUP_TOOLCHAIN to an installed rustc 1.98.1 toolchain:
-cd helper; cargo test --offline
+cd helper; cargo test --offline --locked
 ```
 
 On the Windows development host the suite runs the real helper executable
@@ -191,17 +195,21 @@ counted as errors, and unlinked. A hit updates file mtime to now for LRU.
 TTL uses `created` and expires at age `>= ttl_secs`.
 
 Stores write a random `.tmp-*` file in `entries` with `O_CREAT|O_EXCL|
-O_NOFOLLOW`, mode 0600, `fsync` the file, `renameat` atomically over the
-entry, then best-effort `fsync` the directory. Crashed stale temps older than
-one hour are swept. Capacity enforcement reconciles a bounded, rotating
-slice of the entries directory and evicts oldest mtime first; counters track
-used bytes, entries, hits, misses, evictions, writes and errors. Maintenance
-is bounded: handshake up to 8192 entries with 64 full CRC/digest checks,
-long-session ticks inspect at most 2048 names with 8 full checks, and each
-store reconciles a cheap bounded slice. Unprocessed names retain prior
-inventory metadata until the rotating cursor reaches them. Clearing removes
-only cache-shaped entry/temp files in `entries`, returns removed bytes/count,
-and leaves unrelated files, `v1`, install paths and user files untouched.
+O_NOFOLLOW`, mode 0600, set the LRU mtime on that descriptor, `fsync` the
+file, `renameat` atomically over the entry, then best-effort `fsync` the
+directory. Crashed stale temps older than one hour are swept. Startup
+reconciliation scans the complete entries directory (no 8192-entry
+truncation) with 64 full CRC/digest checks; per-write stores do not rescan
+the directory and only enforce the LRU budget; long-session ticks inspect at
+most 2048 rotated names with 8 full checks and retain prior inventory
+metadata for unprocessed names. Lookup refreshes mtime through `futimens`
+on the already-open validated descriptor. Transient open/stat errors
+(`EMFILE`, `ENFILE`, `ENOMEM`, `EIO`, ...) are misses that never unlink an
+entry; `EINTR` is retried. `cache_ttl_secs == 0` disables the persistent
+cache entirely without touching existing files. Clearing removes only
+cache-shaped entry/temp files in `entries`, counts only successful removals,
+keeps inventory for failed removals, and leaves unrelated files, `v1`,
+install paths and user files untouched.
 
 Cache failures never fail thumbnail generation: lookup misses fall through
 to decoding, and write/reconcile errors only increment counters.

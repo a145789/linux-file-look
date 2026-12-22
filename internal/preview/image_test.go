@@ -636,3 +636,473 @@ func TestImageFriendlyError(t *testing.T) {
 		})
 	}
 }
+
+func testLetterColor(ch byte) color.RGBA {
+	i := ch - 'A' + 1
+	return color.RGBA{R: i * 31, G: i * 17, B: i * 7, A: 255}
+}
+
+func TestOrientImageAllOrientations(t *testing.T) {
+	// 3x2 source with a unique color per pixel:
+	//   A B C
+	//   D E F
+	// A non-zero origin verifies that orientation works on arbitrary bounds.
+	src := image.NewRGBA(image.Rect(10, 20, 13, 22))
+	letters := []byte("ABCDEF")
+	for i, ch := range letters {
+		src.SetRGBA(10+i%3, 20+i/3, testLetterColor(ch))
+	}
+	layouts := []struct {
+		orientation int
+		rows        []string
+	}{
+		{1, []string{"ABC", "DEF"}},
+		{2, []string{"CBA", "FED"}},     // flip horizontal
+		{3, []string{"FED", "CBA"}},     // rotate 180
+		{4, []string{"DEF", "ABC"}},     // flip vertical
+		{5, []string{"AD", "BE", "CF"}}, // transpose
+		{6, []string{"DA", "EB", "FC"}}, // rotate 90 CW
+		{7, []string{"FC", "EB", "DA"}}, // transverse
+		{8, []string{"CF", "BE", "AD"}}, // rotate 90 CCW
+	}
+	for _, tc := range layouts {
+		t.Run(fmt.Sprintf("orientation-%d", tc.orientation), func(t *testing.T) {
+			got := orientImage(src, tc.orientation)
+			h := len(tc.rows)
+			w := len(tc.rows[0])
+			if wantRect := image.Rect(0, 0, w, h); got.Rect != wantRect {
+				t.Fatalf("bounds = %v, want %v", got.Rect, wantRect)
+			}
+			for y, row := range tc.rows {
+				for x := 0; x < w; x++ {
+					if c, want := got.RGBAAt(x, y), testLetterColor(row[x]); c != want {
+						t.Errorf("pixel (%d,%d) = %v, want %q = %v", x, y, c, row[x], want)
+					}
+				}
+			}
+		})
+	}
+	// The source image must not be modified by orientation.
+	for i, ch := range letters {
+		if got, want := src.RGBAAt(10+i%3, 20+i/3), testLetterColor(ch); got != want {
+			t.Fatalf("source pixel %q changed to %v, want %v", ch, got, want)
+		}
+	}
+}
+
+func exifTIFF(order binary.ByteOrder, orientation uint16) []byte {
+	tiff := make([]byte, 8+2+12+4)
+	if order == binary.LittleEndian {
+		copy(tiff[0:2], "II")
+	} else {
+		copy(tiff[0:2], "MM")
+	}
+	order.PutUint16(tiff[2:4], 42)
+	order.PutUint32(tiff[4:8], 8)
+	order.PutUint16(tiff[8:10], 1)       // one entry
+	order.PutUint16(tiff[10:12], 0x0112) // Orientation
+	order.PutUint16(tiff[12:14], 3)      // SHORT
+	order.PutUint32(tiff[14:18], 1)      // count 1
+	order.PutUint16(tiff[18:20], orientation)
+	return tiff
+}
+
+func exifAPP1Payload(tiff []byte) []byte {
+	return append([]byte("Exif\x00\x00"), tiff...)
+}
+
+func jpegWithAPP1(t *testing.T, jpegData []byte, payloads ...[]byte) []byte {
+	t.Helper()
+	if len(jpegData) < 2 || jpegData[0] != 0xFF || jpegData[1] != 0xD8 {
+		t.Fatal("jpegWithAPP1 needs a JPEG fixture")
+	}
+	out := make([]byte, 0, len(jpegData)+64*len(payloads))
+	out = append(out, jpegData[:2]...)
+	for _, payload := range payloads {
+		if len(payload) > 0xFFFF-2 {
+			t.Fatalf("APP1 payload too large for test: %d", len(payload))
+		}
+		n := len(payload) + 2
+		out = append(out, 0xFF, 0xE1, byte(n>>8), byte(n))
+		out = append(out, payload...)
+	}
+	out = append(out, jpegData[2:]...)
+	return out
+}
+
+func jpegWithEXIFOrientation(t *testing.T, jpegData []byte, orientation uint16, order binary.ByteOrder) []byte {
+	t.Helper()
+	return jpegWithAPP1(t, jpegData, exifAPP1Payload(exifTIFF(order, orientation)))
+}
+
+var (
+	exifQuadrantNames  = []string{"red", "green", "blue", "yellow"}
+	exifQuadrantColors = map[string]color.RGBA{
+		"red":    {R: 255, A: 255},
+		"green":  {G: 255, A: 255},
+		"blue":   {B: 255, A: 255},
+		"yellow": {R: 255, G: 255, A: 255},
+	}
+)
+
+// exifQuadrantJPEG returns a 32x16 JPEG with four solid 16x8 quadrants:
+// red top-left, green top-right, blue bottom-left, yellow bottom-right.
+func exifQuadrantJPEG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 32, 16))
+	fill := func(x0, y0, x1, y1 int, c color.RGBA) {
+		for y := y0; y < y1; y++ {
+			for x := x0; x < x1; x++ {
+				img.SetRGBA(x, y, c)
+			}
+		}
+	}
+	fill(0, 0, 16, 8, exifQuadrantColors["red"])
+	fill(16, 0, 32, 8, exifQuadrantColors["green"])
+	fill(0, 8, 16, 16, exifQuadrantColors["blue"])
+	fill(16, 8, 32, 16, exifQuadrantColors["yellow"])
+	return encodeJPEGForTest(t, img)
+}
+
+func nearestQuadrantColor(c color.RGBA) string {
+	best := ""
+	bestDist := int64(1<<62 - 1)
+	for _, name := range exifQuadrantNames {
+		ref := exifQuadrantColors[name]
+		dr := int64(c.R) - int64(ref.R)
+		dg := int64(c.G) - int64(ref.G)
+		db := int64(c.B) - int64(ref.B)
+		if d := dr*dr + dg*dg + db*db; d < bestDist {
+			best, bestDist = name, d
+		}
+	}
+	return best
+}
+
+func TestDecodeImageAppliesJPEGEXIFOrientation(t *testing.T) {
+	baseJPEG := exifQuadrantJPEG(t)
+	type quarters struct{ tl, tr, bl, br string }
+	cases := []struct {
+		orientation uint16
+		w, h        int
+		want        quarters
+	}{
+		{1, 32, 16, quarters{"red", "green", "blue", "yellow"}},
+		{2, 32, 16, quarters{"green", "red", "yellow", "blue"}},
+		{3, 32, 16, quarters{"yellow", "blue", "green", "red"}},
+		{4, 32, 16, quarters{"blue", "yellow", "red", "green"}},
+		{5, 16, 32, quarters{"red", "blue", "green", "yellow"}},
+		{6, 16, 32, quarters{"blue", "red", "yellow", "green"}},
+		{7, 16, 32, quarters{"yellow", "green", "blue", "red"}},
+		{8, 16, 32, quarters{"green", "yellow", "red", "blue"}},
+	}
+	for _, tc := range cases {
+		for _, byteOrder := range []struct {
+			name  string
+			order binary.ByteOrder
+		}{
+			{"little-endian", binary.LittleEndian},
+			{"big-endian", binary.BigEndian},
+		} {
+			t.Run(fmt.Sprintf("orientation-%d/%s", tc.orientation, byteOrder.name), func(t *testing.T) {
+				data := jpegWithEXIFOrientation(t, baseJPEG, tc.orientation, byteOrder.order)
+				res, err := DecodeImage(data)
+				if err != nil {
+					t.Fatalf("DecodeImage: %v", err)
+				}
+				if res.Format != "jpeg" || res.Width != tc.w || res.Height != tc.h {
+					t.Fatalf("result = %dx%d %q, want %dx%d jpeg", res.Width, res.Height, res.Format, tc.w, tc.h)
+				}
+				wantBounds := image.Rect(0, 0, tc.w, tc.h)
+				if res.Image.Bounds() != wantBounds {
+					t.Fatalf("image bounds = %v, want %v", res.Image.Bounds(), wantBounds)
+				}
+
+				var points [4][2]int
+				if tc.w == 32 {
+					points = [4][2]int{{8, 4}, {24, 4}, {8, 12}, {24, 12}}
+				} else {
+					points = [4][2]int{{4, 8}, {12, 8}, {4, 24}, {12, 24}}
+				}
+				wants := [4]string{tc.want.tl, tc.want.tr, tc.want.bl, tc.want.br}
+				for i, p := range points {
+					c := color.RGBAModel.Convert(res.Image.At(p[0], p[1])).(color.RGBA)
+					if got := nearestQuadrantColor(c); got != wants[i] {
+						t.Fatalf("orientation %d quadrant %d at %v = %v (%s), want %s", tc.orientation, i, p, c, got, wants[i])
+					}
+				}
+
+				// Display downscaling keeps the oriented aspect ratio.
+				scaled := DownscaleImage(res.Image, 8)
+				rgba, ok := scaled.(*image.RGBA)
+				if !ok {
+					t.Fatalf("DownscaleImage returned %T, want *image.RGBA", scaled)
+				}
+				wantScaled := image.Rect(0, 0, 8, 4)
+				if tc.w == 16 {
+					wantScaled = image.Rect(0, 0, 4, 8)
+				}
+				if rgba.Rect != wantScaled {
+					t.Fatalf("downscaled bounds = %v, want %v (oriented aspect ratio)", rgba.Rect, wantScaled)
+				}
+			})
+		}
+	}
+
+	t.Run("orientation 1 matches JPEG without EXIF", func(t *testing.T) {
+		plain, err := DecodeImage(baseJPEG)
+		if err != nil {
+			t.Fatalf("DecodeImage(plain): %v", err)
+		}
+		withOne, err := DecodeImage(jpegWithEXIFOrientation(t, baseJPEG, 1, binary.BigEndian))
+		if err != nil {
+			t.Fatalf("DecodeImage(orientation 1): %v", err)
+		}
+		if plain.Width != withOne.Width || plain.Height != withOne.Height || plain.Format != withOne.Format {
+			t.Fatalf("orientation 1 result differs from plain JPEG: %+v vs %+v", withOne, plain)
+		}
+		for _, p := range [][2]int{{8, 4}, {24, 4}, {8, 12}, {24, 12}} {
+			a := color.RGBAModel.Convert(plain.Image.At(p[0], p[1])).(color.RGBA)
+			b := color.RGBAModel.Convert(withOne.Image.At(p[0], p[1])).(color.RGBA)
+			if a != b {
+				t.Fatalf("orientation 1 pixel %v = %v, want %v", p, b, a)
+			}
+		}
+	})
+
+	t.Run("grayscale JPEG", func(t *testing.T) {
+		gray := image.NewGray(image.Rect(0, 0, 16, 8))
+		for y := 0; y < 8; y++ {
+			for x := 0; x < 16; x++ {
+				v := uint8(20)
+				if x < 8 {
+					v = 235
+				}
+				gray.SetGray(x, y, color.Gray{Y: v})
+			}
+		}
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, gray, &jpeg.Options{Quality: 95}); err != nil {
+			t.Fatalf("jpeg.Encode: %v", err)
+		}
+		res, err := DecodeImage(jpegWithEXIFOrientation(t, buf.Bytes(), 6, binary.LittleEndian))
+		if err != nil {
+			t.Fatalf("DecodeImage: %v", err)
+		}
+		if res.Width != 8 || res.Height != 16 || res.Image.Bounds() != image.Rect(0, 0, 8, 16) {
+			t.Fatalf("grayscale rotated result = %dx%d bounds=%v, want 8x16", res.Width, res.Height, res.Image.Bounds())
+		}
+		// The bright left half turns into the top half after a 90° CW turn.
+		top := color.RGBAModel.Convert(res.Image.At(4, 4)).(color.RGBA)
+		bottom := color.RGBAModel.Convert(res.Image.At(4, 12)).(color.RGBA)
+		if top.R < 180 || top.R != top.G || top.G != top.B || top.A != 255 {
+			t.Fatalf("top half pixel = %v, want opaque bright gray", top)
+		}
+		if bottom.R > 80 || bottom.R != bottom.G || bottom.G != bottom.B || bottom.A != 255 {
+			t.Fatalf("bottom half pixel = %v, want opaque dark gray", bottom)
+		}
+	})
+}
+
+func tiffHeader(order binary.ByteOrder) []byte {
+	tiff := make([]byte, 8)
+	if order == binary.LittleEndian {
+		copy(tiff[0:2], "II")
+	} else {
+		copy(tiff[0:2], "MM")
+	}
+	order.PutUint16(tiff[2:4], 42)
+	order.PutUint32(tiff[4:8], 8)
+	return tiff
+}
+
+func tiffSingleOrientationEntry(order binary.ByteOrder, typ uint16, count, value uint32) []byte {
+	tiff := tiffHeader(order)
+	body := make([]byte, 2+12+4)
+	order.PutUint16(body[0:2], 1)
+	order.PutUint16(body[2:4], 0x0112)
+	order.PutUint16(body[4:6], typ)
+	order.PutUint32(body[6:10], count)
+	if typ == 3 && count == 1 {
+		order.PutUint16(body[10:12], uint16(value))
+	} else {
+		order.PutUint32(body[10:14], value)
+	}
+	return append(tiff, body...)
+}
+
+func TestJPEGEXIFOrientationMalformedAndOutOfRangeIgnored(t *testing.T) {
+	baseJPEG := exifQuadrantJPEG(t)
+	validTIFF := exifTIFF(binary.BigEndian, 6)
+
+	corruptPayloads := []struct {
+		name    string
+		payload []byte
+	}{
+		{"exif signature only", []byte("Exif\x00\x00")},
+		{"short tiff header", exifAPP1Payload([]byte("II*\x00"))},
+		{"wrong tiff byte order", exifAPP1Payload(append([]byte("XX"), validTIFF[2:]...))},
+		{"wrong tiff magic", func() []byte {
+			tiff := append([]byte(nil), validTIFF...)
+			binary.BigEndian.PutUint16(tiff[2:4], 43)
+			return exifAPP1Payload(tiff)
+		}()},
+		{"ifd offset zero", func() []byte {
+			tiff := append([]byte(nil), validTIFF...)
+			binary.BigEndian.PutUint32(tiff[4:8], 0)
+			return exifAPP1Payload(tiff)
+		}()},
+		{"ifd offset inside header", func() []byte {
+			tiff := append([]byte(nil), validTIFF...)
+			binary.BigEndian.PutUint32(tiff[4:8], 4)
+			return exifAPP1Payload(tiff)
+		}()},
+		{"ifd offset out of range", func() []byte {
+			tiff := append([]byte(nil), validTIFF...)
+			binary.BigEndian.PutUint32(tiff[4:8], 0xFFFFFFF0)
+			return exifAPP1Payload(tiff)
+		}()},
+		{"ifd count out of range", func() []byte {
+			tiff := append([]byte(nil), validTIFF...)
+			binary.BigEndian.PutUint16(tiff[8:10], 0xFFFF)
+			return exifAPP1Payload(tiff)
+		}()},
+		{"entry table truncated", func() []byte {
+			tiff := append([]byte(nil), validTIFF...)
+			binary.BigEndian.PutUint16(tiff[8:10], 2) // only one entry present
+			return exifAPP1Payload(tiff)
+		}()},
+		{"orientation zero", exifAPP1Payload(tiffSingleOrientationEntry(binary.LittleEndian, 3, 1, 0))},
+		{"orientation nine", exifAPP1Payload(tiffSingleOrientationEntry(binary.BigEndian, 3, 1, 9))},
+		{"orientation max", exifAPP1Payload(tiffSingleOrientationEntry(binary.LittleEndian, 3, 1, 0xFFFF))},
+		{"wrong type LONG", exifAPP1Payload(tiffSingleOrientationEntry(binary.LittleEndian, 4, 1, 6))},
+		{"wrong count two", exifAPP1Payload(tiffSingleOrientationEntry(binary.BigEndian, 3, 2, 6))},
+	}
+	for _, tc := range corruptPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			data := jpegWithAPP1(t, baseJPEG, tc.payload)
+			if got := jpegEXIFOrientation(data); got != 1 {
+				t.Fatalf("jpegEXIFOrientation = %d, want 1 (ignored)", got)
+			}
+			res, err := DecodeImage(data)
+			if err != nil {
+				t.Fatalf("DecodeImage rejected a valid JPEG with corrupt EXIF: %v", err)
+			}
+			if res.Width != 32 || res.Height != 16 || res.Image.Bounds() != image.Rect(0, 0, 32, 16) {
+				t.Fatalf("corrupt EXIF changed image orientation: %dx%d bounds=%v", res.Width, res.Height, res.Image.Bounds())
+			}
+			c := color.RGBAModel.Convert(res.Image.At(8, 4)).(color.RGBA)
+			if nearestQuadrantColor(c) != "red" {
+				t.Fatalf("top-left quadrant = %v, want red (normal orientation)", c)
+			}
+		})
+	}
+
+	t.Run("not a jpeg", func(t *testing.T) {
+		if got := jpegEXIFOrientation([]byte("not a jpeg")); got != 1 {
+			t.Fatalf("jpegEXIFOrientation(non-JPEG) = %d, want 1", got)
+		}
+		if got := jpegEXIFOrientation(nil); got != 1 {
+			t.Fatalf("jpegEXIFOrientation(nil) = %d, want 1", got)
+		}
+	})
+
+	t.Run("truncated or malformed app1 segment", func(t *testing.T) {
+		payload := exifAPP1Payload(validTIFF)
+		// Declared segment length extends beyond the data.
+		truncated := append([]byte{0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF}, payload...)
+		if got := jpegEXIFOrientation(truncated); got != 1 {
+			t.Fatalf("truncated APP1 orientation = %d, want 1", got)
+		}
+		// Segment length shorter than the 2-byte length field.
+		zeroLen := append([]byte{0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x00}, payload...)
+		if got := jpegEXIFOrientation(zeroLen); got != 1 {
+			t.Fatalf("zero-length APP1 orientation = %d, want 1", got)
+		}
+		oneLen := append([]byte{0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x01}, payload...)
+		if got := jpegEXIFOrientation(oneLen); got != 1 {
+			t.Fatalf("length-1 APP1 orientation = %d, want 1", got)
+		}
+	})
+
+	t.Run("xmp and corrupt app1 before valid exif", func(t *testing.T) {
+		xmp := []byte("http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta/>")
+		data := jpegWithAPP1(t, baseJPEG,
+			xmp,
+			exifAPP1Payload([]byte("II*\x00broken")),
+			exifAPP1Payload(validTIFF),
+		)
+		if got := jpegEXIFOrientation(data); got != 6 {
+			t.Fatalf("jpegEXIFOrientation = %d, want 6 from the later valid EXIF segment", got)
+		}
+		res, err := DecodeImage(data)
+		if err != nil {
+			t.Fatalf("DecodeImage: %v", err)
+		}
+		if res.Width != 16 || res.Height != 32 {
+			t.Fatalf("rotated dimensions = %dx%d, want 16x32", res.Width, res.Height)
+		}
+	})
+
+	t.Run("orientation tag after another ifd entry", func(t *testing.T) {
+		order := binary.LittleEndian
+		tiff := tiffHeader(order)
+		body := make([]byte, 2+2*12+4)
+		order.PutUint16(body[0:2], 2)
+		order.PutUint16(body[2:4], 0x010F) // Make
+		order.PutUint16(body[4:6], 2)
+		order.PutUint32(body[6:10], 4)
+		second := 2 + 12
+		order.PutUint16(body[second:second+2], 0x0112)
+		order.PutUint16(body[second+2:second+4], 3)
+		order.PutUint32(body[second+4:second+8], 1)
+		order.PutUint16(body[second+8:second+10], 7)
+		data := jpegWithAPP1(t, baseJPEG, exifAPP1Payload(append(tiff, body...)))
+		if got := jpegEXIFOrientation(data); got != 7 {
+			t.Fatalf("jpegEXIFOrientation = %d, want 7 from the second IFD entry", got)
+		}
+	})
+
+	t.Run("exif after other segments and fill bytes", func(t *testing.T) {
+		payload := exifAPP1Payload(validTIFF)
+		n := len(payload) + 2
+		stream := []byte{0xFF, 0xD8}
+		// COM segment "hi".
+		stream = append(stream, 0xFF, 0xFE, 0x00, 0x04, 'h', 'i')
+		// Extra fill bytes before the APP1 marker.
+		stream = append(stream, 0xFF, 0xFF, 0xE1, byte(n>>8), byte(n))
+		stream = append(stream, payload...)
+		stream = append(stream, 0xFF, 0xDA, 0x00, 0x02)
+		if got := jpegEXIFOrientation(stream); got != 6 {
+			t.Fatalf("jpegEXIFOrientation = %d, want 6", got)
+		}
+	})
+
+	t.Run("prefix truncation never panics", func(t *testing.T) {
+		full := jpegWithEXIFOrientation(t, baseJPEG, 8, binary.LittleEndian)
+		for n := 0; n <= len(full); n++ {
+			if got := jpegEXIFOrientation(full[:n]); got < 1 || got > 8 {
+				t.Fatalf("jpegEXIFOrientation(prefix %d) = %d, want 1..8", n, got)
+			}
+		}
+	})
+
+	t.Run("random bytes in tiff parser never panic", func(t *testing.T) {
+		state := uint32(0x12345678)
+		next := func() byte {
+			state = state*1664525 + 1013904223
+			return byte(state >> 24)
+		}
+		for n := 0; n < 64; n++ {
+			for iter := 0; iter < 16; iter++ {
+				buf := make([]byte, n)
+				for i := range buf {
+					buf[i] = next()
+				}
+				if got := tiffOrientation(buf); got < 0 || got > 8 {
+					t.Fatalf("tiffOrientation(random %d bytes) = %d, want 0..8", n, got)
+				}
+			}
+		}
+	})
+}

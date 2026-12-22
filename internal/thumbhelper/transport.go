@@ -28,6 +28,19 @@ var (
 	safeArch       = regexp.MustCompile(`^[a-z0-9_]+$`)
 )
 
+const (
+	// maxPrivateKeyFileBytes bounds how much of a configured private key file
+	// is read into memory; anything larger is rejected before parsing.
+	maxPrivateKeyFileBytes = 1 << 20
+	// handshakeExitWait bounds how long Start waits for a helper to exit after
+	// a failed handshake before returning (SSH cleanup still runs via defers).
+	handshakeExitWait = 250 * time.Millisecond
+	// helperExitWait is how long Close lets the helper exit cleanly before
+	// terminating it; terminateExitWait bounds the wait after termination.
+	helperExitWait    = 700 * time.Millisecond
+	terminateExitWait = 250 * time.Millisecond
+)
+
 // Start deploys the embedded helper for the remote machine's architecture,
 // verifies the readback, executes it with fixed arguments and completes the
 // protocol handshake on a companion SSH connection pinned to cfg.PinnedHostKey.
@@ -165,7 +178,11 @@ func (p *EmbeddedProvider) Start(ctx context.Context, cfg ConnectConfig) (Sessio
 	if err != nil {
 		_ = stdin.Close()
 		_ = process.Close()
-		_ = process.Wait()
+		// A helper that ignores EOF/channel close must not block Start in
+		// Wait; the deferred unwinding still cleans the install through SFTP
+		// before closing SFTP and finally SSH, which unblocks this Wait.
+		waitDone := startProcessWait(process)
+		waitProcessExit(waitDone, handshakeExitWait)
 		msg := strings.TrimSpace(stderrTail.String())
 		if msg != "" {
 			return nil, fmt.Errorf("%w (helper stderr: %s)", err, msg)
@@ -176,7 +193,8 @@ func (p *EmbeddedProvider) Start(ctx context.Context, cfg ConnectConfig) (Sessio
 	if !stopSetupWatch() {
 		_ = stdin.Close()
 		_ = process.Close()
-		_ = process.Wait()
+		waitDone := startProcessWait(process)
+		waitProcessExit(waitDone, handshakeExitWait)
 		if ctxErr := startCtx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -221,6 +239,24 @@ type embeddedSession struct {
 	closeErr   error
 }
 
+func startProcessWait(process *ssh.Session) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		_ = process.Wait()
+		close(done)
+	}()
+	return done
+}
+
+func waitProcessExit(done <-chan struct{}, timeout time.Duration) bool {
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
 // RemoteVersion implements Session using the identity confirmed in hello_ack.
 func (s *embeddedSession) RemoteVersion() string { return s.stdio.RemoteVersion() }
 
@@ -239,8 +275,9 @@ func (s *embeddedSession) ClearCache(ctx context.Context) (ClearResult, error) {
 	return s.stdio.ClearCache(ctx)
 }
 
-// Close asks the helper to exit, closes the companion transport and removes
-// this session's uploaded executable and private directory through SFTP.
+// Close asks the helper to exit, terminates it if it wedges, then removes this
+// session's uploaded executable and private directory through SFTP while the
+// companion SSH connection is still alive, and only then closes SFTP and SSH.
 func (s *embeddedSession) Close() error {
 	if s == nil {
 		return nil
@@ -248,23 +285,21 @@ func (s *embeddedSession) Close() error {
 	s.closeOnce.Do(func() {
 		_ = s.stdio.shutdown()
 		_ = s.stdin.Close()
-		waitDone := make(chan struct{})
-		go func() {
-			_ = s.process.Wait()
-			close(waitDone)
-		}()
-		select {
-		case <-waitDone:
-		case <-time.After(700 * time.Millisecond):
+		waitDone := startProcessWait(s.process)
+		if !waitProcessExit(waitDone, helperExitWait) {
+			// Kill the helper first, but keep SFTP/SSH open: remote cleanup
+			// below needs the companion connection.
+			_ = s.process.Signal(ssh.SIGKILL)
 			_ = s.process.Close()
-			_ = s.ssh.Close()
-			<-waitDone
+			waitProcessExit(waitDone, terminateExitWait)
 		}
-		// Cleanup happens before closing SFTP; the helper normally unlinks
-		// itself too, so missing entries are expected and harmless.
+		// Cleanup happens before closing SFTP and SSH; the helper normally
+		// unlinks itself too, so missing entries are expected and harmless.
 		s.install.cleanup()
 		_ = s.sftp.Close()
 		s.closeErr = s.ssh.Close()
+		// Closing SSH unblocks process.Wait even if the helper never answered.
+		waitProcessExit(waitDone, terminateExitWait)
 	})
 	return s.closeErr
 }
@@ -340,10 +375,11 @@ func buildCompanionAuth(cfg ConnectConfig) ([]ssh.AuthMethod, error) {
 		if cfg.KeyPath == "" {
 			return nil, errors.New("thumbnail helper: missing key path")
 		}
-		keyBytes, err := os.ReadFile(cfg.KeyPath)
+		keyBytes, err := readPrivateKeyFile(cfg.KeyPath)
 		if err != nil {
 			return nil, fmt.Errorf("thumbnail helper: read private key: %w", err)
 		}
+		defer clear(keyBytes)
 		var signer ssh.Signer
 		if cfg.KeyPassphrase == "" {
 			signer, err = ssh.ParsePrivateKey(keyBytes)
@@ -357,6 +393,26 @@ func buildCompanionAuth(cfg ConnectConfig) ([]ssh.AuthMethod, error) {
 	default:
 		return nil, errors.New("thumbnail helper: unsupported auth method")
 	}
+}
+
+// readPrivateKeyFile reads at most maxPrivateKeyFileBytes from name. Oversized
+// files are rejected without loading them into memory.
+func readPrivateKeyFile(name string) ([]byte, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxPrivateKeyFileBytes+1))
+	if err != nil {
+		clear(data)
+		return nil, err
+	}
+	if len(data) > maxPrivateKeyFileBytes {
+		clear(data)
+		return nil, fmt.Errorf("private key file exceeds %d bytes", maxPrivateKeyFileBytes)
+	}
+	return data, nil
 }
 
 // probeArchitecture runs only fixed, input-free commands. No remote path or

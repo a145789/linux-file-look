@@ -7,6 +7,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath $PSScriptRoot).Path
+$outerTemp = $env:TEMP
+if (-not $outerTemp) {
+    $outerTemp = [System.IO.Path]::GetTempPath()
+}
 
 # The app pins Go 1.27.3 and MyGo v1.0.0-beta.14 in go.mod. Keep a caller's
 # explicit toolchain override, otherwise use the pinned toolchain.
@@ -27,55 +31,21 @@ if (-not $env:GOTMPDIR) {
 $env:TEMP = $workspaceTmp
 $env:TMP = $workspaceTmp
 
-# Cargo's vendored-source checksums cover the original LF bytes. A Windows
-# checkout with core.autocrlf=true can otherwise turn those files into CRLF
-# and make an offline build fail before compiling anything. Normalize the
-# text files byte-for-byte (Latin-1 round-trip) without touching binaries.
-$vendorDir = Join-Path $root 'helper\vendor'
-if (Test-Path -LiteralPath $vendorDir) {
-    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
-    $normalized = 0
-    foreach ($file in Get-ChildItem -LiteralPath $vendorDir -Recurse -File -Force) {
-        $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
-        if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { continue }
-        $text = $latin1.GetString($bytes)
-        if (-not $text.Contains("`r`n")) { continue }
-        $text = $text.Replace("`r`n", "`n")
-        [System.IO.File]::WriteAllBytes($file.FullName, $latin1.GetBytes($text))
-        $normalized++
-    }
-    if ($normalized -gt 0) {
-        Write-Host "Normalized line endings in $normalized vendored source file(s)."
-    }
-}
+$vendorBackups = [System.Collections.Generic.List[object]]::new()
+$vendorBackupDir = Join-Path $workspaceTmp ('vendor-crlf-backup-' + [guid]::NewGuid().ToString('N'))
 
-Write-Host '==> [1/2] Compiling Rust thumbnail helpers (linux amd64 + arm64, offline)'
-& (Join-Path $root 'helper\build.ps1')
-if ($LASTEXITCODE -ne 0) {
-    throw "Rust helper build failed (exit $LASTEXITCODE)"
-}
-
-Write-Host ''
-if ($SkipInstaller) {
-    Write-Host '==> [2/2] Building Windows app and executable with MyGo (installer skipped)'
-} else {
-    Write-Host '==> [2/2] Building Windows app, executable and MyGo installer'
-}
-$goArgs = @('tool', 'mygo', 'build', '.')
-if ($SkipInstaller) {
-    $goArgs += '-skip-installer'
-}
-if ($MyGoArgs) {
-    $goArgs += $MyGoArgs
-}
-Push-Location $root
-try {
-    & go @goArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "MyGo build failed (exit $LASTEXITCODE)"
+function Restore-VendoredLineEndings {
+    # Cargo checks vendored crates against their original LF checksums. Restore
+    # any CRLF checkout bytes after the build so normalizing never dirties the
+    # working tree (and so a failed build also leaves the checkout untouched).
+    foreach ($entry in $vendorBackups) {
+        if (Test-Path -LiteralPath $entry.Backup -PathType Leaf) {
+            Copy-Item -Force -LiteralPath $entry.Backup -Destination $entry.Path
+        }
     }
-} finally {
-    Pop-Location
+    if (Test-Path -LiteralPath $vendorBackupDir) {
+        Remove-Item -LiteralPath $vendorBackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Reset-BuildOutputIntegrity {
@@ -83,8 +53,8 @@ function Reset-BuildOutputIntegrity {
     # A sandboxed checkout can carry a Low integrity label. Build outputs then
     # inherit it and Windows starts them at Low integrity, where writing to
     # the user's AppData (config/logs/window state) is denied. Re-stage only
-    # those affected files through the parent directory on the same volume so
-    # the rename keeps a normal integrity label.
+    # those affected files through a private directory inside the checkout
+    # (never a sibling of the repository) so the rename keeps a normal label.
     $lowFiles = @()
     foreach ($path in $Paths) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
@@ -93,43 +63,127 @@ function Reset-BuildOutputIntegrity {
     }
     if ($lowFiles.Count -eq 0) { return }
 
-    $parent = [System.IO.Path]::GetDirectoryName($root)
-    $stage = Join-Path $parent ('.lfl-build-stage-' + [guid]::NewGuid().ToString('N'))
-    try {
-        New-Item -ItemType Directory -Path $stage -Force | Out-Null
-        foreach ($path in $lowFiles) {
-            $leaf = [System.IO.Path]::GetFileName($path)
-            $staged = Join-Path $stage $leaf
-            Copy-Item -LiteralPath $path -Destination $staged -Force
-            $stageAcl = (& icacls.exe $staged 2>$null | Out-String)
-            if ($stageAcl -match 'Low Mandatory Level') {
-                Write-Warning "Cannot clear Low integrity label for $path because the staging directory inherits it."
-                continue
+    # Prefer staging inside .gotmp so normal builds never create directories
+    # outside the checkout. A Low-integrity sandbox checkout makes .gotmp
+    # inherit Low as well; only then fall back to a private, same-volume
+    # staging directory in the checkout's parent so Move-Item can preserve a
+    # Medium integrity label, and finally to the caller's temp root.
+    $candidates = @($workspaceTmp)
+    $parentRoot = Split-Path -Parent $root
+    if ($parentRoot -and $parentRoot -ne $root -and (Split-Path -Qualifier $parentRoot) -eq (Split-Path -Qualifier $root)) {
+        $candidates += $parentRoot
+    }
+    if ($outerTemp -and $outerTemp -ne $workspaceTmp) { $candidates += $outerTemp }
+    $remaining = $lowFiles
+    foreach ($base in $candidates) {
+        if ($remaining.Count -eq 0) { break }
+        $stage = Join-Path $base ('lfl-build-stage-' + [guid]::NewGuid().ToString('N'))
+        $nextRemaining = @()
+        try {
+            New-Item -ItemType Directory -Path $stage -Force | Out-Null
+            foreach ($path in $remaining) {
+                $leaf = [System.IO.Path]::GetFileName($path)
+                $staged = Join-Path $stage $leaf
+                Copy-Item -LiteralPath $path -Destination $staged -Force
+                $stageAcl = (& icacls.exe $staged 2>$null | Out-String)
+                if ($stageAcl -match 'Low Mandatory Level') {
+                    $nextRemaining += $path
+                    continue
+                }
+                Move-Item -LiteralPath $staged -Destination $path -Force
             }
-            Move-Item -LiteralPath $staged -Destination $path -Force
+        } finally {
+            if (Test-Path -LiteralPath $stage) {
+                Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $remaining = $nextRemaining
+    }
+    foreach ($path in $remaining) {
+        Write-Warning "Cannot clear Low integrity label for $path because both staging locations inherit Low integrity."
+    }
+}
+
+try {
+    # Cargo's vendored-source checksums cover the original LF bytes. A Windows
+    # checkout with core.autocrlf=true can otherwise turn those files into CRLF
+    # and make an offline build fail before compiling anything. Normalize the
+    # text files byte-for-byte (Latin-1 round-trip) without touching binaries;
+    # Restore-VendoredLineEndings puts the original bytes back in finally.
+    $vendorDir = Join-Path $root 'helper\vendor'
+    if (Test-Path -LiteralPath $vendorDir) {
+        $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+        $normalized = 0
+        foreach ($file in Get-ChildItem -LiteralPath $vendorDir -Recurse -File -Force) {
+            $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+            if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { continue }
+            $text = $latin1.GetString($bytes)
+            if (-not $text.Contains("`r`n")) { continue }
+            # Keep compatibility with Windows PowerShell 5.1 (no Path.GetRelativePath).
+            $relative = $file.FullName.Substring($vendorDir.Length).TrimStart('\', '/')
+            $backup = Join-Path $vendorBackupDir $relative
+            $backupParent = Split-Path -Parent $backup
+            if (-not (Test-Path -LiteralPath $backupParent)) {
+                New-Item -ItemType Directory -Force -Path $backupParent | Out-Null
+            }
+            Copy-Item -Force -LiteralPath $file.FullName -Destination $backup
+            $vendorBackups.Add([pscustomobject]@{ Path = $file.FullName; Backup = $backup })
+            $text = $text.Replace("`r`n", "`n")
+            [System.IO.File]::WriteAllBytes($file.FullName, $latin1.GetBytes($text))
+            $normalized++
+        }
+        if ($normalized -gt 0) {
+            Write-Host "Normalized line endings in $normalized vendored source file(s) (will restore after build)."
+        }
+    }
+
+    Write-Host '==> [1/2] Compiling Rust thumbnail helpers (linux amd64 + arm64, offline)'
+    & (Join-Path $root 'helper\build.ps1')
+    if ($LASTEXITCODE -ne 0) {
+        throw "Rust helper build failed (exit $LASTEXITCODE)"
+    }
+
+    Write-Host ''
+    if ($SkipInstaller) {
+        Write-Host '==> [2/2] Building Windows app and executable with MyGo (installer skipped)'
+    } else {
+        Write-Host '==> [2/2] Building Windows app, executable and MyGo installer'
+    }
+    $goArgs = @('tool', 'mygo', 'build', '.')
+    if ($SkipInstaller) {
+        $goArgs += '-skip-installer'
+    }
+    if ($MyGoArgs) {
+        $goArgs += $MyGoArgs
+    }
+    Push-Location $root
+    try {
+        & go @goArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "MyGo build failed (exit $LASTEXITCODE)"
         }
     } finally {
-        if (Test-Path -LiteralPath $stage) {
-            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        Pop-Location
+    }
+
+    $outDir = Join-Path $root 'build\windows-amd64'
+    $exe = Join-Path $outDir 'Linux File Look.exe'
+    $installers = @()
+    if (-not $SkipInstaller -and (Test-Path -LiteralPath $outDir)) {
+        $installers = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*-setup-*.exe' -ErrorAction SilentlyContinue | ForEach-Object FullName)
+    }
+    Reset-BuildOutputIntegrity -Paths (@($exe) + $installers)
+
+    Write-Host ''
+    Write-Host "Build complete: $outDir"
+    if (Test-Path -LiteralPath $exe) {
+        Write-Host "Executable: $exe"
+    }
+    if (-not $SkipInstaller) {
+        foreach ($installer in $installers) {
+            Write-Host "Installer:  $installer"
         }
     }
-}
-
-$outDir = Join-Path $root 'build\windows-amd64'
-$exe = Join-Path $outDir 'Linux File Look.exe'
-$installers = @()
-if (-not $SkipInstaller -and (Test-Path -LiteralPath $outDir)) {
-    $installers = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*-setup-*.exe' -ErrorAction SilentlyContinue | ForEach-Object FullName)
-}
-Reset-BuildOutputIntegrity -Paths (@($exe) + $installers)
-
-Write-Host ''
-Write-Host "Build complete: $outDir"
-if (Test-Path -LiteralPath $exe) {
-    Write-Host "Executable: $exe"
-}
-if (-not $SkipInstaller) {
-    foreach ($installer in $installers) {
-        Write-Host "Installer:  $installer"
-    }
+} finally {
+    Restore-VendoredLineEndings
 }

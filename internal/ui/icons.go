@@ -120,17 +120,17 @@ func fileVisualForName(name string) fileVisualKind {
 		}
 	}
 	switch ext {
-	case ".txt", ".md", ".markdown", ".rst", ".nfo", ".text":
+	case ".txt", ".md", ".markdown", ".mdown", ".mkd", ".mkdn", ".rst", ".nfo", ".text":
 		return fileVisualText
 	case ".log", ".out", ".err":
 		return fileVisualLog
-	case ".go", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".rb", ".rs", ".java", ".kt", ".kts", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php", ".sh", ".bash", ".zsh", ".fish", ".ps1", ".sql", ".css", ".scss", ".sass", ".less", ".html", ".htm", ".vue", ".svelte", ".swift":
+	case ".go", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".rb", ".rs", ".java", ".kt", ".kts", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php", ".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".psd1", ".sql", ".css", ".scss", ".sass", ".less", ".html", ".htm", ".vue", ".svelte", ".swift", ".pl", ".pm", ".awk", ".bat", ".cmd":
 		return fileVisualCode
 	case ".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".conf", ".cfg", ".env", ".xml", ".properties", ".lock", ".gitignore", ".dockerignore", ".editorconfig":
 		return fileVisualConfig
 	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif", ".tif", ".tiff", ".heic":
 		return fileVisualImage
-	case ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".wmv", ".mpeg", ".mpg":
+	case ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".wmv", ".mpeg", ".mpg", ".m2ts":
 		return fileVisualVideo
 	case ".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus":
 		return fileVisualAudio

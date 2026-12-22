@@ -45,7 +45,7 @@ func shellFileGrid(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dragCt
 					return el.Style(s.Cursor(s.CursorGrab)).
 						DragDataFrom(dragCtl.dragDataFor(tab, entry), transfer.DragOptions{
 							Operations: transfer.Copy,
-							Done:       dragCtl.done,
+							Done:       dragCtl.immediateDone,
 						})
 				}
 

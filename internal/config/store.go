@@ -72,7 +72,8 @@ func Save(path string, cfg Config) error {
 	return writeFileAtomic(path, encoded)
 }
 
-// writeFileAtomic 通过同目录临时文件 + 原子重命名写入数据。
+// writeFileAtomic 通过同目录临时文件 + 原子重命名写入数据。重命名复用包内的
+// renameFile 钩子，便于测试确定性地注入替换失败。
 func writeFileAtomic(path string, data []byte) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("配置保存路径为空")
@@ -111,7 +112,7 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("关闭配置临时文件失败：%w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := renameFile(tmpName, path); err != nil {
 		return fmt.Errorf("替换配置文件失败：%w", err)
 	}
 	committed = true

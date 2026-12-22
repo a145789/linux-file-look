@@ -454,7 +454,14 @@ func TestPreviewBudgetAllowsReopenWhileCanceledReadHoldsSlot(t *testing.T) {
 	})
 	fsys.setFile(path, reopenedData)
 	v1.Retry()
-	waitClosed(t, entered, "blocked viewer retry read entered")
+	env.pumpUntil("blocked viewer retry read entered", func() bool {
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	})
 	v1.Close()
 	if !v1.closed {
 		t.Fatal("v1 was not closed")

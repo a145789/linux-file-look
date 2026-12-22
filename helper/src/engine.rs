@@ -23,6 +23,13 @@ const WORKER_COUNT: usize = 2;
 const MAX_QUEUE: usize = 16;
 const MAX_ACTIVE_REQUESTS: usize = 128;
 const RECV_TICK: Duration = Duration::from_millis(500);
+const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+
+macro_rules! diag {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 
 pub struct EngineConfig {
     pub binary_sha256: [u8; 32],
@@ -69,23 +76,33 @@ struct WorkerPool {
 }
 
 impl WorkerPool {
-    fn new(tx: mpsc::Sender<Event>) -> Self {
+    fn new(tx: mpsc::Sender<Event>) -> Result<Self, String> {
         let shared = Arc::new(PoolShared {
             queue: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
             tx,
         });
-        let mut handles = Vec::with_capacity(WORKER_COUNT);
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(WORKER_COUNT);
         for index in 0..WORKER_COUNT {
-            let shared = Arc::clone(&shared);
-            let handle = thread::Builder::new()
+            let worker_shared = Arc::clone(&shared);
+            let handle = match thread::Builder::new()
                 .name(format!("lfl-thumb-worker-{index}"))
-                .spawn(move || worker_loop(shared))
-                .expect("spawn thumbnail worker");
+                .spawn(move || worker_loop(worker_shared))
+            {
+                Ok(handle) => handle,
+                Err(err) => {
+                    shared.stop.store(true, Ordering::SeqCst);
+                    shared.ready.notify_all();
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("failed to spawn thumbnail worker: {err}"));
+                }
+            };
             handles.push(handle);
         }
-        Self { shared, handles }
+        Ok(Self { shared, handles })
     }
 
     fn try_submit(&self, job: Job) -> bool {
@@ -111,8 +128,31 @@ impl WorkerPool {
     fn shutdown(self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.ready.notify_all();
-        for handle in self.handles {
-            let _ = handle.join();
+        // Decode reads observe the cancellation flags set by the caller, so a
+        // worker normally exits almost immediately. Never block shutdown
+        // forever on an uninterruptible decoder or a stuck kernel call:
+        // wait a bounded grace period, reap finished threads, then detach the
+        // rest and let process exit terminate them.
+        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
+        let mut pending = self.handles;
+        loop {
+            let mut still_running = Vec::new();
+            for handle in pending {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    still_running.push(handle);
+                }
+            }
+            if still_running.is_empty() {
+                break;
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                drop(still_running);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+            pending = still_running;
         }
     }
 }
@@ -153,13 +193,12 @@ fn worker_loop(shared: Arc<PoolShared>) {
 
 fn process_job(job: &Job) -> Outcome {
     let deadline = Instant::now()
-        .checked_add(Duration::from_millis(job.hello.request_timeout_ms as u64))
-        .unwrap_or_else(Instant::now);
+        .checked_add(Duration::from_millis(job.hello.request_timeout_ms as u64));
     let mut check = || -> Result<(), Status> {
         if job.cancel.load(Ordering::SeqCst) {
             return Err(Status::Canceled);
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
             return Err(Status::Timeout);
         }
         Ok(())
@@ -170,7 +209,9 @@ fn process_job(job: &Job) -> Outcome {
     let Some(path) = validate_path_bytes(&job.request.path_bytes) else {
         return Outcome::Error(Status::InvalidRequest);
     };
-    if !(MIN_MAX_SIDE..=MAX_MAX_SIDE).contains(&job.request.max_side) {
+    if !(MIN_MAX_SIDE..=MAX_MAX_SIDE).contains(&job.request.max_side)
+        || job.request.max_side > job.hello.max_side
+    {
         return Outcome::Error(Status::InvalidRequest);
     }
     let mut opened = match open_source(path, job.request.source_size, job.request.source_mtime_secs)
@@ -310,8 +351,18 @@ impl PreparedResult {
     }
 
     fn error(status: Status) -> Self {
+        let info = ThumbDataInfo::error(status).unwrap_or(ThumbDataInfo {
+            status: Status::IoError,
+            format: crate::protocol::ThumbFormat::None,
+            width: 0,
+            height: 0,
+            flags: 0,
+            total_len: 0,
+            offset: 0,
+            sha256: [0u8; 32],
+        });
         Self {
-            info: ThumbDataInfo::error(status).expect("error status is not ok"),
+            info,
             data: Vec::new(),
             offset: 0,
             next_seq: 0,
@@ -338,8 +389,9 @@ impl<W: Write> Connection<W> {
         binary_sha256: [u8; 32],
         cache_base_override: Option<PathBuf>,
         tx: mpsc::Sender<Event>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, String> {
+        let pool = WorkerPool::new(tx)?;
+        Ok(Self {
             writer,
             binary_sha256,
             cache_base_override,
@@ -349,8 +401,8 @@ impl<W: Write> Connection<W> {
             active: HashMap::new(),
             prepared: HashMap::new(),
             ready_order: VecDeque::new(),
-            pool: WorkerPool::new(tx),
-        }
+            pool,
+        })
     }
 
     fn send_frame(
@@ -385,10 +437,18 @@ impl<W: Write> Connection<W> {
             let remaining = prep.data.len().saturating_sub(prep.offset);
             let max_chunk = MAX_PAYLOAD_BYTES - THUMB_DATA_HEADER_LEN;
             let chunk_len = if prep.info.status == Status::Ok {
-                remaining.min(max_chunk)
+                let credit_chunk = (self.outstanding_credit as usize)
+                    .saturating_sub(THUMB_DATA_HEADER_LEN);
+                remaining.min(max_chunk).min(credit_chunk)
             } else {
                 0
             };
+            // A success frame must carry at least one byte of payload; an
+            // empty chunk would make no progress and loop forever. Error
+            // frames still need their 48-byte header covered by credit.
+            if prep.info.status == Status::Ok && chunk_len == 0 {
+                break;
+            }
             let payload_len = THUMB_DATA_HEADER_LEN + chunk_len;
             if payload_len as u64 > self.outstanding_credit {
                 break;
@@ -406,7 +466,10 @@ impl<W: Write> Connection<W> {
             self.outstanding_credit -= payload_len as u64;
 
             let finished = {
-                let prep = self.prepared.get_mut(&rid).expect("prepared still present");
+                let Some(prep) = self.prepared.get_mut(&rid) else {
+                    self.ready_order.pop_front();
+                    break;
+                };
                 prep.offset += chunk_len;
                 prep.next_seq = prep.next_seq.wrapping_add(1);
                 prep.info.status != Status::Ok || prep.offset >= prep.data.len()
@@ -487,6 +550,9 @@ impl<W: Write> Connection<W> {
                 Ok(false)
             }
             ClientMessage::ThumbRequest(request) => {
+                let Some(hello) = self.hello.as_ref().map(Arc::clone) else {
+                    return Err("missing handshake".into());
+                };
                 if self.active.contains_key(&rid) {
                     return Err(format!("duplicate active request id {rid}"));
                 }
@@ -496,18 +562,22 @@ impl<W: Write> Connection<W> {
                     ));
                 }
                 let valid_path = validate_path_bytes(&request.path_bytes).is_some();
-                let valid_side = (MIN_MAX_SIDE..=MAX_MAX_SIDE).contains(&request.max_side);
+                let valid_side = (MIN_MAX_SIDE..=MAX_MAX_SIDE).contains(&request.max_side)
+                    && request.max_side <= hello.max_side;
                 if !valid_path || !valid_side {
                     self.enqueue_error(rid, Status::InvalidRequest)?;
                     return Ok(false);
                 }
                 let cancel = Arc::new(AtomicBool::new(false));
+                let Some(cache) = self.cache.as_ref().map(Arc::clone) else {
+                    return Err("missing cache after handshake".into());
+                };
                 let job = Job {
                     rid,
                     request,
                     cancel: Arc::clone(&cancel),
-                    hello: Arc::clone(self.hello.as_ref().expect("handshaken")),
-                    cache: Arc::clone(self.cache.as_ref().expect("cache exists after Hello")),
+                    hello,
+                    cache,
                 };
                 if self.pool.try_submit(job) {
                     self.active.insert(
@@ -542,7 +612,10 @@ impl<W: Write> Connection<W> {
                         "CacheQuery request id {rid} is an active thumbnail request"
                     ));
                 }
-                let stats = self.cache.as_ref().expect("handshaken").stats();
+                let Some(cache) = self.cache.as_ref() else {
+                    return Err("missing cache after handshake".into());
+                };
+                let stats = cache.stats();
                 self.send_frame(FrameType::CacheStats, rid, 0, &stats.encode())?;
                 Ok(false)
             }
@@ -552,7 +625,10 @@ impl<W: Write> Connection<W> {
                         "CacheClear request id {rid} is an active thumbnail request"
                     ));
                 }
-                let (bytes, entries) = self.cache.as_ref().expect("handshaken").clear();
+                let Some(cache) = self.cache.as_ref() else {
+                    return Err("missing cache after handshake".into());
+                };
+                let (bytes, entries) = cache.clear();
                 let payload = crate::protocol::encode_cache_cleared(bytes, entries);
                 self.send_frame(FrameType::CacheCleared, rid, 0, &payload)?;
                 Ok(false)
@@ -610,7 +686,7 @@ pub fn run<R: Read + Send + 'static, W: Write>(
 ) -> i32 {
     let (tx, rx) = mpsc::channel::<Event>();
     let reader_tx = tx.clone();
-    let _reader_handle = thread::Builder::new()
+    let _reader_handle = match thread::Builder::new()
         .name("lfl-thumb-stdin".into())
         .spawn(move || loop {
             match crate::protocol::read_frame(&mut reader) {
@@ -629,9 +705,26 @@ pub fn run<R: Read + Send + 'static, W: Write>(
                 }
             }
         })
-        .expect("spawn stdin reader");
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            diag!("lfl-thumb-helper: fatal: failed to spawn stdin reader: {err}");
+            return 3;
+        }
+    };
 
-    let mut conn = Connection::new(writer, config.binary_sha256, config.cache_base_override, tx);
+    let mut conn = match Connection::new(
+        writer,
+        config.binary_sha256,
+        config.cache_base_override,
+        tx,
+    ) {
+        Ok(conn) => conn,
+        Err(message) => {
+            diag!("lfl-thumb-helper: fatal: {message}");
+            return 3;
+        }
+    };
     let mut exit_code = 0i32;
     loop {
         let event = match rx.recv_timeout(RECV_TICK) {
@@ -656,7 +749,7 @@ pub fn run<R: Read + Send + 'static, W: Write>(
                             }
                         }
                         Err(message) => {
-                            eprintln!("lfl-thumb-helper: protocol error: {message}");
+                            diag!("lfl-thumb-helper: protocol error: {message}");
                             conn.send_error_frame_best_effort(&message);
                             exit_code = 2;
                             break;
@@ -664,7 +757,7 @@ pub fn run<R: Read + Send + 'static, W: Write>(
                     },
                     Err(err) => {
                         let message = err.to_string();
-                        eprintln!("lfl-thumb-helper: protocol error: {message}");
+                        diag!("lfl-thumb-helper: protocol error: {message}");
                         conn.send_error_frame_best_effort(&message);
                         exit_code = 2;
                         break;
@@ -677,14 +770,14 @@ pub fn run<R: Read + Send + 'static, W: Write>(
                 outcome,
             } => {
                 if let Err(message) = conn.on_worker_done(rid, cancel, outcome) {
-                    eprintln!("lfl-thumb-helper: fatal: {message}");
+                    diag!("lfl-thumb-helper: fatal: {message}");
                     exit_code = 3;
                     break;
                 }
             }
             Event::Eof => break,
             Event::InputError(message) => {
-                eprintln!("lfl-thumb-helper: protocol error: {message}");
+                diag!("lfl-thumb-helper: protocol error: {message}");
                 conn.send_error_frame_best_effort(&message);
                 exit_code = 2;
                 break;

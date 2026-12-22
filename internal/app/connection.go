@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"path"
 	"strconv"
@@ -39,6 +40,12 @@ type ConnectionInput struct {
 // saved; the user should be told "凭据未保存，本次仍可使用". That warning is
 // also published as a passive Notice for the UI to show.
 func (a *App) SubmitConnection(in ConnectionInput) (warning string, err error) {
+	return a.SubmitConnectionForWindow(a.firstBrowserWindowID(), in)
+}
+
+// SubmitConnectionForWindow is SubmitConnection with an explicit initiating
+// browser window for any first-use host-key confirmation.
+func (a *App) SubmitConnectionForWindow(windowID string, in ConnectionInput) (warning string, err error) {
 	if a.closed {
 		return "", errors.New("应用正在退出")
 	}
@@ -91,15 +98,26 @@ func (a *App) SubmitConnection(in ConnectionInput) (warning string, err error) {
 	}
 
 	existing, exists := a.ConnectionByID(profile.ID)
+	sameTarget := exists &&
+		existing.Host == profile.Host &&
+		existing.Port == profile.Port &&
+		existing.Username == profile.Username
 	if exists {
-		profile.ThumbnailsEnabled = existing.ThumbnailsEnabled
-		profile.ThumbnailsBuildID = existing.ThumbnailsBuildID
+		if sameTarget && !strings.EqualFold(profile.Username, "root") {
+			profile.ThumbnailsEnabled = existing.ThumbnailsEnabled
+			profile.ThumbnailsBuildID = existing.ThumbnailsBuildID
+		} else {
+			// Helper consent is bound to one account on one target. Changing
+			// host, port or username, or using root, requires fresh consent.
+			profile.ThumbnailsEnabled = false
+			profile.ThumbnailsBuildID = ""
+		}
 	}
 	canReuse := exists && existing.RememberSecret
-	// A saved credential belongs to the authentication method and key path it
-	// was stored for. Switching to another key must not silently feed the old
-	// key's passphrase to the new key.
-	canReusePassword := canReuse && existing.AuthMethod == config.AuthPassword
+	// A saved credential belongs to the target, authentication method and key
+	// path it was stored for. Never send an old host/user's password to a new
+	// target, and never feed an old key's passphrase to a new key.
+	canReusePassword := canReuse && sameTarget && existing.AuthMethod == config.AuthPassword
 	canReusePassphrase := canReuse && existing.AuthMethod == config.AuthKey && existing.KeyPath == profile.KeyPath
 	pwKey, ppKey := config.SecretKeys(profile.ID)
 	password := in.Password
@@ -195,7 +213,7 @@ func (a *App) SubmitConnection(in ConnectionInput) (warning string, err error) {
 		creds.passphrase = passphrase
 	}
 	profileCopy := profile
-	if err := a.beginConnect(profileCopy, creds, ""); err != nil {
+	if err := a.beginConnectForWindow(profileCopy, creds, "", windowID); err != nil {
 		return warning, err
 	}
 	if warning != "" {
@@ -330,7 +348,7 @@ func (a *App) AutoConnectDefault() error {
 		return err
 	}
 	a.logf("auto-connect default conn=%s host=%s port=%d user=%s", profile.ID, profile.Host, profile.Port, profile.Username)
-	return a.beginConnect(profile, creds, "")
+	return a.beginConnectForWindow(profile, creds, "", a.firstBrowserWindowID())
 }
 
 func (a *App) loadAutoConnectCreds(profile config.Connection) (sessionCreds, error) {
@@ -368,21 +386,26 @@ func (a *App) autoConnectFailed(profile config.Connection, err error) {
 	a.logf("auto-connect default failed conn=%s: %v", profile.ID, err)
 }
 
+func (a *App) firstBrowserWindowID() string {
+	if a == nil || len(a.windows) == 0 {
+		return ""
+	}
+	return a.windows[0].ID
+}
+
+// beginConnect is the compatibility form that attributes prompts to the first
+// browser window.
 func (a *App) beginConnect(profile config.Connection, creds sessionCreds, resume string) error {
+	return a.beginConnectForWindow(profile, creds, resume, a.firstBrowserWindowID())
+}
+
+func (a *App) beginConnectForWindow(profile config.Connection, creds sessionCreds, resume, windowID string) error {
 	if a.closed {
 		return errors.New("应用正在退出")
 	}
 	a.gen++
 	gen := a.gen
-	a.invalidatePreviewWork()
-	if a.connCancel != nil {
-		a.connCancel()
-		a.connCancel = nil
-	}
-	a.closeSession()
-	a.stopActiveWork()
-	a.clearDirectoryState()
-	a.PendingHostKey.Set(nil)
+	a.teardownSession(false)
 
 	ctx, cancel := context.WithCancel(a.rootCtx)
 	a.connCtx = ctx
@@ -413,7 +436,7 @@ func (a *App) beginConnect(profile config.Connection, creds sessionCreds, resume
 		KnownHostsPath: a.knownHostsPath,
 		Timeout:        a.dialTimeout,
 	}
-	prompt := a.makeHostKeyPrompt(gen)
+	prompt := a.makeHostKeyPromptForWindow(gen, windowID)
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
@@ -422,17 +445,20 @@ func (a *App) beginConnect(profile config.Connection, creds sessionCreds, resume
 		// host-key prompt is open). Do not put an overall deadline on ctx:
 		// the user may need more than a few seconds to verify a fingerprint.
 		fs, closer, warning, err := a.connector.Connect(ctx, cfg, prompt)
+		if ctx.Err() != nil {
+			// The attempt was canceled while the connector was finishing.
+			// Close its late result right here instead of posting it to a UI
+			// that may already be shut down.
+			closeReturnedSession(fs, closer)
+			return
+		}
 		var serverKey ssh.PublicKey
 		if reporter, ok := fs.(interface{ ServerKey() ssh.PublicKey }); ok {
 			serverKey = reporter.ServerKey()
 		}
 		a.dispatch(func() {
 			if a.closed || gen != a.gen || a.Phase.Peek() != PhaseConnecting {
-				if closer != nil {
-					_ = closer.Close()
-				} else if c, ok := fs.(interface{ Close() error }); ok && fs != nil {
-					_ = c.Close()
-				}
+				closeReturnedSession(fs, closer)
 				return
 			}
 			a.PendingHostKey.Set(nil)
@@ -470,6 +496,18 @@ func (a *App) beginConnect(profile config.Connection, creds sessionCreds, resume
 		})
 	}()
 	return nil
+}
+
+func closeReturnedSession(fs remote.FS, closer io.Closer) {
+	if closer != nil {
+		_ = closer.Close()
+		return
+	}
+	if fs != nil {
+		if c, ok := fs.(interface{ Close() error }); ok {
+			_ = c.Close()
+		}
+	}
 }
 
 func (a *App) resolveInitial(ctx context.Context, gen uint64, fs remote.FS, profile config.Connection, creds sessionCreds, resume, warning string) {
@@ -528,9 +566,14 @@ func (a *App) resolveInitial(ctx context.Context, gen uint64, fs remote.FS, prof
 }
 
 func (a *App) makeHostKeyPrompt(gen uint64) sftpfs.HostKeyPrompt {
+	return a.makeHostKeyPromptForWindow(gen, a.firstBrowserWindowID())
+}
+
+func (a *App) makeHostKeyPromptForWindow(gen uint64, windowID string) sftpfs.HostKeyPrompt {
 	return func(ctx context.Context, info sftpfs.HostKeyInfo) (bool, error) {
 		decision := make(chan bool, 1)
 		req := &HostKeyRequest{
+			WindowID:    windowID,
 			Host:        info.Host,
 			Port:        info.Port,
 			HostPort:    net.JoinHostPort(info.Host, strconv.Itoa(info.Port)),
@@ -553,6 +596,9 @@ func (a *App) makeHostKeyPrompt(gen uint64) sftpfs.HostKeyPrompt {
 			return trusted, nil
 		case <-ctx.Done():
 			a.dispatch(func() {
+				if a.closed {
+					return
+				}
 				if a.PendingHostKey.Peek() == req {
 					a.PendingHostKey.Set(nil)
 				}
@@ -590,20 +636,10 @@ func (a *App) failConnect(gen uint64, err error, profile config.Connection, cred
 		return
 	}
 	a.gen++
-	a.invalidatePreviewWork()
-	if a.connCancel != nil {
-		a.connCancel()
-		a.connCancel = nil
-	}
-	a.stopActiveWork()
-	a.closeSession()
-	a.clearDirectoryState()
-	a.PendingHostKey.Set(nil)
+	a.teardownSession(false)
 	a.ActiveProfile.Set(nil)
 	a.Phase.Set(PhaseDisconnected)
 	a.Dropped.Set(false)
-	a.activeProfile = nil
-	a.activeCreds = sessionCreds{}
 
 	kind := remote.KindOf(err)
 	if kind == remote.KindCanceled || kind == remote.KindHostKeyUnknown {
@@ -628,6 +664,12 @@ func (a *App) failConnect(gen uint64, err error, profile config.Connection, cred
 // credentials. After an unexpected disconnect it returns to the directory that
 // was active; downloads and video playback are intentionally not restored.
 func (a *App) Reconnect() error {
+	return a.ReconnectForWindow(a.firstBrowserWindowID())
+}
+
+// ReconnectForWindow is Reconnect with an explicit initiating browser window
+// for any first-use host-key confirmation.
+func (a *App) ReconnectForWindow(windowID string) error {
 	if a.Phase.Peek() != PhaseDisconnected {
 		return errors.New("当前无法重连")
 	}
@@ -641,31 +683,24 @@ func (a *App) Reconnect() error {
 		return errors.New("没有可重连的连接")
 	}
 	a.logf("reconnecting host=%s port=%d user=%s resume=%q", profile.Host, profile.Port, profile.Username, resume)
-	return a.beginConnect(profile, creds, resume)
+	return a.beginConnectForWindow(profile, creds, resume, windowID)
 }
 
 // Disconnect closes the active connection at the user's request. Pending work
 // is canceled and the retry state is cleared.
 func (a *App) Disconnect() {
+	if a.closed {
+		return
+	}
 	phase := a.Phase.Peek()
 	if phase == PhaseDisconnected || phase == PhaseDisconnecting {
 		return
 	}
 	a.gen++
-	a.invalidatePreviewWork()
-	if a.connCancel != nil {
-		a.connCancel()
-		a.connCancel = nil
-	}
-	a.PendingHostKey.Set(nil)
 	if phase == PhaseConnected {
 		a.Phase.Set(PhaseDisconnecting)
 	}
-	a.stopActiveWork()
-	a.closeSession()
-	a.clearDirectoryState()
-	a.activeProfile = nil
-	a.activeCreds = sessionCreds{}
+	a.teardownSession(false)
 	a.retryProfile = nil
 	a.retryCreds = sessionCreds{}
 	a.retryResume = ""
@@ -698,20 +733,10 @@ func (a *App) handleTransportError(gen uint64, err error) {
 	keptCreds := a.activeCreds
 
 	a.gen++ // invalidate every operation of the lost connection
-	a.invalidatePreviewWork()
-	if a.connCancel != nil {
-		a.connCancel()
-		a.connCancel = nil
-	}
-	a.stopActiveWork()
-	a.closeSession()
-	a.clearDirectoryState()
-	a.PendingHostKey.Set(nil)
+	a.teardownSession(false)
 	a.ActiveProfile.Set(nil)
 	a.Phase.Set(PhaseDisconnected)
 	a.Dropped.Set(true)
-	a.activeProfile = nil
-	a.activeCreds = sessionCreds{}
 
 	if keptProfile != nil && keptProfile.ID != "" {
 		a.retryProfile = keptProfile
@@ -728,19 +753,79 @@ func (a *App) handleTransportError(gen uint64, err error) {
 	a.logf("connection lost at %q: %v", resume, err)
 }
 
-func (a *App) closeSession() {
-	if a.sessionCloser != nil {
-		if err := a.sessionCloser.Close(); err != nil {
-			a.logf("session close: %v", err)
+// teardownSession is the single cleanup path shared by reconnects, failed
+// connections, manual disconnects, transport loss and shutdown. Callers that
+// keep running invalidate the generation and publish their next state after
+// this returns. Shutdown passes true to use the signal-free variants, closes
+// the loopback stream early and closes the main session synchronously before
+// waiting for every tracked background worker (including asynchronous session
+// closes from earlier disconnects).
+func (a *App) teardownSession(shutdown bool) {
+	a.invalidatePreviewWork()
+	if shutdown {
+		if a.rootCancel != nil {
+			a.rootCancel()
 		}
-		a.sessionCloser = nil
+		if a.stream != nil {
+			if err := a.stream.Close(); err != nil {
+				a.logf("stream close: %v", err)
+			}
+		}
 	}
-	a.sessionFS = nil
+	if a.connCancel != nil {
+		a.connCancel()
+		a.connCancel = nil
+	}
+	a.stopActiveWorkWithSignals(!shutdown)
+	a.closeSessionMode(shutdown)
+	if !shutdown {
+		a.clearDirectoryState()
+		a.PendingHostKey.Set(nil)
+	}
+	a.activeProfile = nil
+	a.activeCreds = sessionCreds{}
 }
 
-// stopActiveWork cancels and invalidates every foreground task. It does not
-// close the session itself. It must run on the UI thread.
+// closeSession closes the current main session. Non-shutdown callers close on
+// a tracked background goroutine so a transport Close cannot block the UI
+// thread; Shutdown waits for all such tracked closes. It is kept as a
+// convenience wrapper for callers outside teardownSession.
+func (a *App) closeSession() {
+	a.closeSessionMode(a.closed)
+}
+
+func (a *App) closeSessionMode(syncClose bool) {
+	closer := a.sessionCloser
+	a.sessionCloser = nil
+	a.sessionFS = nil
+	if closer == nil {
+		return
+	}
+	closeNow := func() {
+		if err := closer.Close(); err != nil {
+			a.logf("session close: %v", err)
+		}
+	}
+	if syncClose {
+		closeNow()
+		return
+	}
+	a.background.Add(1)
+	go func() {
+		defer a.background.Done()
+		closeNow()
+	}()
+}
+
+// stopActiveWork cancels and invalidates every foreground task and releases
+// the live UI state. It does not close the main session itself. It must run on
+// the UI thread.
 func (a *App) stopActiveWork() {
+	a.stopActiveWorkWithSignals(true)
+}
+
+func (a *App) stopActiveWorkWithSignals(writeSignals bool) {
+	a.clearDragStageItems()
 	for _, w := range a.windows {
 		for _, t := range w.Tabs.Peek() {
 			t.cancelWork()
@@ -753,22 +838,32 @@ func (a *App) stopActiveWork() {
 		a.downloadCancel = nil
 	}
 	a.downloadID++
-	a.Download.Set(nil)
+	if writeSignals && a.Download != nil {
+		a.Download.Set(nil)
+	}
 	if a.uploadActive != nil {
-		a.uploadActive.cancel()
+		if a.uploadActive.cancel != nil {
+			a.uploadActive.cancel()
+		}
 		a.uploadActive = nil
 	}
 	for _, b := range a.uploadQueue {
-		b.cancel()
+		if b != nil && b.cancel != nil {
+			b.cancel()
+		}
 	}
 	a.uploadQueue = nil
-	if a.UploadPrompt != nil {
-		a.UploadPrompt.Set(nil)
+	if writeSignals {
+		if a.UploadPrompt != nil {
+			a.UploadPrompt.Set(nil)
+		}
+		if a.Upload != nil {
+			a.Upload.Set(nil)
+		}
+		a.stopThumbnailRuntime(true, false)
+	} else {
+		a.shutdownThumbnailRuntime()
 	}
-	if a.Upload != nil {
-		a.Upload.Set(nil)
-	}
-	a.stopThumbnailRuntime(true, false)
 	a.sessionKeyBytes = nil
 	a.sessionKeyType = ""
 }

@@ -2,9 +2,11 @@ package preview
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
@@ -84,6 +86,9 @@ func validateImageDimensions(width, height int) error {
 
 // DecodeImage 先检查数据大小并用 DecodeConfig 验证格式与声明尺寸，通过后才
 // 完整解码首帧，再核对实际 bounds。支持 JPEG、PNG、GIF（仅首帧）、WebP、BMP。
+// JPEG 的 APP1 EXIF Orientation（1..8）会在解码后应用对应的旋转/翻转，
+// 返回的 Image 与 Width/Height 都是校正后的方向；缺失、损坏或越界的 EXIF
+// 元数据被安全忽略，不影响图片本身。GIF 仍只取首帧。
 //
 // 超过 64 MiB 返回 ErrImageTooLarge；单边超过 16384 或总像素超过 1 亿返回
 // ErrImageDimensions；不支持的格式返回 ErrUnsupportedFormat；损坏或解码失败
@@ -132,6 +137,13 @@ func DecodeImage(data []byte) (*ImageResult, error) {
 	if err := validateImageDimensions(width, height); err != nil {
 		return nil, err
 	}
+	if decodedFormat == "jpeg" {
+		if orientation := jpegEXIFOrientation(data); orientation > 1 {
+			img = orientImage(img, orientation)
+			bounds = img.Bounds()
+			width, height = bounds.Dx(), bounds.Dy()
+		}
+	}
 	return &ImageResult{
 		Image:  img,
 		Format: decodedFormat,
@@ -161,6 +173,161 @@ func DownscaleImage(img image.Image, maxSide int) image.Image {
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, targetWidth, targetHeight))
 	xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, bounds, xdraw.Over, nil)
+	return dst
+}
+
+// jpegEXIFOrientation 解析 JPEG 的 APP1 Exif 段，返回 IFD0 中 Orientation
+// 标签（0x0112）的值 1..8。缺少 EXIF、不是 JPEG、或段/TIFF 结构畸形、越界、
+// 类型与数量不符时一律返回 1（正常方向），不把元数据损坏当作图片损坏。
+func jpegEXIFOrientation(data []byte) int {
+	const (
+		markerSOI  = 0xD8
+		markerEOI  = 0xD9
+		markerSOS  = 0xDA
+		markerAPP1 = 0xE1
+		exifHeader = "Exif\x00\x00"
+	)
+	if len(data) < 4 || data[0] != 0xFF || data[1] != markerSOI {
+		return 1
+	}
+	for i := 2; i < len(data); {
+		if data[i] != 0xFF {
+			return 1
+		}
+		// Any number of 0xFF fill bytes may precede a marker.
+		for i < len(data) && data[i] == 0xFF {
+			i++
+		}
+		if i >= len(data) {
+			return 1
+		}
+		marker := data[i]
+		i++
+		if marker == 0x00 || marker == markerSOI || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			// Stuffed zero, SOI, TEM and RSTn are standalone markers without a length.
+			continue
+		}
+		if marker == markerEOI || marker == markerSOS {
+			// Entropy-coded scan data starts here; EXIF must precede it.
+			return 1
+		}
+		if i+2 > len(data) {
+			return 1
+		}
+		segmentLen := int(binary.BigEndian.Uint16(data[i:]))
+		if segmentLen < 2 || i+segmentLen > len(data) {
+			return 1
+		}
+		payload := data[i+2 : i+segmentLen]
+		if marker == markerAPP1 && bytes.HasPrefix(payload, []byte(exifHeader)) {
+			if orientation := tiffOrientation(payload[len(exifHeader):]); orientation >= 1 && orientation <= 8 {
+				return orientation
+			}
+		}
+		i += segmentLen
+	}
+	return 1
+}
+
+// tiffOrientation 在 EXIF TIFF 数据的第一个 IFD 中查找 Orientation 标签。
+// 所有偏移都相对 TIFF 头起算并做边界检查；畸形、越界或取值不在 1..8 时
+// 返回 0（忽略该 EXIF）。
+func tiffOrientation(tiff []byte) int {
+	if len(tiff) < 8 {
+		return 0
+	}
+	var order binary.ByteOrder
+	switch {
+	case tiff[0] == 'I' && tiff[1] == 'I':
+		order = binary.LittleEndian
+	case tiff[0] == 'M' && tiff[1] == 'M':
+		order = binary.BigEndian
+	default:
+		return 0
+	}
+	if order.Uint16(tiff[2:4]) != 42 {
+		return 0
+	}
+	total := uint64(len(tiff))
+	ifdOffset := uint64(order.Uint32(tiff[4:8]))
+	if ifdOffset < 8 || ifdOffset+2 > total {
+		return 0
+	}
+	entryCount := uint64(order.Uint16(tiff[ifdOffset:]))
+	if entryCount > (total-ifdOffset-2)/12 {
+		return 0
+	}
+	for n := uint64(0); n < entryCount; n++ {
+		entry := ifdOffset + 2 + n*12
+		if order.Uint16(tiff[entry:]) != 0x0112 {
+			continue
+		}
+		if order.Uint16(tiff[entry+2:]) != 3 || order.Uint32(tiff[entry+4:]) != 1 {
+			return 0
+		}
+		if value := int(order.Uint16(tiff[entry+8:])); value >= 1 && value <= 8 {
+			return value
+		}
+		return 0
+	}
+	return 0
+}
+
+// orientImage 按 EXIF Orientation（2..8）旋转/翻转已解码的图片，返回零原点、
+// 紧致尺寸的预乘 RGBA 图片。方向 5..8 交换宽高。它只改变像素布局，不改变
+// 解码资源上限、格式或首帧语义。
+func orientImage(src image.Image, orientation int) *image.RGBA {
+	bounds := src.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	dstW, dstH := w, h
+	if orientation >= 5 {
+		dstW, dstH = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	for y := 0; y < dstH; y++ {
+		for x := 0; x < dstW; x++ {
+			var sx, sy int
+			switch orientation {
+			case 2: // 水平翻转
+				sx, sy = w-1-x, y
+			case 3: // 旋转 180°
+				sx, sy = w-1-x, h-1-y
+			case 4: // 垂直翻转
+				sx, sy = x, h-1-y
+			case 5: // 主对角线转置
+				sx, sy = y, x
+			case 6: // 顺时针旋转 90°
+				sx, sy = y, h-1-x
+			case 7: // 副对角线转置（transverse）
+				sx, sy = w-1-y, h-1-x
+			case 8: // 逆时针旋转 90°
+				sx, sy = w-1-y, x
+			default:
+				sx, sy = x, y
+			}
+			rx, ry := bounds.Min.X+sx, bounds.Min.Y+sy
+			// JPEG decodes to YCbCr (color) or Gray, so convert those straight
+			// from their planes; other image types go through the generic path.
+			var r, g, b, a uint8
+			switch s := src.(type) {
+			case *image.YCbCr:
+				r, g, b = color.YCbCrToRGB(
+					s.Y[s.YOffset(rx, ry)],
+					s.Cb[s.COffset(rx, ry)],
+					s.Cr[s.COffset(rx, ry)],
+				)
+				a = 0xFF
+			case *image.Gray:
+				v := s.Pix[s.PixOffset(rx, ry)]
+				r, g, b, a = v, v, v, 0xFF
+			default:
+				c := color.RGBAModel.Convert(src.At(rx, ry)).(color.RGBA)
+				r, g, b, a = c.R, c.G, c.B, c.A
+			}
+			i := dst.PixOffset(x, y)
+			dst.Pix[i], dst.Pix[i+1], dst.Pix[i+2], dst.Pix[i+3] = r, g, b, a
+		}
+	}
 	return dst
 }
 

@@ -57,13 +57,17 @@ func (h *vfsHook) unblock() {
 }
 
 type memVFS struct {
-	mu         sync.Mutex
-	home       string
-	nodes      map[string]*vnode
-	hooks      map[string]*vfsHook
-	readers    []*trackedReader
-	violations []string
-	opens      []openRecord
+	mu             sync.Mutex
+	home           string
+	nodes          map[string]*vnode
+	hooks          map[string]*vfsHook
+	readers        []*trackedReader
+	violations     []string
+	opens          []openRecord
+	commands       []string
+	commandErrs    map[string]error
+	extraEntries   map[string][]os.FileInfo
+	writerCloseErr error
 	// writable turns on the in-memory write handlers used by the upload
 	// tests. The default zero value stays strictly read-only and records any
 	// write-like request as a violation.
@@ -72,9 +76,11 @@ type memVFS struct {
 
 func newMemVFS() *memVFS {
 	v := &memVFS{
-		home:  "/home/tester",
-		nodes: make(map[string]*vnode),
-		hooks: make(map[string]*vfsHook),
+		home:         "/home/tester",
+		nodes:        make(map[string]*vnode),
+		hooks:        make(map[string]*vfsHook),
+		commandErrs:  make(map[string]error),
+		extraEntries: make(map[string][]os.FileInfo),
 	}
 	for _, d := range []string{"/", "/home", "/home/tester", "/docs", "/docs/sub", "/other"} {
 		v.addDir(d, 0o755)
@@ -102,6 +108,34 @@ func (v *memVFS) addNode(p string, node *vnode) {
 	v.mu.Lock()
 	v.nodes[path.Clean(p)] = node
 	v.mu.Unlock()
+}
+
+func (v *memVFS) addRawEntry(dir, name string, mode fs.FileMode) {
+	v.mu.Lock()
+	dir = cleanVPath(dir)
+	v.extraEntries[dir] = append(v.extraEntries[dir], vfsFileInfo{
+		name: name,
+		node: &vnode{mode: mode, modTime: time.Unix(1700000000, 0).UTC()},
+	})
+	v.mu.Unlock()
+}
+
+func (v *memVFS) setCommandError(method, p string, err error) {
+	v.mu.Lock()
+	v.commandErrs[method+" "+cleanVPath(p)] = err
+	v.mu.Unlock()
+}
+
+func (v *memVFS) setWriterCloseErr(err error) {
+	v.mu.Lock()
+	v.writerCloseErr = err
+	v.mu.Unlock()
+}
+
+func (v *memVFS) commandSnapshot() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]string(nil), v.commands...)
 }
 
 // hook registers (or returns) a blocking hook for method+path. The server
@@ -443,7 +477,13 @@ func (w *vfsWriter) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
-func (w *vfsWriter) Close() error { return nil }
+func (w *vfsWriter) Close() error {
+	w.vfs.waitHook("WriterClose", w.path)
+	w.vfs.mu.Lock()
+	err := w.vfs.writerCloseErr
+	w.vfs.mu.Unlock()
+	return err
+}
 
 // Filecmd implements sftp.FileCmder. In read-only mode it records any
 // forbidden mutation path; in writable mode it serves Mkdir, Remove, Rmdir
@@ -455,6 +495,14 @@ func (v *memVFS) Filecmd(r *sftp.Request) error {
 	}
 	if isDeniedPath(r.Filepath) {
 		return sftp.ErrSSHFxPermissionDenied
+	}
+	methodPath := r.Method + " " + cleanVPath(r.Filepath)
+	v.mu.Lock()
+	v.commands = append(v.commands, methodPath)
+	injected := v.commandErrs[methodPath]
+	v.mu.Unlock()
+	if injected != nil {
+		return injected
 	}
 	v.waitHook("Filecmd "+r.Method, r.Filepath)
 	switch r.Method {
@@ -482,6 +530,14 @@ func (v *memVFS) PosixRename(r *sftp.Request) error {
 	}
 	if isDeniedPath(r.Filepath) || isDeniedPath(r.Target) {
 		return sftp.ErrSSHFxPermissionDenied
+	}
+	methodPath := "PosixRename " + cleanVPath(r.Filepath)
+	v.mu.Lock()
+	v.commands = append(v.commands, methodPath)
+	injected := v.commandErrs[methodPath]
+	v.mu.Unlock()
+	if injected != nil {
+		return injected
 	}
 	v.waitHook("Filecmd PosixRename", r.Filepath)
 	return v.rename(r.Filepath, r.Target, true)
@@ -630,6 +686,7 @@ func (v *memVFS) list(r *sftp.Request) (sftp.ListerAt, error) {
 			infos = append(infos, vfsFileInfo{name: path.Base(p), node: child})
 		}
 	}
+	infos = append(infos, v.extraEntries[resolved]...)
 	v.mu.Unlock()
 	sort.Slice(infos, func(i, j int) bool { return infos[i].Name() < infos[j].Name() })
 	var lister sftp.ListerAt = vfsListerAt(infos)

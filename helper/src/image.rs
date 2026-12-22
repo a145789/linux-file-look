@@ -1,7 +1,7 @@
 //! Bounded image decoding, EXIF orientation, aspect-preserving resize and
 //! JPEG/PNG thumbnail encoding.
 
-use std::io::Cursor;
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
@@ -9,7 +9,8 @@ use image::error::ImageError;
 use image::imageops::{resize, FilterType};
 use image::metadata::Orientation;
 use image::{
-    DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader,
+    DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits,
+    RgbImage, RgbaImage,
 };
 use sha2::{Digest, Sha256};
 
@@ -304,10 +305,7 @@ pub fn process_image_with_limit(
         return Err(Status::Unsupported);
     }
 
-    let reader = ImageReader::new(Cursor::new(data))
-        .with_guessed_format()
-        .map_err(|_| Status::Corrupt)?;
-    let format = reader.format().ok_or(Status::Unsupported)?;
+    let format = image::guess_format(data).map_err(|_| Status::Unsupported)?;
     if !matches!(
         format,
         ImageFormat::Jpeg
@@ -322,93 +320,524 @@ pub fn process_image_with_limit(
         return Err(Status::Corrupt);
     }
     check()?;
-    let mut decoder = reader.into_decoder().map_err(map_decode_error)?;
-    let (header_width, header_height) = decoder.dimensions();
-    if header_width == 0 || header_height == 0 {
-        return Err(Status::Corrupt);
-    }
-    let declared_pixels = u64::from(header_width) * u64::from(header_height);
-    if declared_pixels > effective_max_pixels {
-        return Err(Status::TooManyPixels);
-    }
 
-    // JPEG orientation is extracted from APP1 directly; other supported
-    // formats have no orientation contract in v1 (WebP eXIf is applied as a
-    // harmless extra if the decoder reports it).
+    // JPEG orientation is extracted from APP1 directly. No other supported
+    // format has an orientation contract in v1; in particular, never ask the
+    // WebP decoder for EXIF metadata (a malformed EXIF chunk can otherwise
+    // request a multi-gigabyte allocation before any size check).
     let orientation = if format == ImageFormat::Jpeg {
         jpeg_exif_orientation(data)
             .and_then(Orientation::from_exif)
             .unwrap_or(Orientation::NoTransforms)
     } else {
-        decoder.orientation().unwrap_or(Orientation::NoTransforms)
+        Orientation::NoTransforms
     };
 
     check()?;
-    let mut decoded = DynamicImage::from_decoder(decoder).map_err(map_decode_error)?;
+
+    let limits = strict_limits(effective_max_pixels);
+    let (header_width, header_height, owned) = match format {
+        ImageFormat::Png => {
+            let (width, height, pixels) = decode_png_bounded(
+                data,
+                effective_max_pixels,
+                limits.max_alloc.unwrap_or(0),
+                check,
+            )?;
+            (width, height, pixels)
+        }
+        ImageFormat::Gif => {
+            let (screen_w, screen_h, frame_w, frame_h) = gif_dimensions(data)?;
+            let screen_pixels = u64::from(screen_w) * u64::from(screen_h);
+            if screen_pixels > effective_max_pixels {
+                return Err(Status::TooManyPixels);
+            }
+            if let Some((fw, fh)) = frame_w.zip(frame_h) {
+                if u64::from(fw) * u64::from(fh) > effective_max_pixels {
+                    return Err(Status::TooManyPixels);
+                }
+            }
+            let mut stop: Option<Status> = None;
+            let decoded = (|| -> Result<(u32, u32, DynamicImage), ImageError> {
+                let mut reader =
+                    ImageReader::with_format(CheckedReader::new(data, check, &mut stop), format);
+                reader.limits(limits.clone());
+                let decoder = reader.into_decoder()?;
+                let (width, height) = decoder.dimensions();
+                let decoded = DynamicImage::from_decoder(decoder)?;
+                Ok((width, height, decoded))
+            })();
+            let (width, height, decoded) = match decoded {
+                Ok(value) => value,
+                Err(err) => return Err(stop.unwrap_or_else(|| map_decode_error(err))),
+            };
+            check()?;
+            (width, height, own_dynamic_image(decoded)?)
+        }
+        _ => {
+            let mut stop: Option<Status> = None;
+            let decoded = (|| -> Result<(u32, u32, DynamicImage), ImageError> {
+                let mut reader =
+                    ImageReader::with_format(CheckedReader::new(data, check, &mut stop), format);
+                reader.limits(limits.clone());
+                let decoder = reader.into_decoder()?;
+                let (width, height) = decoder.dimensions();
+                let decoded = DynamicImage::from_decoder(decoder)?;
+                Ok((width, height, decoded))
+            })();
+            let (width, height, decoded) = match decoded {
+                Ok(value) => value,
+                Err(err) => return Err(stop.unwrap_or_else(|| map_decode_error(err))),
+            };
+            check()?;
+            (width, height, own_dynamic_image(decoded)?)
+        }
+    };
     check()?;
-    let actual_pixels = u64::from(decoded.width()) * u64::from(decoded.height());
-    if actual_pixels > effective_max_pixels {
+
+    let (actual_width, actual_height) = owned.dimensions();
+    if actual_width == 0 || actual_height == 0 {
+        return Err(Status::Corrupt);
+    }
+    if actual_width != header_width || actual_height != header_height {
+        return Err(Status::Corrupt);
+    }
+    if u64::from(actual_width) * u64::from(actual_height) > effective_max_pixels {
         return Err(Status::TooManyPixels);
     }
-    if decoded.width() != header_width || decoded.height() != header_height {
-        return Err(Status::Corrupt);
-    }
 
-    decoded.apply_orientation(orientation);
-    check()?;
-
-    let oriented_width = decoded.width();
-    let oriented_height = decoded.height();
-    if oriented_width == 0 || oriented_height == 0 {
-        return Err(Status::Corrupt);
-    }
-    let (out_width, out_height) = fit_dimensions(oriented_width, oriented_height, max_side);
-
-    let has_alpha_channel = decoded.color().has_alpha();
-    let rgba_full = if has_alpha_channel {
-        Some(decoded.to_rgba8())
+    // Resize first (to the transposed box when orientation swaps axes), then
+    // apply orientation on the small thumbnail buffer. This avoids a second
+    // full-resolution allocation and makes orientation cost negligible.
+    let swaps_axes = orientation_swaps_axes(orientation);
+    let (oriented_width, oriented_height) = if swaps_axes {
+        (actual_height, actual_width)
     } else {
-        None
+        (actual_width, actual_height)
     };
-    let transparent = rgba_full
-        .as_ref()
-        .is_some_and(|rgba| rgba.pixels().any(|pixel| pixel.0[3] != 255));
-
-    if transparent {
-        let source = rgba_full.expect("rgba_full is present when transparent");
-        let resized = if (out_width, out_height) != (oriented_width, oriented_height) {
-            resize(&source, out_width, out_height, FilterType::Triangle)
-        } else {
-            source
-        };
-        check()?;
-        let encoded = encode_png_rgba(&resized, max_output_bytes, check)?;
-        let digest: [u8; 32] = Sha256::digest(&encoded).into();
-        Ok(Thumbnail {
-            format: ThumbFormat::Png,
-            width: u16::try_from(out_width).map_err(|_| Status::TooLarge)?,
-            height: u16::try_from(out_height).map_err(|_| Status::TooLarge)?,
-            data: encoded,
-            sha256: digest,
-        })
+    let (out_width, out_height) = fit_dimensions(oriented_width, oriented_height, max_side);
+    let (pre_width, pre_height) = if swaps_axes {
+        (out_height, out_width)
     } else {
-        let source = decoded.to_rgb8();
-        let resized = if (out_width, out_height) != (oriented_width, oriented_height) {
-            resize(&source, out_width, out_height, FilterType::Triangle)
-        } else {
-            source
-        };
-        check()?;
-        let encoded = encode_jpeg_capped(&resized, jpeg_quality, max_output_bytes, check)?;
-        let digest: [u8; 32] = Sha256::digest(&encoded).into();
-        Ok(Thumbnail {
-            format: ThumbFormat::Jpeg,
-            width: u16::try_from(out_width).map_err(|_| Status::TooLarge)?,
-            height: u16::try_from(out_height).map_err(|_| Status::TooLarge)?,
-            data: encoded,
-            sha256: digest,
-        })
+        (out_width, out_height)
+    };
+    let needs_resize = (pre_width, pre_height) != (actual_width, actual_height);
+
+    match owned {
+        OwnedPixels::Rgba(rgba) => {
+            let transparent = rgba.pixels().any(|pixel| pixel.0[3] != 255);
+            if transparent {
+                let resized = if needs_resize {
+                    resize(&rgba, pre_width, pre_height, FilterType::Triangle)
+                } else {
+                    rgba
+                };
+                check()?;
+                let oriented = orient_rgba(resized, orientation);
+                if (oriented.width(), oriented.height()) != (out_width, out_height) {
+                    return Err(Status::Corrupt);
+                }
+                let encoded = encode_png_rgba(&oriented, max_output_bytes, check)?;
+                let digest: [u8; 32] = Sha256::digest(&encoded).into();
+                Ok(Thumbnail {
+                    format: ThumbFormat::Png,
+                    width: u16::try_from(out_width).map_err(|_| Status::TooLarge)?,
+                    height: u16::try_from(out_height).map_err(|_| Status::TooLarge)?,
+                    data: encoded,
+                    sha256: digest,
+                })
+            } else {
+                let rgb = rgba_to_rgb_in_place(rgba)?;
+                encode_rgb_thumbnail(
+                    rgb,
+                    needs_resize,
+                    (pre_width, pre_height),
+                    (out_width, out_height),
+                    orientation,
+                    jpeg_quality,
+                    max_output_bytes,
+                    check,
+                )
+            }
+        }
+        OwnedPixels::Rgb(rgb) => encode_rgb_thumbnail(
+            rgb,
+            needs_resize,
+            (pre_width, pre_height),
+            (out_width, out_height),
+            orientation,
+            jpeg_quality,
+            max_output_bytes,
+            check,
+        ),
     }
+}
+
+struct CheckedReader<'a> {
+    inner: Cursor<&'a [u8]>,
+    check: &'a mut (dyn FnMut() -> Result<(), Status> + 'a),
+    stop: &'a mut Option<Status>,
+}
+
+impl<'a> CheckedReader<'a> {
+    fn new(
+        data: &'a [u8],
+        check: &'a mut (dyn FnMut() -> Result<(), Status> + 'a),
+        stop: &'a mut Option<Status>,
+    ) -> Self {
+        Self {
+            inner: Cursor::new(data),
+            check,
+            stop,
+        }
+    }
+
+    fn poll(&mut self) -> io::Result<()> {
+        match (self.check)() {
+            Ok(()) => Ok(()),
+            Err(status) => {
+                *self.stop = Some(status);
+                Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "image decode interrupted",
+                ))
+            }
+        }
+    }
+}
+
+impl Read for CheckedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.poll()?;
+        self.inner.read(buf)
+    }
+}
+
+impl BufRead for CheckedReader<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.poll()?;
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.inner.consume(amount);
+    }
+}
+
+impl Seek for CheckedReader<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
+enum OwnedPixels {
+    Rgba(RgbaImage),
+    Rgb(RgbImage),
+}
+
+impl OwnedPixels {
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Rgba(image) => image.dimensions(),
+            Self::Rgb(image) => image.dimensions(),
+        }
+    }
+}
+
+fn strict_limits(max_pixels: u64) -> Limits {
+    let mut limits = Limits::default();
+    let max_dimension = max_pixels.min(u64::from(u32::MAX)) as u32;
+    limits.max_image_width = Some(max_dimension);
+    limits.max_image_height = Some(max_dimension);
+    limits.max_alloc = Some(
+        max_pixels
+            .saturating_mul(8)
+            .saturating_add(4 * 1024 * 1024),
+    );
+    limits
+}
+
+fn own_dynamic_image(decoded: DynamicImage) -> Result<OwnedPixels, Status> {
+    if decoded.color().has_alpha() {
+        Ok(OwnedPixels::Rgba(decoded.into_rgba8()))
+    } else {
+        Ok(OwnedPixels::Rgb(decoded.into_rgb8()))
+    }
+}
+
+fn rgba_to_rgb_in_place(rgba: RgbaImage) -> Result<RgbImage, Status> {
+    let (width, height) = rgba.dimensions();
+    let mut raw = rgba.into_raw();
+    let pixels = raw.len() / 4;
+    for index in 0..pixels {
+        let src = index * 4;
+        let dst = index * 3;
+        let r = raw[src];
+        let g = raw[src + 1];
+        let b = raw[src + 2];
+        raw[dst] = r;
+        raw[dst + 1] = g;
+        raw[dst + 2] = b;
+    }
+    raw.truncate(pixels * 3);
+    RgbImage::from_raw(width, height, raw).ok_or(Status::Corrupt)
+}
+
+fn orientation_swaps_axes(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
+fn orient_rgba(image: RgbaImage, orientation: Orientation) -> RgbaImage {
+    if orientation == Orientation::NoTransforms {
+        return image;
+    }
+    let mut dynamic = DynamicImage::ImageRgba8(image);
+    dynamic.apply_orientation(orientation);
+    match dynamic {
+        DynamicImage::ImageRgba8(image) => image,
+        _ => unreachable!("RGBA image keeps its variant after orientation"),
+    }
+}
+
+fn orient_rgb(image: RgbImage, orientation: Orientation) -> RgbImage {
+    if orientation == Orientation::NoTransforms {
+        return image;
+    }
+    let mut dynamic = DynamicImage::ImageRgb8(image);
+    dynamic.apply_orientation(orientation);
+    match dynamic {
+        DynamicImage::ImageRgb8(image) => image,
+        _ => unreachable!("RGB image keeps its variant after orientation"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_rgb_thumbnail(
+    rgb: RgbImage,
+    needs_resize: bool,
+    pre_dims: (u32, u32),
+    out_dims: (u32, u32),
+    orientation: Orientation,
+    jpeg_quality: u8,
+    max_output_bytes: usize,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<Thumbnail, Status> {
+    let resized = if needs_resize {
+        resize(&rgb, pre_dims.0, pre_dims.1, FilterType::Triangle)
+    } else {
+        rgb
+    };
+    check()?;
+    let oriented = orient_rgb(resized, orientation);
+    if (oriented.width(), oriented.height()) != out_dims {
+        return Err(Status::Corrupt);
+    }
+    let encoded = encode_jpeg_capped(&oriented, jpeg_quality, max_output_bytes, check)?;
+    let digest: [u8; 32] = Sha256::digest(&encoded).into();
+    Ok(Thumbnail {
+        format: ThumbFormat::Jpeg,
+        width: u16::try_from(out_dims.0).map_err(|_| Status::TooLarge)?,
+        height: u16::try_from(out_dims.1).map_err(|_| Status::TooLarge)?,
+        data: encoded,
+        sha256: digest,
+    })
+}
+
+fn png_header_dimensions(data: &[u8]) -> Result<(u32, u32), Status> {
+    const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if data.len() < 33 || data[..8] != SIGNATURE || &data[12..16] != b"IHDR" {
+        return Err(Status::Corrupt);
+    }
+    let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+    let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+    if width == 0 || height == 0 {
+        return Err(Status::Corrupt);
+    }
+    Ok((width, height))
+}
+
+fn decode_png_bounded(
+    data: &[u8],
+    max_pixels: u64,
+    max_alloc: u64,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<(u32, u32, OwnedPixels), Status> {
+    let (header_width, header_height) = png_header_dimensions(data)?;
+    if u64::from(header_width) * u64::from(header_height) > max_pixels {
+        return Err(Status::TooManyPixels);
+    }
+    let byte_limit = usize::try_from(max_alloc).unwrap_or(usize::MAX);
+    let mut stop: Option<Status> = None;
+    let decoded = (|| -> Result<(Vec<u8>, png::ColorType, png::BitDepth, u32, u32), png::DecodingError> {
+        let mut decoder = png::Decoder::new_with_limits(
+            CheckedReader::new(data, check, &mut stop),
+            png::Limits { bytes: byte_limit },
+        );
+        // Thumbnails never need embedded ICC profiles or text metadata. Skip
+        // those chunks entirely instead of letting the decoder inflate them
+        // before the dimension check, and strip 16-bit samples to 8-bit so
+        // 16-bit RGBA cannot double the decode allocation.
+        decoder.set_ignore_iccp_chunk(true);
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info()?;
+        let buffer_size = reader
+            .output_buffer_size()
+            .ok_or(png::DecodingError::LimitsExceeded)?;
+        if buffer_size > byte_limit {
+            return Err(png::DecodingError::LimitsExceeded);
+        }
+        let mut buffer = vec![0u8; buffer_size];
+        let info = reader.next_frame(&mut buffer)?;
+        buffer.truncate(info.buffer_size());
+        Ok((
+            buffer,
+            info.color_type,
+            info.bit_depth,
+            info.width,
+            info.height,
+        ))
+    })();
+    let (buffer, color_type, bit_depth, width, height) = match decoded {
+        Ok(value) => value,
+        Err(err) => {
+            if let Some(status) = stop {
+                return Err(status);
+            }
+            return Err(match err {
+                png::DecodingError::LimitsExceeded => Status::TooManyPixels,
+                png::DecodingError::IoError(_)
+                | png::DecodingError::Format(_)
+                | png::DecodingError::Parameter(_) => Status::Corrupt,
+            });
+        }
+    };
+    if width != header_width || height != header_height {
+        return Err(Status::Corrupt);
+    }
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err(Status::TooManyPixels);
+    }
+    if bit_depth != png::BitDepth::Eight {
+        return Err(Status::Corrupt);
+    }
+    let pixels = usize::try_from(u64::from(width) * u64::from(height)).map_err(|_| Status::TooLarge)?;
+    let owned = match color_type {
+        png::ColorType::Rgb => {
+            if buffer.len() != pixels * 3 {
+                return Err(Status::Corrupt);
+            }
+            OwnedPixels::Rgb(RgbImage::from_raw(width, height, buffer).ok_or(Status::Corrupt)?)
+        }
+        png::ColorType::Rgba => {
+            if buffer.len() != pixels * 4 {
+                return Err(Status::Corrupt);
+            }
+            OwnedPixels::Rgba(RgbaImage::from_raw(width, height, buffer).ok_or(Status::Corrupt)?)
+        }
+        png::ColorType::Grayscale => {
+            if buffer.len() != pixels {
+                return Err(Status::Corrupt);
+            }
+            let mut raw = buffer;
+            raw.resize(pixels * 3, 0);
+            for index in (0..pixels).rev() {
+                let value = raw[index];
+                raw[index * 3] = value;
+                raw[index * 3 + 1] = value;
+                raw[index * 3 + 2] = value;
+            }
+            OwnedPixels::Rgb(RgbImage::from_raw(width, height, raw).ok_or(Status::Corrupt)?)
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if buffer.len() != pixels * 2 {
+                return Err(Status::Corrupt);
+            }
+            let mut raw = buffer;
+            raw.resize(pixels * 4, 0);
+            for index in (0..pixels).rev() {
+                let value = raw[index * 2];
+                let alpha = raw[index * 2 + 1];
+                raw[index * 4] = value;
+                raw[index * 4 + 1] = value;
+                raw[index * 4 + 2] = value;
+                raw[index * 4 + 3] = alpha;
+            }
+            OwnedPixels::Rgba(RgbaImage::from_raw(width, height, raw).ok_or(Status::Corrupt)?)
+        }
+        _ => return Err(Status::Corrupt),
+    };
+    Ok((width, height, owned))
+}
+
+/// Parse the GIF logical screen and first image descriptor dimensions without
+/// decoding any pixel data. A tiny logical screen must not let a huge first
+/// frame allocate an oversized buffer inside the decoder.
+fn gif_dimensions(data: &[u8]) -> Result<(u32, u32, Option<u32>, Option<u32>), Status> {
+    if data.len() < 13 || (&data[..6] != b"GIF87a" && &data[..6] != b"GIF89a") {
+        return Err(Status::Corrupt);
+    }
+    let screen_w = u32::from(u16::from_le_bytes([data[6], data[7]]));
+    let screen_h = u32::from(u16::from_le_bytes([data[8], data[9]]));
+    if screen_w == 0 || screen_h == 0 {
+        return Err(Status::Corrupt);
+    }
+    let packed = data[10];
+    let mut pos = 13usize;
+    if packed & 0x80 != 0 {
+        let entries = 1usize << ((packed & 0x07) + 1);
+        pos = pos
+            .checked_add(entries * 3)
+            .ok_or(Status::Corrupt)?;
+        if pos > data.len() {
+            return Err(Status::Corrupt);
+        }
+    }
+    while pos < data.len() {
+        match data[pos] {
+            0x21 => {
+                // Extension block: label followed by length-prefixed sub-blocks.
+                pos = pos.checked_add(2).ok_or(Status::Corrupt)?;
+                if pos > data.len() {
+                    return Err(Status::Corrupt);
+                }
+                loop {
+                    if pos >= data.len() {
+                        return Err(Status::Corrupt);
+                    }
+                    let len = data[pos] as usize;
+                    pos += 1;
+                    if len == 0 {
+                        break;
+                    }
+                    pos = pos.checked_add(len).ok_or(Status::Corrupt)?;
+                    if pos > data.len() {
+                        return Err(Status::Corrupt);
+                    }
+                }
+            }
+            0x2C => {
+                if pos + 10 > data.len() {
+                    return Err(Status::Corrupt);
+                }
+                let frame_w = u32::from(u16::from_le_bytes([data[pos + 5], data[pos + 6]]));
+                let frame_h = u32::from(u16::from_le_bytes([data[pos + 7], data[pos + 8]]));
+                if frame_w == 0 || frame_h == 0 {
+                    return Err(Status::Corrupt);
+                }
+                return Ok((screen_w, screen_h, Some(frame_w), Some(frame_h)));
+            }
+            0x3B => return Ok((screen_w, screen_h, None, None)),
+            _ => return Err(Status::Corrupt),
+        }
+    }
+    Ok((screen_w, screen_h, None, None))
 }
 
 #[cfg(test)]
@@ -995,5 +1424,195 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, Status::Timeout);
         assert!(calls >= 2);
+    }
+
+    fn webp_with_huge_exif_chunk() -> Vec<u8> {
+        let base = encode_webp_fixture(&RgbaImage::from_pixel(1, 1, Rgba([10, 20, 30, 255])));
+        let chunks = riff_chunks(&base);
+        let mut body = Vec::new();
+        let mut vp8x = vec![0x08]; // EXIF flag, no alpha/animation
+        vp8x.extend_from_slice(&[0, 0, 0]);
+        vp8x.extend_from_slice(&u24_le(0)); // canvas width - 1
+        vp8x.extend_from_slice(&u24_le(0)); // canvas height - 1
+        append_riff_chunk(&mut body, b"VP8X", &vp8x);
+        body.extend_from_slice(&chunks);
+        // A chunk header claiming ~3.75 GiB while the file ends right after
+        // the eight-byte header. Asking image-webp for EXIF metadata would
+        // allocate vec![0; 0xF000_0000] before any read.
+        body.extend_from_slice(b"EXIF");
+        body.extend_from_slice(&0xF000_0000u32.to_le_bytes());
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn malformed_webp_exif_chunk_never_allocates_or_aborts() {
+        let webp = webp_with_huge_exif_chunk();
+        assert!(webp.len() < 128, "fixture should stay tiny: {}", webp.len());
+        let thumb = process_image(&webp, 128, 82, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
+        assert_eq!((thumb.width, thumb.height), (1, 1));
+        assert_eq!(thumb.format, ThumbFormat::Jpeg);
+    }
+
+    fn insert_png_chunks(png: &[u8], chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        assert!(png.len() > 33);
+        let mut out = png[..33].to_vec(); // signature + IHDR chunk
+        for (kind, data) in chunks {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(*kind);
+            out.extend_from_slice(data);
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(*kind);
+            crc.update(data);
+            out.extend_from_slice(&crc.finalize().to_be_bytes());
+        }
+        out.extend_from_slice(&png[33..]);
+        out
+    }
+
+    #[test]
+    fn png_auxiliary_chunks_are_ignored_without_inflating() {
+        let png = encode_png_rgb_fixture(&quadrant_rgb(32, 16));
+        // These compressed metadata payloads are intentionally invalid zlib
+        // streams: a decoder that tries to inflate them fails with corrupt.
+        let with_aux = insert_png_chunks(
+            &png,
+            &[
+                (b"iCCP", b"profile\0\0not-a-zlib-stream"),
+                (b"zTXt", b"comment\0\0not-a-zlib-stream"),
+                (b"iTXt", b"comment\0\x01\0\0\0not-a-zlib-stream"),
+            ],
+        );
+        let thumb =
+            process_image(&with_aux, 128, 82, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
+        assert_eq!((thumb.width, thumb.height), (32, 16));
+        assert_eq!(thumb.format, ThumbFormat::Jpeg);
+    }
+
+    #[test]
+    fn png_sixteen_bit_samples_are_stripped_to_eight_bit() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            let mut writer = encoder.write_header().unwrap();
+            // Two opaque pixels and two semi-transparent pixels, big-endian u16.
+            let samples: [u16; 16] = [
+                0xFFFF, 0x0000, 0x0000, 0xFFFF, 0x0000, 0xFFFF, 0x0000, 0xFFFF,
+                0x0000, 0x0000, 0xFFFF, 0x8000, 0xFFFF, 0xFFFF, 0xFFFF, 0x8000,
+            ];
+            let mut raw = Vec::with_capacity(samples.len() * 2);
+            for sample in samples {
+                raw.extend_from_slice(&sample.to_be_bytes());
+            }
+            writer.write_image_data(&raw).unwrap();
+        }
+        let thumb = process_image(&bytes, 128, 82, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
+        assert_eq!(thumb.format, ThumbFormat::Png);
+        assert_eq!((thumb.width, thumb.height), (2, 2));
+        let decoded = image::load_from_memory_with_format(&thumb.data, ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert!(decoded.get_pixel(0, 0)[3] >= 250);
+        assert!((100..=150).contains(&decoded.get_pixel(1, 1)[3]));
+    }
+
+    fn gif_header_only(screen: (u16, u16), frame: (u16, u16)) -> Vec<u8> {
+        let mut out = b"GIF89a".to_vec();
+        out.extend_from_slice(&screen.0.to_le_bytes());
+        out.extend_from_slice(&screen.1.to_le_bytes());
+        out.extend_from_slice(&[0x80, 0, 0]); // global color table, 2 entries
+        out.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        out.push(0x2C);
+        out.extend_from_slice(&[0, 0, 0, 0]); // left, top
+        out.extend_from_slice(&frame.0.to_le_bytes());
+        out.extend_from_slice(&frame.1.to_le_bytes());
+        out.push(0); // packed
+        out.extend_from_slice(&[2, 0, 0x3B]); // LZW minimum code size, empty data, trailer
+        out
+    }
+
+    #[test]
+    fn gif_first_frame_dimensions_are_bounded_before_decode() {
+        // Logical screen is tiny but the first image descriptor claims 64x64.
+        let bomb = gif_header_only((1, 1), (64, 64));
+        assert_eq!(
+            process_image(&bomb, 128, 82, 1000, &mut no_interrupt).unwrap_err(),
+            Status::TooManyPixels
+        );
+        // An oversized logical screen is also rejected from the header.
+        let huge_screen = gif_header_only((64, 64), (1, 1));
+        assert_eq!(
+            process_image(&huge_screen, 128, 82, 1000, &mut no_interrupt).unwrap_err(),
+            Status::TooManyPixels
+        );
+    }
+
+    #[test]
+    fn resize_happens_before_orientation_is_applied() {
+        let source_width = 400u32;
+        let source_height = 200u32;
+        let rgb = quadrant_rgb(source_width, source_height);
+        let jpeg = encode_jpeg_fixture(&rgb, 100);
+        let rotated = insert_exif_segment(&jpeg, 6, false);
+        let thumb = process_image(&rotated, 96, 95, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
+        assert_eq!(thumb.format, ThumbFormat::Jpeg);
+        assert_eq!((thumb.width, thumb.height), (48, 96));
+        let decoded = decode_thumbnail(&thumb).to_rgb8();
+        let samples = [
+            (36u32, 24u32, 0usize), // red: source top-left after 90deg CW
+            (36, 72, 1),            // green: source top-right
+            (12, 24, 2),            // blue: source bottom-left
+            (12, 72, 3),            // yellow: source bottom-right
+        ];
+        for (x, y, color_index) in samples {
+            let pixel = decoded.get_pixel(x, y);
+            let ok = match color_index {
+                0 => pixel[0] > 150 && pixel[1] < 110 && pixel[2] < 110,
+                1 => pixel[1] > 140 && pixel[0] < 120 && pixel[2] < 120,
+                2 => pixel[2] > 150 && pixel[0] < 110 && pixel[1] < 110,
+                3 => pixel[0] > 140 && pixel[1] > 140 && pixel[2] < 120,
+                _ => unreachable!(),
+            };
+            assert!(ok, "sample {x},{y} index {color_index}: {pixel:?}");
+        }
+    }
+
+    #[test]
+    fn decode_reads_poll_cancellation_frequently() {
+        let mut noise = RgbImage::new(384, 384);
+        let mut state = 0x51A7_3C29u32;
+        for pixel in noise.pixels_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *pixel = Rgb([(state >> 24) as u8, (state >> 16) as u8, (state >> 8) as u8]);
+        }
+        let png = encode_png_rgb_fixture(&noise);
+        let mut calls = 0usize;
+        let thumb = process_image(&png, 128, 82, MAX_SOURCE_PIXELS, &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((thumb.width, thumb.height), (128, 128));
+        assert!(
+            calls > 10,
+            "decode reads should poll cancellation repeatedly, calls={calls}"
+        );
+
+        let mut calls = 0usize;
+        let err = process_image(&png, 128, 82, MAX_SOURCE_PIXELS, &mut || {
+            calls += 1;
+            if calls >= 4 {
+                Err(Status::Canceled)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err, Status::Canceled);
     }
 }

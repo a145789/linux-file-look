@@ -977,7 +977,14 @@ func TestViewerCloseDuringInFlightReadIsolatesReopen(t *testing.T) {
 	})
 
 	v1.Retry()
-	waitClosed(t, entered, "first viewer read entered")
+	f.env.pumpUntil("first viewer read entered", func() bool {
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	})
 	if p := v1.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "note.txt" || p.Kind != PreviewText {
 		t.Fatalf("blocked viewer state = %+v", p)
 	}

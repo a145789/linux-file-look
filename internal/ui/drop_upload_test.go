@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	mgo "github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/transfer"
+	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
 	"linux-file-look/internal/config"
@@ -200,6 +200,110 @@ func (f *shellTestFS) Rename(ctx context.Context, oldPath, newPath string) error
 	if _, ok := f.dirs[path.Dir(newClean)]; !ok {
 		return remote.Wrap(remote.KindNotExist, "rename", fs.ErrNotExist)
 	}
+	delete(f.files, oldClean)
+	f.removeEntryLocked(oldClean)
+	f.files[newClean] = data
+	f.updateEntryLocked(newClean, int64(len(data)))
+	return nil
+}
+
+func (f *shellTestFS) findEntryLocked(p string) (remote.Entry, bool) {
+	for _, e := range f.dirs[path.Dir(p)] {
+		if e.Path == p {
+			return e, true
+		}
+	}
+	return remote.Entry{}, false
+}
+
+// Lstat reports the uploaded target's entry without following a final
+// symlink: a stored directory, a stored file (with its current size), or an
+// entry such as the fixture's symlink stays visible to the upload pre-check.
+func (f *shellTestFS) Lstat(ctx context.Context, p string) (remote.Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return remote.Entry{}, remote.Wrap(remote.KindCanceled, "lstat", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cleaned := path.Clean(p)
+	if cleaned == "/" {
+		return remote.Entry{Path: "/", Name: "/", IsDir: true, Mode: fs.ModeDir | 0o755, Type: "dir"}, nil
+	}
+	_, isDir := f.dirs[cleaned]
+	if isDir {
+		if e, ok := f.findEntryLocked(cleaned); ok {
+			return e, nil
+		}
+		return remote.Entry{Path: cleaned, Name: path.Base(cleaned), IsDir: true, Mode: fs.ModeDir | 0o755, Type: "dir"}, nil
+	}
+	if e, ok := f.findEntryLocked(cleaned); ok {
+		if data, isFile := f.files[cleaned]; isFile {
+			e.Size = int64(len(data))
+		}
+		return e, nil
+	}
+	if data, ok := f.files[cleaned]; ok {
+		return remote.Entry{Path: cleaned, Name: path.Base(cleaned), Size: int64(len(data)), Mode: 0o644, Type: "file"}, nil
+	}
+	return remote.Entry{}, remote.Wrap(remote.KindNotExist, "lstat", fs.ErrNotExist)
+}
+
+// RenameNoReplace renames a regular file only when newPath does not exist.
+func (f *shellTestFS) RenameNoReplace(ctx context.Context, oldPath, newPath string) error {
+	if err := ctx.Err(); err != nil {
+		return remote.Wrap(remote.KindCanceled, "rename", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	oldClean, newClean := path.Clean(oldPath), path.Clean(newPath)
+	if _, ok := f.files[oldClean]; !ok {
+		return remote.Wrap(remote.KindNotExist, "rename", fs.ErrNotExist)
+	}
+	if _, ok := f.dirs[path.Dir(newClean)]; !ok {
+		return remote.Wrap(remote.KindNotExist, "rename", fs.ErrNotExist)
+	}
+	if _, ok := f.files[newClean]; ok {
+		return remote.Wrap(remote.KindOther, "rename", fs.ErrExist)
+	}
+	if _, ok := f.dirs[newClean]; ok {
+		return remote.Wrap(remote.KindOther, "rename", fs.ErrExist)
+	}
+	if _, ok := f.findEntryLocked(newClean); ok {
+		return remote.Wrap(remote.KindOther, "rename", fs.ErrExist)
+	}
+	data := f.files[oldClean]
+	delete(f.files, oldClean)
+	f.removeEntryLocked(oldClean)
+	f.files[newClean] = data
+	f.updateEntryLocked(newClean, int64(len(data)))
+	return nil
+}
+
+// Replace atomically replaces an existing regular file (or creates newPath
+// when absent); a directory or symlink target is refused and both paths are
+// left untouched.
+func (f *shellTestFS) Replace(ctx context.Context, oldPath, newPath string) error {
+	if err := ctx.Err(); err != nil {
+		return remote.Wrap(remote.KindCanceled, "rename", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	oldClean, newClean := path.Clean(oldPath), path.Clean(newPath)
+	if _, ok := f.files[oldClean]; !ok {
+		return remote.Wrap(remote.KindNotExist, "rename", fs.ErrNotExist)
+	}
+	if _, ok := f.dirs[path.Dir(newClean)]; !ok {
+		return remote.Wrap(remote.KindNotExist, "rename", fs.ErrNotExist)
+	}
+	if _, ok := f.dirs[newClean]; ok {
+		return remote.Wrap(remote.KindOther, "rename", errors.New("is a directory"))
+	}
+	if e, ok := f.findEntryLocked(newClean); ok {
+		if _, isFile := f.files[newClean]; !isFile || e.IsSymlink || e.IsDir {
+			return remote.Wrap(remote.KindOther, "rename", errors.New("target is not a regular file"))
+		}
+	}
+	data := f.files[oldClean]
 	delete(f.files, oldClean)
 	f.removeEntryLocked(oldClean)
 	f.files[newClean] = data

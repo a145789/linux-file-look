@@ -193,6 +193,7 @@ dependencies = [
  "crc32fast",
  "image",
  "libc",
+ "png",
  "sha2",
  "tempfile",
 ]

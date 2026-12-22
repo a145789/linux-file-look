@@ -185,7 +185,7 @@ func (a *App) OpenDirectoryInNewWindow(dir string) *BrowserWindow {
 	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
 		return nil
 	}
-	if dir == "" || !strings.HasPrefix(dir, "/") {
+	if dir == "" || strings.IndexByte(dir, 0) >= 0 || !strings.HasPrefix(dir, "/") {
 		return nil
 	}
 	cleaned := path.Clean(dir)
@@ -450,6 +450,14 @@ func (w *BrowserWindow) DetachTab(t *BrowserTab) *BrowserWindow {
 func (a *App) RemoveBrowserWindow(w *BrowserWindow) {
 	if w == nil {
 		return
+	}
+	// A pending overwrite confirmation belongs to the window that started the
+	// upload. Closing that window rejects the confirmation immediately instead
+	// of relying on the UI dialog cleanup to answer it.
+	if a.UploadPrompt != nil {
+		if p := a.UploadPrompt.Peek(); p != nil && p.WindowID == w.ID {
+			a.AnswerUploadPrompt(false)
+		}
 	}
 	removed := false
 	for i, cand := range a.windows {

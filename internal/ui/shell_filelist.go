@@ -168,7 +168,7 @@ func shellDisconnectedPane(a *app.App, connUI *connectionUI, retry bool) {
 		"连接到 Linux 主机", func() string { return "连接到 Linux 主机后，可在这里只读浏览远程文件。" }, func() {
 			mgo.Row().Style(s.Gap(8), s.Justify(s.Center), s.Wrap(true)).Children(func() {
 				if retry {
-					compactPrimaryButton("重连", func() { _ = a.Reconnect() }).
+					compactPrimaryButton("重连", func() { _ = connUI.reconnect() }).
 						Tooltip("使用同一连接资料重新连接")
 					compactSecondaryButton("管理连接…", func() { connUI.Open.Set(true) }).
 						Tooltip("新建、编辑或删除已保存的连接")
@@ -221,7 +221,7 @@ func shellFileTable(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dragC
 				return el.Style(s.Cursor(s.CursorGrab)).
 					DragDataFrom(dragCtl.dragDataFor(tab, e), transfer.DragOptions{
 						Operations: transfer.Copy,
-						Done:       dragCtl.done,
+						Done:       dragCtl.immediateDone,
 					})
 			}
 			mgo.Row().Style(

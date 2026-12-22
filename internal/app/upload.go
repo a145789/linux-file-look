@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -81,6 +82,7 @@ type uploadPlan struct {
 	skipped  int
 	failed   int
 	firstErr string
+	seen     map[string]struct{}
 }
 
 type uploadResult struct {
@@ -124,12 +126,27 @@ func (a *App) StartUploadDrop(tab *BrowserTab, localPaths []string) error {
 		return errors.New("当前目录无效")
 	}
 	cleaned := make([]string, 0, len(localPaths))
+	seenPaths := make(map[string]struct{}, len(localPaths))
+	skippedStaged := false
 	for _, p := range localPaths {
-		if p != "" {
-			cleaned = append(cleaned, p)
+		if p == "" {
+			continue
 		}
+		if a.IsStagedDragPath(p) {
+			skippedStaged = true
+			continue
+		}
+		key := uploadDropKey(p)
+		if _, duplicate := seenPaths[key]; duplicate {
+			continue
+		}
+		seenPaths[key] = struct{}{}
+		cleaned = append(cleaned, p)
 	}
 	if len(cleaned) == 0 {
+		if skippedStaged {
+			return errors.New("已忽略应用暂存副本")
+		}
 		return errors.New("没有可上传的文件")
 	}
 
@@ -349,7 +366,7 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 		return res
 	}
 
-	conflicts, err := uploadTargetConflicts(ctx, fs, b.dir, &plan)
+	conflicts, err := uploadTargetConflicts(ctx, uploader, b.dir, &plan)
 	if err != nil {
 		if remote.IsDisconnect(err) {
 			res.disconnectErr = err
@@ -398,9 +415,28 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 			return res
 		}
 		target := path.Join(b.dir, rel)
-		if overwrite {
-			if entry, serr := fs.Stat(ctx, target); serr == nil && !entry.IsDir {
+		entry, lerr := uploader.Lstat(ctx, target)
+		switch {
+		case lerr == nil:
+			if !entry.IsDir || entry.IsSymlink {
+				if !overwrite {
+					res.failed++
+					if res.firstErr == "" {
+						res.firstErr = uploadFailureMessage(errUploadTargetNotDir)
+					}
+					a.logf("upload mkdir target conflict path=%q", target)
+					continue
+				}
 				if rerr := uploader.Remove(ctx, target); rerr != nil && remote.KindOf(rerr) != remote.KindNotExist {
+					if remote.IsDisconnect(rerr) {
+						res.disconnectErr = rerr
+						res.canceled = true
+						return res
+					}
+					if ctx.Err() != nil || remote.IsCanceled(rerr) || errors.Is(rerr, context.Canceled) {
+						res.canceled = true
+						return res
+					}
 					res.failed++
 					if res.firstErr == "" {
 						res.firstErr = uploadFailureMessage(rerr)
@@ -409,6 +445,23 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 					continue
 				}
 			}
+		case remote.KindOf(lerr) == remote.KindNotExist:
+		default:
+			if remote.IsDisconnect(lerr) {
+				res.disconnectErr = lerr
+				res.canceled = true
+				return res
+			}
+			if ctx.Err() != nil || remote.IsCanceled(lerr) || errors.Is(lerr, context.Canceled) {
+				res.canceled = true
+				return res
+			}
+			res.failed++
+			if res.firstErr == "" {
+				res.firstErr = uploadFailureMessage(lerr)
+			}
+			a.logf("upload lstat for mkdir failed path=%q err=%v", target, lerr)
+			continue
 		}
 		if err := uploader.MkdirAll(ctx, target); err != nil {
 			if remote.IsDisconnect(err) {
@@ -479,8 +532,10 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 }
 
 // uploadOneFile streams one local file to a hidden temporary remote name and
-// renames it into place after the complete content was written. The existing
-// target is removed first only when overwrite was confirmed by the user.
+// installs it only after the complete content was written and closed. New
+// names use a no-replace rename; confirmed overwrites use an atomic
+// replacement, with a backup/rollback fallback only when the server lacks the
+// posix-rename extension.
 func (a *App) uploadOneFile(ctx context.Context, uploader remote.UploadFS, dir string, f uploadFile, overwrite bool, buf []byte, onProgress func(int64)) error {
 	local, err := os.Open(f.localPath)
 	if err != nil {
@@ -488,6 +543,12 @@ func (a *App) uploadOneFile(ctx context.Context, uploader remote.UploadFS, dir s
 	}
 	defer func() { _ = local.Close() }()
 	target := path.Join(dir, f.rel)
+	if overwrite {
+		// Reject a type conflict before spending bandwidth on a temp file.
+		if err := checkReplaceTarget(ctx, uploader, target); err != nil {
+			return err
+		}
+	}
 	temp := path.Join(path.Dir(target), uploadTempName())
 	w, err := uploader.Create(ctx, temp)
 	if err != nil {
@@ -553,15 +614,100 @@ func (a *App) uploadOneFile(ctx context.Context, uploader remote.UploadFS, dir s
 		return err
 	}
 	if overwrite {
-		if rerr := uploader.Remove(ctx, target); rerr != nil && remote.KindOf(rerr) != remote.KindNotExist {
-			removeTemp()
-			return rerr
-		}
+		err = replaceUploadTarget(ctx, uploader, temp, target)
+	} else {
+		err = uploader.RenameNoReplace(ctx, temp, target)
 	}
-	if err := uploader.Rename(ctx, temp, target); err != nil {
+	if err != nil {
 		removeTemp()
 		return err
 	}
+	return nil
+}
+
+var (
+	errCannotReplaceDir   = errors.New("不能用文件覆盖远端同名目录")
+	errUploadTargetNotDir = errors.New("远端目标已存在且不是目录")
+)
+
+// replaceUploadTarget installs temp over an explicitly confirmed target. A
+// directory is never replaced by a file. Existing non-directory entries are
+// replaced atomically; only a server lacking posix-rename takes the fallback.
+func replaceUploadTarget(ctx context.Context, uploader remote.UploadFS, temp, target string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	entry, err := uploader.Lstat(ctx, target)
+	switch {
+	case err == nil:
+		if entry.IsDir && !entry.IsSymlink {
+			return errCannotReplaceDir
+		}
+	case remote.KindOf(err) == remote.KindNotExist:
+		return uploader.RenameNoReplace(ctx, temp, target)
+	default:
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err = uploader.Replace(ctx, temp, target)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, remote.ErrReplaceUnsupported) {
+		return err
+	}
+	return replaceUploadTargetFallback(ctx, uploader, temp, target)
+}
+
+func checkReplaceTarget(ctx context.Context, uploader remote.UploadFS, target string) error {
+	entry, err := uploader.Lstat(ctx, target)
+	if err != nil {
+		if remote.KindOf(err) == remote.KindNotExist {
+			return nil
+		}
+		return err
+	}
+	if entry.IsDir && !entry.IsSymlink {
+		return errCannotReplaceDir
+	}
+	return nil
+}
+
+// replaceUploadTargetFallback is used only after the server reported that
+// posix-rename is unavailable. It never deletes the original first: the old
+// target is moved to a hidden backup, the complete temp is renamed into place
+// without replacing anything, and any failure restores the backup with an
+// independent cleanup context.
+func replaceUploadTargetFallback(ctx context.Context, uploader remote.UploadFS, temp, target string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	backup := path.Join(path.Dir(target), uploadTempName())
+	if err := uploader.RenameNoReplace(ctx, target, backup); err != nil {
+		if remote.KindOf(err) == remote.KindNotExist {
+			return uploader.RenameNoReplace(ctx, temp, target)
+		}
+		return err
+	}
+	restore := func(cause error) error {
+		cctx, cancel := context.WithTimeout(context.Background(), uploadCleanupTimeout)
+		defer cancel()
+		if rerr := uploader.RenameNoReplace(cctx, backup, target); rerr != nil {
+			return fmt.Errorf("%w（原目标未能恢复，仍保存在 %s: %v）", cause, backup, rerr)
+		}
+		return cause
+	}
+	if err := ctx.Err(); err != nil {
+		return restore(err)
+	}
+	if err := uploader.RenameNoReplace(ctx, temp, target); err != nil {
+		return restore(err)
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), uploadCleanupTimeout)
+	defer cancel()
+	_ = uploader.Remove(cctx, backup)
 	return nil
 }
 
@@ -595,7 +741,7 @@ func uploadFailureMessage(err error) string {
 }
 
 func buildUploadPlan(ctx context.Context, localPaths []string) (uploadPlan, error) {
-	var plan uploadPlan
+	plan := uploadPlan{seen: make(map[string]struct{})}
 	for _, raw := range localPaths {
 		if err := ctx.Err(); err != nil {
 			return plan, err
@@ -617,14 +763,20 @@ func buildUploadPlan(ctx context.Context, localPaths []string) (uploadPlan, erro
 			continue
 		}
 		switch {
-		case info.Mode()&os.ModeSymlink != 0:
+		case unsupportedUploadMode(info.Mode()):
 			plan.skipped++
 		case info.IsDir():
+			if !plan.claimRel(name) {
+				continue
+			}
 			plan.dirs = append(plan.dirs, name)
 			if err := walkUploadDir(ctx, raw, name, &plan); err != nil {
 				return plan, err
 			}
 		case info.Mode().IsRegular():
+			if !plan.claimRel(name) {
+				continue
+			}
 			plan.files = append(plan.files, uploadFile{localPath: raw, rel: name, size: info.Size()})
 		default:
 			plan.skipped++
@@ -662,14 +814,20 @@ func walkUploadDir(ctx context.Context, localDir, relDir string, plan *uploadPla
 			continue
 		}
 		switch {
-		case info.Mode()&os.ModeSymlink != 0:
+		case unsupportedUploadMode(info.Mode()):
 			plan.skipped++
 		case info.IsDir():
+			if !plan.claimRel(rel) {
+				continue
+			}
 			plan.dirs = append(plan.dirs, rel)
 			if err := walkUploadDir(ctx, full, rel, plan); err != nil {
 				return err
 			}
 		case info.Mode().IsRegular():
+			if !plan.claimRel(rel) {
+				continue
+			}
 			plan.files = append(plan.files, uploadFile{localPath: full, rel: rel, size: info.Size()})
 		default:
 			plan.skipped++
@@ -682,24 +840,51 @@ func validUploadName(name string) bool {
 	if name == "" || name == "." || name == ".." {
 		return false
 	}
-	return !strings.ContainsAny(name, "/\x00")
+	return !strings.ContainsAny(name, "/\\\x00")
 }
 
-func uploadTargetConflicts(ctx context.Context, fs remote.FS, dir string, plan *uploadPlan) ([]string, error) {
+func unsupportedUploadMode(mode os.FileMode) bool {
+	return mode&(os.ModeSymlink|os.ModeIrregular) != 0
+}
+
+func (p *uploadPlan) claimRel(rel string) bool {
+	if p.seen == nil {
+		p.seen = make(map[string]struct{})
+	}
+	if _, exists := p.seen[rel]; exists {
+		p.failed++
+		if p.firstErr == "" {
+			p.firstErr = "上传项重名：" + rel
+		}
+		return false
+	}
+	p.seen[rel] = struct{}{}
+	return true
+}
+
+func uploadDropKey(p string) string {
+	cleaned := filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func uploadTargetConflicts(ctx context.Context, uploader remote.UploadFS, dir string, plan *uploadPlan) ([]string, error) {
 	var conflicts []string
 	check := func(rel string, wantDir bool) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		target := path.Join(dir, rel)
-		entry, err := fs.Stat(ctx, target)
+		entry, err := uploader.Lstat(ctx, target)
 		if err != nil {
 			if remote.KindOf(err) == remote.KindNotExist {
 				return nil
 			}
 			return err
 		}
-		if wantDir && entry.IsDir {
+		if wantDir && entry.IsDir && !entry.IsSymlink {
 			return nil // merge into the existing directory
 		}
 		conflicts = append(conflicts, rel)

@@ -309,18 +309,31 @@ func (p *prefetchReader) ensureBuf() {
 	}
 }
 
-// windowEnd returns the end of the response byte span starting at pos, or -1
-// when pos is not the start of a known span (only the file end bounds the
-// read then). Ranges never truncate data: if ServeContent reads past a span
-// boundary (for example because an If-Range was ignored), the next fill is
-// bounded by the file size again.
+// windowEnd returns the end of the response byte span containing pos
+// (sp.start <= pos < sp.start+sp.length), or -1 when pos lies in no known span
+// (only the file end bounds the read then). Ranges never truncate data: if
+// ServeContent reads past a span boundary (for example because an If-Range was
+// ignored), the next fill is bounded by the file size again.
+//
+// Matching the whole span, not only its start, keeps every continuation fill
+// after the initial 64 KiB fill clamped to the end of the range being served,
+// so a large single-range or multi-range response never reads ahead past its
+// requested spans. When spans overlap, the smallest matching end wins: the
+// currently served range still contains pos, so a fill bounded by the tightest
+// span can never pass the current range's end, while a later range that starts
+// inside it keeps all of its bytes (the next fill at that boundary matches the
+// later span and continues).
 func (p *prefetchReader) windowEnd(pos int64) int64 {
+	end := int64(-1)
 	for _, sp := range p.spans {
-		if sp.start == pos && sp.length > 0 {
-			return sp.start + sp.length
+		if sp.length <= 0 || pos < sp.start || pos >= sp.start+sp.length {
+			continue
+		}
+		if spanEnd := sp.start + sp.length; end < 0 || spanEnd < end {
+			end = spanEnd
 		}
 	}
-	return -1
+	return end
 }
 
 // fill issues one bounded ReadAt at the current position. It records a bare

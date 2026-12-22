@@ -235,22 +235,62 @@ func batchVariableEnd(line string, i int) int {
 // tokenizeBatch colours a batch line: comments (:: and REM), quoted
 // strings, %variables%, keywords, numbers and operators. It keeps no state
 // between lines; batch has no multiline tokens this preview needs to follow.
+//
+// editor.Token{End: n, Kind: k} paints the contiguous range from the previous
+// token's End to n, so every gap between coloured tokens must be emitted as
+// TokenText: otherwise the next coloured token would paint across the plain
+// words and whitespace before it. lastEnd tracks the end of the last emitted
+// token; emit fills any gap with TokenText before appending the coloured
+// range, and the tail is flushed at the end of the line.
 func tokenizeBatch(line string, _ uint64, toks []editor.Token) ([]editor.Token, uint64) {
 	n := len(line)
-	trimmed := strings.TrimLeft(line, " \t")
-	if strings.HasPrefix(trimmed, ":") && !strings.HasPrefix(trimmed, "::") {
-		// A label line, such as :build.
-		return append(toks, editor.Token{End: n, Kind: editor.TokenProperty}), 0
+	lastEnd := 0
+	emit := func(start, end int, kind editor.TokenKind) {
+		if start < lastEnd {
+			start = lastEnd
+		}
+		if end <= start {
+			return
+		}
+		if start > lastEnd {
+			toks = append(toks, editor.Token{End: start, Kind: editor.TokenText})
+		}
+		toks = append(toks, editor.Token{End: end, Kind: kind})
+		lastEnd = end
 	}
+	finish := func() ([]editor.Token, uint64) {
+		if lastEnd < n {
+			toks = append(toks, editor.Token{End: n, Kind: editor.TokenText})
+		}
+		return toks, 0
+	}
+
+	labelStart := 0
+	for labelStart < n && (line[labelStart] == ' ' || line[labelStart] == '\t') {
+		labelStart++
+	}
+	if labelStart < n && line[labelStart] == ':' && !(labelStart+1 < n && line[labelStart+1] == ':') {
+		// A label line, such as :build; leading indentation stays plain text.
+		emit(0, labelStart, editor.TokenText)
+		emit(labelStart, n, editor.TokenProperty)
+		return toks, 0
+	}
+
 	isOp := func(c byte) bool { return strings.IndexByte("=+-*/%<>|&^!", c) >= 0 }
+	// atCmdStart is true while the next word is in command position: at the
+	// start of a line, after &, | or (, and after else/do. Only there do REM
+	// and :: start a comment; "echo rem" is an argument, not a comment, and
+	// "set FOO=bar :: note" keeps ":: note" as the value.
+	atCmdStart := true
 	for i := 0; i < n; {
 		c := line[i]
 		switch {
 		case c == ' ' || c == '\t' || c == '\r':
 			i++
-		case c == ':' && i+1 < n && line[i+1] == ':':
-			// :: is a comment to the end of the line.
-			return append(toks, editor.Token{End: n, Kind: editor.TokenComment}), 0
+		case c == ':' && i+1 < n && line[i+1] == ':' && atCmdStart:
+			// :: at command position is a comment to the end of the line.
+			emit(i, n, editor.TokenComment)
+			return toks, 0
 		case c == '"':
 			j := i + 1
 			for j < n && line[j] != '"' {
@@ -259,14 +299,17 @@ func tokenizeBatch(line string, _ uint64, toks []editor.Token) ([]editor.Token, 
 			if j < n {
 				j++
 			}
-			toks = append(toks, editor.Token{End: j, Kind: editor.TokenString})
+			emit(i, j, editor.TokenString)
 			i = j
+			atCmdStart = false
 		case c == '%' || c == '!':
 			if j := batchVariableEnd(line, i); j > i {
-				toks = append(toks, editor.Token{End: j, Kind: editor.TokenVariable})
+				emit(i, j, editor.TokenVariable)
 				i = j
+				atCmdStart = false
 				continue
 			}
+			// A lone % or ! is plain text; the surrounding gap carries it.
 			i++
 		case isBatchWordStart(c):
 			j := i + 1
@@ -274,11 +317,17 @@ func tokenizeBatch(line string, _ uint64, toks []editor.Token) ([]editor.Token, 
 				j++
 			}
 			word := strings.ToLower(line[i:j])
-			if word == "rem" {
-				return append(toks, editor.Token{End: n, Kind: editor.TokenComment}), 0
+			if word == "rem" && atCmdStart {
+				emit(i, n, editor.TokenComment)
+				return toks, 0
 			}
 			if kind, ok := batchWords[word]; ok {
-				toks = append(toks, editor.Token{End: j, Kind: kind})
+				emit(i, j, kind)
+				// else/do introduce another command; every other keyword
+				// (including echo and set) is followed by arguments.
+				atCmdStart = word == "do" || word == "else"
+			} else {
+				atCmdStart = false
 			}
 			i = j
 		case c >= '0' && c <= '9':
@@ -286,23 +335,33 @@ func tokenizeBatch(line string, _ uint64, toks []editor.Token) ([]editor.Token, 
 			for j < n && line[j] >= '0' && line[j] <= '9' {
 				j++
 			}
-			toks = append(toks, editor.Token{End: j, Kind: editor.TokenNumber})
+			emit(i, j, editor.TokenNumber)
 			i = j
+			atCmdStart = false
 		case isOp(c):
 			j := i + 1
 			for j < n && isOp(line[j]) {
 				j++
 			}
-			toks = append(toks, editor.Token{End: j, Kind: editor.TokenOperator})
+			emit(i, j, editor.TokenOperator)
+			if strings.ContainsAny(line[i:j], "&|") {
+				atCmdStart = true
+			}
 			i = j
 		case strings.IndexByte("()@,;", c) >= 0:
-			toks = append(toks, editor.Token{End: i + 1, Kind: editor.TokenPunctuation})
+			emit(i, i+1, editor.TokenPunctuation)
+			switch c {
+			case '(':
+				atCmdStart = true
+			case ')':
+				atCmdStart = false
+			}
 			i++
 		default:
 			i++
 		}
 	}
-	return toks, 0
+	return finish()
 }
 
 // --- language resolution ------------------------------------------------

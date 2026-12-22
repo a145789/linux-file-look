@@ -237,21 +237,27 @@ func TestPrefetchReaderClampsToResponseSpans(t *testing.T) {
 			t.Fatalf("Seek(%d): %v", sp.start, err)
 		}
 		got := make([]byte, sp.length)
-		if n, err := p.Read(got); int64(n) != sp.length || err != nil {
-			t.Fatalf("Read span %+v = (%d,%v)", sp, n, err)
+		if n, err := io.ReadFull(p, got); int64(n) != sp.length || err != nil {
+			t.Fatalf("ReadFull span %+v = (%d,%v)", sp, n, err)
 		}
 		if !bytes.Equal(got, data[sp.start:sp.start+sp.length]) {
 			t.Fatalf("span %+v content mismatch", sp)
 		}
 	}
 	calls := src.snapshot()
-	if len(calls) != len(spans) {
-		t.Fatalf("ReadAt calls = %+v, want one per span", calls)
-	}
-	for i, sp := range spans {
-		if calls[i].off != sp.start || calls[i].n != int(sp.length) {
-			t.Fatalf("ReadAt #%d = %+v, want within span %+v", i, calls[i], sp)
+	var total int64
+	for i, c := range calls {
+		if !callWithinSpans(c.off, c.n, spans) {
+			t.Fatalf("ReadAt #%d = %+v, want strictly within one response span", i, c)
 		}
+		total += int64(c.n)
+	}
+	var wantTotal int64
+	for _, sp := range spans {
+		wantTotal += sp.length
+	}
+	if total != wantTotal {
+		t.Fatalf("total ReadAt bytes = %d, want exactly the sum of spans %d (calls=%+v)", total, wantTotal, calls)
 	}
 
 	// An unmatched position is bounded by the file end, not truncated.
@@ -262,11 +268,12 @@ func TestPrefetchReaderClampsToResponseSpans(t *testing.T) {
 	if n, err := p.Read(buf); n != 10 || err != nil || !bytes.Equal(buf, data[500:510]) {
 		t.Fatalf("unmatched Seek read = (%d,%v) %v", n, err, buf)
 	}
-	if c := src.snapshot(); len(c) != len(spans)+1 || c[len(c)-1].off != 500 || c[len(c)-1].n != 100 {
+	if c := src.snapshot(); len(c) != len(calls)+1 || c[len(c)-1].off != 500 || c[len(c)-1].n != 100 {
 		t.Fatalf("unmatched ReadAt = %+v, want offset 500 len 100", c[len(c)-1])
 	}
 
-	// Duplicate/overlapping span starts must not truncate the second read.
+	// Overlapping spans: each fill stays within the tightest span containing
+	// pos, and the second overlapping range still receives all its bytes.
 	overlapSrc := &scriptedReaderAt{data: data}
 	op := newPrefetchReader(overlapSrc, size, []byteSpan{{0, 10}, {0, 20}}, nil)
 	defer op.release()
@@ -277,9 +284,308 @@ func TestPrefetchReaderClampsToResponseSpans(t *testing.T) {
 	if n, err := io.ReadFull(op, all); n != 20 || err != nil || !bytes.Equal(all, data[:20]) {
 		t.Fatalf("overlap Read = (%d,%v), want 20 correct bytes", n, err)
 	}
-	if calls := overlapSrc.snapshot(); len(calls) != 2 || calls[0].n != 10 || calls[1].off != 10 || calls[1].n != 20 {
-		t.Fatalf("overlap ReadAt calls = %+v, want clamped 10 then full 20 at 10", calls)
+	overlapCalls := overlapSrc.snapshot()
+	if len(overlapCalls) != 2 ||
+		overlapCalls[0].off != 0 || overlapCalls[0].n != 10 ||
+		overlapCalls[1].off != 10 || overlapCalls[1].n != 10 {
+		t.Fatalf("overlap ReadAt calls = %+v, want 10 bytes at 0 then 10 bytes at 10", overlapCalls)
 	}
+	for i, c := range overlapCalls {
+		if !callWithinSpans(c.off, c.n, []byteSpan{{0, 10}, {0, 20}}) {
+			t.Fatalf("overlap ReadAt #%d = %+v is outside the overlapping spans", i, c)
+		}
+	}
+}
+
+func callWithinSpans(off int64, n int, spans []byteSpan) bool {
+	if n <= 0 {
+		return false
+	}
+	for _, sp := range spans {
+		if off >= sp.start && off+int64(n) <= sp.start+sp.length {
+			return true
+		}
+	}
+	return false
+}
+
+func TestWindowEndMatchesContainingSpan(t *testing.T) {
+	spans := []byteSpan{
+		{200, 100}, // [200,300)
+		{0, 50},    // [0,50)
+		{100, 50},  // [100,150)
+		{250, 100}, // [250,350) overlaps [200,300)
+	}
+	p := &prefetchReader{spans: spans}
+	cases := []struct {
+		name string
+		pos  int64
+		want int64
+	}{
+		{"span start", 0, 50},
+		{"inside span", 49, 50},
+		{"span end is exclusive", 50, -1},
+		{"gap before next span", 75, -1},
+		{"third span start", 100, 150},
+		{"third span inside", 149, 150},
+		{"third span end", 150, -1},
+		{"first long span start", 200, 300},
+		{"inside first long span", 249, 300},
+		{"overlap takes the tightest end", 250, 300},
+		{"inside overlap only past first end", 300, 350},
+		{"last overlap byte", 349, 350},
+		{"past every span", 350, -1},
+		{"negative offset", -1, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.windowEnd(tc.pos); got != tc.want {
+				t.Fatalf("windowEnd(%d) = %d, want %d", tc.pos, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("whole file has no span window", func(t *testing.T) {
+		if got := (&prefetchReader{}).windowEnd(0); got != -1 {
+			t.Fatalf("windowEnd without spans = %d, want -1", got)
+		}
+	})
+	t.Run("zero-length span is ignored", func(t *testing.T) {
+		z := &prefetchReader{spans: []byteSpan{{10, 0}, {10, 20}}}
+		if got := z.windowEnd(10); got != 30 {
+			t.Fatalf("windowEnd(10) with zero-length sibling = %d, want 30", got)
+		}
+	})
+	t.Run("same start keeps the tightest span", func(t *testing.T) {
+		same := &prefetchReader{spans: []byteSpan{{0, 20}, {0, 10}}}
+		if got := same.windowEnd(0); got != 10 {
+			t.Fatalf("windowEnd(0) with nested spans = %d, want 10", got)
+		}
+		if got := same.windowEnd(10); got != 20 {
+			t.Fatalf("windowEnd(10) with nested spans = %d, want 20", got)
+		}
+	})
+}
+
+func TestPrefetchReaderLargeSpanTailStaysWithinSpan(t *testing.T) {
+	const (
+		size   = 8 << 20
+		start  = int64(1000)
+		length = int64(2_621_440) // 2.5 MiB: 64 KiB initial + 2 MiB chunk + 448 KiB remainder
+	)
+	data := makePatternData(size)
+	src := &scriptedReaderAt{data: data}
+	p := newPrefetchReader(src, size, []byteSpan{{start, length}}, nil)
+	defer p.release()
+	if p.chunkSize != streamPrefetchChunk {
+		t.Fatalf("chunkSize = %d, want %d", p.chunkSize, streamPrefetchChunk)
+	}
+	if _, err := p.Seek(start, io.SeekStart); err != nil {
+		t.Fatalf("Seek(%d): %v", start, err)
+	}
+
+	// Consume the range through many small reads, like ServeContent's copy loop.
+	got := make([]byte, length)
+	if n, err := io.ReadFull(p, got); int64(n) != length || err != nil {
+		t.Fatalf("ReadFull = (%d,%v), want %d bytes", n, err, length)
+	}
+	if !bytes.Equal(got, data[start:start+length]) {
+		t.Fatal("range content mismatch")
+	}
+
+	calls := src.snapshot()
+	if len(calls) != 3 {
+		t.Fatalf("ReadAt calls = %+v, want initial, chunk and remainder fills", calls)
+	}
+	wantLens := []int{streamPrefetchInitial, streamPrefetchChunk, int(length - streamPrefetchInitial - streamPrefetchChunk)}
+	var total int64
+	for i, c := range calls {
+		if c.n != wantLens[i] {
+			t.Fatalf("ReadAt #%d length = %d, want %d (calls=%+v)", i, c.n, wantLens[i], calls)
+		}
+		if c.off < start || c.off+int64(c.n) > start+length {
+			t.Fatalf("ReadAt #%d = [%d,+%d] reads outside span [%d,%d)", i, c.off, c.n, start, start+length)
+		}
+		total += int64(c.n)
+	}
+	if total != length {
+		t.Fatalf("total remote read = %d, want exactly span length %d (no read-ahead past the range)", total, length)
+	}
+
+	// Continuing from a seek inside the span is still bounded by its end.
+	const tailStart = start + length - int64(streamPrefetchInitial) - 123
+	if _, err := p.Seek(tailStart, io.SeekStart); err != nil {
+		t.Fatalf("Seek(%d): %v", tailStart, err)
+	}
+	tail := make([]byte, start+length-tailStart)
+	if n, err := io.ReadFull(p, tail); n != len(tail) || err != nil {
+		t.Fatalf("tail ReadFull = (%d,%v), want %d bytes", n, err, len(tail))
+	}
+	if !bytes.Equal(tail, data[tailStart:start+length]) {
+		t.Fatal("tail content mismatch")
+	}
+	after := src.snapshot()[len(calls):]
+	var tailRead int64
+	for i, c := range after {
+		if c.off < tailStart || c.off+int64(c.n) > start+length {
+			t.Fatalf("tail ReadAt #%d = [%d,+%d] reads outside [%d,%d)", i, c.off, c.n, tailStart, start+length)
+		}
+		tailRead += int64(c.n)
+	}
+	if tailRead != int64(len(tail)) {
+		t.Fatalf("tail remote read = %d, want %d", tailRead, len(tail))
+	}
+	if len(after) != 2 || after[0].off != tailStart || after[0].n != streamPrefetchInitial || after[1].off != start+length-123 || after[1].n != 123 {
+		t.Fatalf("tail ReadAt calls = %+v, want 64 KiB then the final 123-byte fill at the span end", after)
+	}
+}
+
+func TestRangeTailReadAheadStaysWithinRequestedSpans(t *testing.T) {
+	const size = 8 << 20
+
+	t.Run("single range larger than initial fill", func(t *testing.T) {
+		const (
+			start  = int64(1000)
+			length = int64(2_621_440)
+		)
+		fs := &fakeFS{size: size}
+		env := newTestEnv(t, fs, "/videos/clip.mp4")
+		resp, body := doRequest(t, env.client, http.MethodGet, env.tok.URL, map[string]string{
+			"Range": fmt.Sprintf("bytes=%d-%d", start, start+length-1),
+		})
+		if resp.StatusCode != http.StatusPartialContent {
+			t.Fatalf("status = %d, want 206", resp.StatusCode)
+		}
+		wantContentRange := fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size)
+		wantHeader(t, resp.Header, "Content-Range", wantContentRange)
+		if int64(len(body)) != length || !bytes.Equal(body, patternBytes(start, int(length))) {
+			t.Fatalf("body = %d bytes, want %d bytes matching the requested range", len(body), length)
+		}
+		waitFor(t, 2*time.Second, "reader close", func() bool { _, closes, _ := fs.counts(); return closes == 1 })
+		s := fs.readerSnaps()[0]
+		if s.TotalRead != length {
+			t.Fatalf("total remote read = %d, want %d (no read-ahead past range end)", s.TotalRead, length)
+		}
+		wantLens := []int{streamPrefetchInitial, streamPrefetchChunk, int(length - streamPrefetchInitial - streamPrefetchChunk)}
+		if len(s.Lens) != len(wantLens) {
+			t.Fatalf("ReadAt calls = offsets %v lens %v, want %v", s.Offsets, s.Lens, wantLens)
+		}
+		for i, n := range s.Lens {
+			if n != wantLens[i] || s.Offsets[i] < start || s.Offsets[i]+int64(n) > start+length {
+				t.Fatalf("ReadAt #%d = [%d,+%d], want %d bytes strictly inside [%d,%d)", i, s.Offsets[i], n, wantLens[i], start, start+length)
+			}
+		}
+	})
+
+	t.Run("multiple ranges larger than initial fill stay within spans", func(t *testing.T) {
+		spans := []byteSpan{
+			{3<<20 + 123, 1<<20 + 5000},
+			{500, 1<<20 + 777},
+		}
+		header := fmt.Sprintf("bytes=%d-%d, %d-%d",
+			spans[0].start, spans[0].start+spans[0].length-1,
+			spans[1].start, spans[1].start+spans[1].length-1)
+		fs := &fakeFS{size: size}
+		env := newTestEnv(t, fs, "/videos/clip.mp4")
+		resp, body := doRequest(t, env.client, http.MethodGet, env.tok.URL, map[string]string{"Range": header})
+		if resp.StatusCode != http.StatusPartialContent {
+			t.Fatalf("status = %d, want 206", resp.StatusCode)
+		}
+		mediaType, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if err != nil || mediaType != "multipart/byteranges" || params["boundary"] == "" {
+			t.Fatalf("Content-Type = %q, want multipart/byteranges", resp.Header.Get("Content-Type"))
+		}
+		mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+		for i, sp := range spans {
+			part, err := mr.NextPart()
+			if err != nil {
+				t.Fatalf("part %d: %v", i, err)
+			}
+			wantRange := fmt.Sprintf("bytes %d-%d/%d", sp.start, sp.start+sp.length-1, size)
+			if got := part.Header.Get("Content-Range"); got != wantRange {
+				t.Fatalf("part %d Content-Range = %q, want %q", i, got, wantRange)
+			}
+			got, err := io.ReadAll(part)
+			if err != nil {
+				t.Fatalf("read part %d: %v", i, err)
+			}
+			if want := patternBytes(sp.start, int(sp.length)); !bytes.Equal(got, want) {
+				t.Fatalf("part %d body mismatch (%d bytes, want %d)", i, len(got), sp.length)
+			}
+		}
+		if _, err := mr.NextPart(); !errors.Is(err, io.EOF) {
+			t.Fatalf("extra multipart part or read error: %v", err)
+		}
+		waitFor(t, 2*time.Second, "reader close", func() bool { _, closes, _ := fs.counts(); return closes == 1 })
+		s := fs.readerSnaps()[0]
+		var wantTotal int64
+		for _, sp := range spans {
+			wantTotal += sp.length
+		}
+		if s.TotalRead != wantTotal {
+			t.Fatalf("total remote read = %d, want exact sum of spans %d (offsets=%v lens=%v)", s.TotalRead, wantTotal, s.Offsets, s.Lens)
+		}
+		if len(s.Lens) <= len(spans) {
+			t.Fatalf("ReadAt calls = %d, want continuation fills for spans larger than the initial fill", len(s.Lens))
+		}
+		for i, n := range s.Lens {
+			if !callWithinSpans(s.Offsets[i], n, spans) {
+				t.Fatalf("ReadAt #%d = [%d,+%d] is not contained in a single requested span", i, s.Offsets[i], n)
+			}
+		}
+	})
+
+	t.Run("overlapping ranges never read past the current window", func(t *testing.T) {
+		const size = 16 << 20
+		spans := []byteSpan{
+			{0, 3<<20 + 100},
+			{50 << 10, 3 << 20},
+		}
+		header := fmt.Sprintf("bytes=%d-%d, %d-%d",
+			spans[0].start, spans[0].start+spans[0].length-1,
+			spans[1].start, spans[1].start+spans[1].length-1)
+		fs := &fakeFS{size: size}
+		env := newTestEnv(t, fs, "/videos/clip.mp4")
+		resp, body := doRequest(t, env.client, http.MethodGet, env.tok.URL, map[string]string{"Range": header})
+		if resp.StatusCode != http.StatusPartialContent {
+			t.Fatalf("status = %d, want 206", resp.StatusCode)
+		}
+		mediaType, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if err != nil || mediaType != "multipart/byteranges" || params["boundary"] == "" {
+			t.Fatalf("Content-Type = %q, want multipart/byteranges", resp.Header.Get("Content-Type"))
+		}
+		mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+		for i, sp := range spans {
+			part, err := mr.NextPart()
+			if err != nil {
+				t.Fatalf("part %d: %v", i, err)
+			}
+			got, err := io.ReadAll(part)
+			if err != nil {
+				t.Fatalf("read part %d: %v", i, err)
+			}
+			if want := patternBytes(sp.start, int(sp.length)); !bytes.Equal(got, want) {
+				t.Fatalf("part %d body mismatch (%d bytes, want %d)", i, len(got), sp.length)
+			}
+		}
+		if _, err := mr.NextPart(); !errors.Is(err, io.EOF) {
+			t.Fatalf("extra multipart part or read error: %v", err)
+		}
+		waitFor(t, 2*time.Second, "reader close", func() bool { _, closes, _ := fs.counts(); return closes == 1 })
+		s := fs.readerSnaps()[0]
+		var wantTotal int64
+		for _, sp := range spans {
+			wantTotal += sp.length
+		}
+		if s.TotalRead != wantTotal {
+			t.Fatalf("total remote read = %d, want exact sum of overlapping spans %d (offsets=%v lens=%v)", s.TotalRead, wantTotal, s.Offsets, s.Lens)
+		}
+		for i, n := range s.Lens {
+			if !callWithinSpans(s.Offsets[i], n, spans) {
+				t.Fatalf("ReadAt #%d = [%d,+%d] is not contained in a single requested span", i, s.Offsets[i], n)
+			}
+		}
+	})
 }
 
 func TestPrefetchReaderErrorSemantics(t *testing.T) {
@@ -642,18 +948,20 @@ func TestMultiRangeUnsortedStaysWithinRequestedRanges(t *testing.T) {
 	}
 	waitFor(t, 2*time.Second, "reader close", func() bool { _, closes, _ := fs.counts(); return closes == 1 })
 	s := fs.readerSnaps()[0]
-	if len(s.Offsets) != len(spans) {
-		t.Fatalf("ReadAt calls = %+v, want exactly one per requested span", s)
+	var wantTotal int64
+	for _, sp := range spans {
+		wantTotal += sp.length
 	}
-	var total int64
-	for i, sp := range spans {
-		if s.Offsets[i] != sp.start || int64(s.Lens[i]) != sp.length {
-			t.Fatalf("ReadAt #%d = [%d,+%d], want span %+v", i, s.Offsets[i], s.Lens[i], sp)
+	if s.TotalRead != wantTotal {
+		t.Fatalf("total remote read = %d, want sum of requested spans %d (no read-ahead outside ranges)", s.TotalRead, wantTotal)
+	}
+	if len(s.Lens) <= len(spans) {
+		t.Fatalf("ReadAt calls = offsets %v lens %v, want continuation fills inside the overlapping spans", s.Offsets, s.Lens)
+	}
+	for i, n := range s.Lens {
+		if !callWithinSpans(s.Offsets[i], n, spans) {
+			t.Fatalf("ReadAt #%d = [%d,+%d] is outside the requested ranges (offsets=%v lens=%v)", i, s.Offsets[i], n, s.Offsets, s.Lens)
 		}
-		total += int64(s.Lens[i])
-	}
-	if s.TotalRead != total {
-		t.Fatalf("total remote read = %d, want sum of requested spans %d (no read-ahead outside ranges)", s.TotalRead, total)
 	}
 }
 

@@ -107,9 +107,11 @@ func ReadText(r io.ReaderAt, size int64) (TextResult, error) {
 		buf = content[:n+rest]
 	}
 
-	// 已知大小超过上限时直接标记截断；大小未知时，只有读满上限后才额外
-	// 探测第 TextLimit+1 个字节是否存在。
-	truncated := knownSize && size > TextLimit
+	// 只有实际读满 TextLimit 字节、且声明大小超过上限时才标记截断：声明
+	// 大小超过上限但文件在预览前缩小并遇到正常 EOF 时，按实际内容返回，
+	// 不误报截断。大小未知时，只有读满上限后才额外探测第 TextLimit+1 个
+	// 字节是否存在。
+	truncated := knownSize && size > TextLimit && int64(len(buf)) == TextLimit
 	if !knownSize && int64(len(buf)) == TextLimit {
 		var one [1]byte
 		n, err := r.ReadAt(one[:], TextLimit)

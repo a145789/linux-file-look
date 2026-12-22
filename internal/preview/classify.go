@@ -214,10 +214,14 @@ var knownBinaryExts = map[string]struct{}{
 	".zst":         {},
 }
 
-// extOf 返回用于分类的小写扩展名。路径的最后一段才参与判断；仅有一个前导点
-// 的隐藏文件（如 .bashrc）视为没有扩展名，而 .cover.PNG 仍取 .png。
+// extOf 返回用于分类的小写扩展名。远程路径是 POSIX 路径，因此只把 '/' 当作
+// 目录分隔符；反斜杠是合法 Linux 文件名中的普通字符，不参与切分（例如
+// foo\.exe 的扩展名是 .exe，而不是没有扩展名的隐藏文件）。
+//
+// 路径的最后一段才参与判断；仅有一个前导点的隐藏文件（如 .bashrc）视为没有
+// 扩展名，而 .cover.PNG 仍取 .png。
 func extOf(name string) string {
-	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
 		name = name[i+1:]
 	}
 	dot := strings.LastIndexByte(name, '.')

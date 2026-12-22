@@ -87,6 +87,9 @@ func (m *windowManager) attachBrowser(win *app.BrowserWindow, native *mygo.Windo
 	if m == nil || native == nil {
 		return
 	}
+	if native.IsDestroyed() {
+		return
+	}
 	m.mu.Lock()
 	m.native = true
 	m.browsers[win.ID] = native
@@ -99,23 +102,45 @@ func (m *windowManager) browserNative(win *app.BrowserWindow) *mygo.Window {
 	return m.browsers[win.ID]
 }
 
-// originLocked returns a screen position near the browser that initiated a
+// originPosition returns a screen position near the browser that initiated a
 // new window, falling back to the first live native browser. There is no
-// privileged main window. Callers hold m.mu.
-func (m *windowManager) originLocked() (int, int) {
-	if cur := mygo.CurrentWindow(); cur != nil {
+// privileged main window. Native window methods run without holding m.mu.
+func (m *windowManager) originPosition() (int, int) {
+	cur := mygo.CurrentWindow()
+	if cur != nil && !cur.IsDestroyed() {
+		m.mu.Lock()
+		isBrowser := false
 		for _, browser := range m.browsers {
 			if browser == cur {
-				x, y := cur.Position()
-				return x + 48, y + 48
+				isBrowser = true
+				break
 			}
 		}
-	}
-	for _, win := range m.a.BrowserWindows() {
-		if native := m.browsers[win.ID]; native != nil {
-			b := native.Bounds()
-			return b.X + 48, b.Y + 48
+		m.mu.Unlock()
+		if isBrowser {
+			x, y := cur.Position()
+			return x + 48, y + 48
 		}
+	}
+	type nativeBrowser struct {
+		win    *app.BrowserWindow
+		native *mygo.Window
+	}
+	windows := m.a.BrowserWindows()
+	entries := make([]nativeBrowser, 0, len(windows))
+	m.mu.Lock()
+	for _, win := range windows {
+		if native := m.browsers[win.ID]; native != nil {
+			entries = append(entries, nativeBrowser{win: win, native: native})
+		}
+	}
+	m.mu.Unlock()
+	for _, e := range entries {
+		if e.native.IsDestroyed() {
+			continue
+		}
+		b := e.native.Bounds()
+		return b.X + 48, b.Y + 48
 	}
 	return 120, 90
 }
@@ -141,15 +166,30 @@ func (m *windowManager) openBrowserWindow(win *app.BrowserWindow, pos *mygo.Poin
 		m.mu.Unlock()
 		return
 	}
-	if existing := m.browsers[win.ID]; existing != nil {
-		m.mu.Unlock()
-		focusNative(existing)
-		return
-	}
-	bx, by := m.originLocked()
-	m.cascade++
-	off := 26 * ((m.cascade-1)%6 + 1)
+	existing := m.browsers[win.ID]
 	m.mu.Unlock()
+	if existing != nil {
+		if !existing.IsDestroyed() {
+			focusNative(existing)
+			return
+		}
+		m.mu.Lock()
+		if m.browsers[win.ID] == existing {
+			delete(m.browsers, win.ID)
+		}
+		m.mu.Unlock()
+	}
+	var bx, by int
+	var off int
+	if pos == nil {
+		bx, by = m.originPosition()
+		m.mu.Lock()
+		m.cascade++
+		off = 26 * ((m.cascade-1)%6 + 1)
+		m.mu.Unlock()
+		bx += off
+		by += off
+	}
 
 	opts := mygo.WindowOptions{
 		Title:     "Linux File Look",
@@ -162,10 +202,24 @@ func (m *windowManager) openBrowserWindow(win *app.BrowserWindow, pos *mygo.Poin
 	if pos != nil {
 		opts.Position = pos
 	} else {
-		opts.Position = &mygo.Point{X: bx + off, Y: by + off}
+		opts.Position = &mygo.Point{X: bx, Y: by}
 	}
 	nw := mygo.NewWindow(opts)
+	if nw == nil || nw.IsDestroyed() {
+		if nw != nil {
+			m.mu.Lock()
+			if m.browsers[win.ID] == nw {
+				delete(m.browsers, win.ID)
+			}
+			m.mu.Unlock()
+		}
+		return
+	}
 	m.mu.Lock()
+	if nw.IsDestroyed() {
+		m.mu.Unlock()
+		return
+	}
 	m.browsers[win.ID] = nw
 	m.mu.Unlock()
 }
@@ -213,17 +267,18 @@ func (m *windowManager) detachTab(win *app.BrowserWindow, tab *app.BrowserTab, a
 	var pos *mygo.Point
 	if native := m.browserNative(win); native != nil {
 		x, y := native.Position()
-		gx := x + int(at.X) - 64
-		gy := y + int(at.Y) - 16
-		if gx < 0 {
-			gx = 0
-		}
-		if gy < 0 {
-			gy = 0
-		}
-		pos = &mygo.Point{X: gx, Y: gy}
+		p := detachedPosition(x, y, at)
+		pos = &p
 	}
 	m.moveTabToNewWindowAt(win, tab, pos)
+}
+
+// detachedPosition places a window torn out of the tab strip so its top-left
+// sits near the pointer in the source window. Negative coordinates are kept:
+// a secondary monitor may sit left of or above the primary one, and the
+// detached window belongs on that monitor.
+func detachedPosition(originX, originY int, at mgo.Point) mygo.Point {
+	return mygo.Point{X: originX + int(at.X) - 64, Y: originY + int(at.Y) - 16}
 }
 
 // moveTabToNewWindow moves tab out of win into its own new peer window,
@@ -293,9 +348,11 @@ func (m *windowManager) closeBrowserWindow(win *app.BrowserWindow) {
 	}
 	m.mu.Lock()
 	native := m.browsers[win.ID]
-	delete(m.browsers, win.ID)
 	m.mu.Unlock()
-	if native != nil {
+	// Close the native window first and let its cleanup (browserClosed) remove
+	// the map entries. Deleting here first would let a re-entrant close skip
+	// the native window and run the model cleanup twice.
+	if native != nil && !native.IsDestroyed() {
 		native.Close()
 		return
 	}
@@ -332,11 +389,6 @@ func (m *windowManager) browserClosed(win *app.BrowserWindow) {
 	}
 }
 
-// focusBrowserWindow brings an existing browser window to the front.
-func (m *windowManager) focusBrowserWindow(win *app.BrowserWindow) {
-	focusNative(m.browserNative(win))
-}
-
 // onViewerOpened is the app's viewer-opened hook. It opens a native window for
 // a new viewer or focuses the existing one for the same remote file.
 func (m *windowManager) onViewerOpened(v *app.Viewer, created bool) {
@@ -348,13 +400,20 @@ func (m *windowManager) onViewerOpened(v *app.Viewer, created bool) {
 		m.mu.Unlock()
 		return
 	}
-	if existing := m.viewers[v.ID]; existing != nil {
+	existing := m.viewers[v.ID]
+	m.mu.Unlock()
+	if existing != nil {
+		if !existing.IsDestroyed() {
+			focusNative(existing)
+			return
+		}
+		m.mu.Lock()
+		if m.viewers[v.ID] == existing {
+			delete(m.viewers, v.ID)
+		}
 		m.mu.Unlock()
-		focusNative(existing)
-		return
 	}
 	if !created {
-		m.mu.Unlock()
 		return
 	}
 	kind := v.Kind()
@@ -367,10 +426,13 @@ func (m *windowManager) onViewerOpened(v *app.Viewer, created bool) {
 	case preview.KindText:
 		width, height = 860, 700
 	}
-	bx, by := m.originLocked()
+	bx, by := m.originPosition()
+	m.mu.Lock()
 	m.cascade++
 	off := 26 * ((m.cascade-1)%6 + 1)
 	m.mu.Unlock()
+	bx += off
+	by += off
 
 	title := v.Entry().Name + " — Linux File Look"
 	vw := v
@@ -380,11 +442,18 @@ func (m *windowManager) onViewerOpened(v *app.Viewer, created bool) {
 		Height:    height,
 		MinWidth:  460,
 		MinHeight: 340,
-		Position:  &mygo.Point{X: bx + off, Y: by + off},
+		Position:  &mygo.Point{X: bx, Y: by},
 		Content:   mgo.View(viewerRootFor(m.a, vw, func() { m.forgetViewer(vw.ID) })),
 	}
 	nw := mygo.NewWindow(opts)
+	if nw == nil || nw.IsDestroyed() {
+		return
+	}
 	m.mu.Lock()
+	if nw.IsDestroyed() {
+		m.mu.Unlock()
+		return
+	}
 	m.viewers[v.ID] = nw
 	m.mu.Unlock()
 }
@@ -410,20 +479,6 @@ func (m *windowManager) onViewerClosed(v *app.Viewer) {
 	delete(m.viewers, v.ID)
 	m.mu.Unlock()
 	if w != nil {
-		w.Close()
-	}
-}
-
-// closeAllViewerWindows closes every native viewer window.
-func (m *windowManager) closeAllViewerWindows() {
-	m.mu.Lock()
-	wins := make([]*mygo.Window, 0, len(m.viewers))
-	for _, w := range m.viewers {
-		wins = append(wins, w)
-	}
-	m.viewers = make(map[string]*mygo.Window)
-	m.mu.Unlock()
-	for _, w := range wins {
 		w.Close()
 	}
 }

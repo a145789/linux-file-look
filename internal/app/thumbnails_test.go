@@ -201,6 +201,11 @@ func (p *fakeThumbProvider) startCount() int {
 
 func newThumbTestEnv(t *testing.T, provider thumbhelper.Provider, rawConfig string) (*testEnv, *fakeFS) {
 	t.Helper()
+	return newThumbTestEnvWithSettings(t, provider, rawConfig, thumbhelper.DefaultSettings())
+}
+
+func newThumbTestEnvWithSettings(t *testing.T, provider thumbhelper.Provider, rawConfig string, thumbSettings thumbhelper.Settings) (*testEnv, *fakeFS) {
+	t.Helper()
 	fsys := newFakeFS("/home/tester")
 	now := time.Unix(1700000000, 0)
 	fsys.setDir("/home/tester",
@@ -235,7 +240,7 @@ func newThumbTestEnv(t *testing.T, provider thumbhelper.Provider, rawConfig stri
 		Connector:         connector,
 		Logger:            log.New(logs, "", 0),
 		Thumbnails:        provider,
-		ThumbnailSettings: thumbhelper.DefaultSettings(),
+		ThumbnailSettings: thumbSettings,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -501,7 +506,22 @@ func TestThumbnailsVisibleOnlyDedupPriorityCancelAndLateDrop(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 	e.app.ThumbnailRowHidden(tab, taDup)
-	third := waitValue(t, started, "third request after cancel")
+	// Canceling A only releases its concurrency slot when the backend call
+	// actually returns and finishThumbJob runs on the UI thread.
+	select {
+	case extra := <-started:
+		t.Fatalf("request %q started before canceled job returned", extra)
+	case <-time.After(40 * time.Millisecond):
+	}
+	var third string
+	e.pumpUntil("third request after canceled job finished", func() bool {
+		select {
+		case third = <-started:
+			return true
+		default:
+			return false
+		}
+	})
 	if third != "/home/tester/c.webp" {
 		t.Fatalf("third request = %q, want c.webp", third)
 	}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"os"
 	"os/exec"
@@ -105,11 +106,16 @@ func TestEmbeddedHelperLinux(t *testing.T) {
 		t.Fatalf("first thumbnail: %v (stderr: %s)", err, stderr.String())
 	}
 	elapsed := time.Since(start)
-	if first.Status != StatusOK || first.Format != FormatPNG || first.Width != 128 || first.Height != 96 {
+	// The source PNG is fully opaque (alpha 255 everywhere), so the helper
+	// intentionally encodes the thumbnail as JPEG.
+	if first.Status != StatusOK || first.Format != FormatJPEG || first.Width != 128 || first.Height != 96 {
 		t.Fatalf("first result = %+v", first)
 	}
 	if len(first.Data) == 0 || len(first.Data) > MaxThumbnailBytes {
 		t.Fatalf("encoded thumbnail length = %d", len(first.Data))
+	}
+	if cfg, err := jpeg.DecodeConfig(bytes.NewReader(first.Data)); err != nil || cfg.Width != 128 || cfg.Height != 96 {
+		t.Fatalf("opaque PNG thumbnail is not a 128x96 JPEG: cfg=%+v err=%v", cfg, err)
 	}
 	if first.CacheHit {
 		t.Fatal("first request unexpectedly reported cache hit")
@@ -126,6 +132,61 @@ func TestEmbeddedHelperLinux(t *testing.T) {
 		t.Fatalf("cache stats = %+v, %v", stats, err)
 	}
 	t.Logf("embedded helper linux/%s: first=%s encoded=%d bytes cache_entries=%d", arch, elapsed, len(first.Data), stats.Entries)
+
+	// A transparent PNG must stay PNG and preserve alpha; this also adds a
+	// second cache entry so ClearCache's Linux directory listing regression
+	// (P0-1) is covered with more than one entry.
+	alpha := image.NewNRGBA(image.Rect(0, 0, 64, 32))
+	for y := 0; y < 32; y++ {
+		for x := 0; x < 64; x++ {
+			if x < 32 {
+				alpha.SetNRGBA(x, y, color.NRGBA{R: 220, G: 30, B: 40, A: 0})
+			} else {
+				alpha.SetNRGBA(x, y, color.NRGBA{R: 30, G: 120, B: 220, A: 180})
+			}
+		}
+	}
+	var alphaEncoded bytes.Buffer
+	if err := png.Encode(&alphaEncoded, alpha); err != nil {
+		t.Fatal(err)
+	}
+	alphaPath := filepath.Join(home, "alpha.png")
+	if err := os.WriteFile(alphaPath, alphaEncoded.Bytes(), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	alphaStat, err := os.Stat(alphaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alphaReq := Request{Path: alphaPath, Size: uint64(alphaStat.Size()), ModTimeSecs: alphaStat.ModTime().Unix()}
+	alphaFirst, err := sess.Thumbnail(ctx, alphaReq)
+	if err != nil {
+		t.Fatalf("transparent thumbnail: %v (stderr: %s)", err, stderr.String())
+	}
+	if alphaFirst.Status != StatusOK || alphaFirst.Format != FormatPNG || alphaFirst.Width != 64 || alphaFirst.Height != 32 || alphaFirst.CacheHit {
+		t.Fatalf("transparent first result = %+v", alphaFirst)
+	}
+	alphaImage, err := png.Decode(bytes.NewReader(alphaFirst.Data))
+	if err != nil {
+		t.Fatalf("decode transparent thumbnail: %v", err)
+	}
+	if alphaImage.Bounds().Dx() != 64 || alphaImage.Bounds().Dy() != 32 {
+		t.Fatalf("transparent thumbnail bounds = %v", alphaImage.Bounds())
+	}
+	if _, _, _, a := alphaImage.At(4, 4).RGBA(); a != 0 {
+		t.Fatalf("transparent pixel alpha = %d, want 0", a)
+	}
+	if _, _, _, a := alphaImage.At(48, 4).RGBA(); a == 0 || a == 0xffff {
+		t.Fatalf("semi-transparent pixel alpha = %d, want 0<a<65535", a)
+	}
+	alphaSecond, err := sess.Thumbnail(ctx, alphaReq)
+	if err != nil || alphaSecond.Status != StatusOK || !alphaSecond.CacheHit || !bytes.Equal(alphaSecond.Data, alphaFirst.Data) {
+		t.Fatalf("transparent second result = %+v, %v", alphaSecond, err)
+	}
+	stats, err = sess.CacheStats(ctx)
+	if err != nil || !stats.Enabled || !stats.Safe || stats.Entries < 2 {
+		t.Fatalf("cache stats after transparent image = %+v, %v", stats, err)
+	}
 
 	linkReq := Request{Path: link, Size: req.Size, ModTimeSecs: req.ModTimeSecs}
 	linkRes, err := sess.Thumbnail(ctx, linkReq)
@@ -151,8 +212,16 @@ func TestEmbeddedHelperLinux(t *testing.T) {
 		t.Fatalf("changed source status = %s, want source_changed", changed.Status)
 	}
 	cleared, err := sess.ClearCache(ctx)
-	if err != nil || cleared.RemovedEntries < 1 {
+	if err != nil || cleared.RemovedEntries < 2 || cleared.RemovedBytes == 0 {
 		t.Fatalf("clear cache = %+v, %v", cleared, err)
+	}
+	afterClear, err := sess.CacheStats(ctx)
+	if err != nil || !afterClear.Enabled || !afterClear.Safe || afterClear.Entries != 0 || afterClear.UsedBytes != 0 {
+		t.Fatalf("cache stats after clear = %+v, %v", afterClear, err)
+	}
+	entriesDir := filepath.Join(cache, "linux-file-look", "thumbs", "v1", "entries")
+	if leftovers, err := os.ReadDir(entriesDir); err != nil || len(leftovers) != 0 {
+		t.Fatalf("cache entries directory after clear: %d leftovers, err=%v", len(leftovers), err)
 	}
 	_ = sess.shutdown()
 	_ = stdin.Close()

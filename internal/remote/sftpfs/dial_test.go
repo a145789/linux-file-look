@@ -1,6 +1,7 @@
 package sftpfs_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -365,6 +366,19 @@ func TestDialKeyAuthenticationMatrix(t *testing.T) {
 			t.Fatal("Dial succeeded with malformed key file")
 		}
 		requireKind(t, err, remote.KindKeyPassphrase)
+	})
+	t.Run("oversized key file", func(t *testing.T) {
+		cfg := keyCfg
+		cfg.KeyPath = writeKeyFile(t, "oversized", bytes.Repeat([]byte("K"), (1<<20)+1))
+		client, err := sftpfs.Dial(context.Background(), cfg, noPrompt.prompt)
+		if client != nil {
+			_ = client.Close()
+			t.Fatal("Dial succeeded with an oversized private key file")
+		}
+		requireKind(t, err, remote.KindKeyPassphrase)
+		if !strings.Contains(err.Error(), "过大") {
+			t.Errorf("oversized key error = %v, want explicit size-limit message", err)
+		}
 	})
 
 	// Valid but unauthorized key: server rejects the authentication.

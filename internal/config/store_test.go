@@ -739,6 +739,96 @@ func TestSaveFailurePreservesExistingTargetAndCleansTemp(t *testing.T) {
 	}
 }
 
+func TestSaveUsesRenameFileHook(t *testing.T) {
+	t.Run("successful save goes through the hook", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.json")
+		oldRename := renameFile
+		t.Cleanup(func() { renameFile = oldRename })
+
+		var calls int
+		var from, to string
+		renameFile = func(src, dst string) error {
+			calls++
+			from, to = src, dst
+			return os.Rename(src, dst)
+		}
+		if err := Save(path, Default()); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("renameFile calls = %d, want 1", calls)
+		}
+		if to != path {
+			t.Errorf("renameFile destination = %q, want %q", to, path)
+		}
+		if filepath.Dir(from) != dir || from == path {
+			t.Errorf("renameFile source = %q, want a temp file in %q", from, dir)
+		}
+		if !strings.HasPrefix(filepath.Base(from), ".lfl-config-") || !strings.HasSuffix(from, ".tmp") {
+			t.Errorf("renameFile source = %q, want .lfl-config-*.tmp", from)
+		}
+		if _, err := os.Stat(from); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("temp file %q still exists after Save: %v", from, err)
+		}
+		if names := readDirNames(t, dir); !reflect.DeepEqual(names, []string{"config.json"}) {
+			t.Errorf("directory entries = %v, want only config.json", names)
+		}
+		got, msg, err := Load(path)
+		if err != nil || msg != "" {
+			t.Fatalf("Load saved config = (msg %q, err %v)", msg, err)
+		}
+		requireDefaultConfig(t, got)
+	})
+
+	t.Run("injected rename failure preserves target and removes temp", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.json")
+		original := []byte("{\"schema_version\":1,\"show_hidden\":true,\"preview_visible\":true,\"table_columns\":{},\"connections\":[]}\n")
+		if err := os.WriteFile(path, original, 0o600); err != nil {
+			t.Fatalf("seed config: %v", err)
+		}
+
+		oldRename := renameFile
+		t.Cleanup(func() { renameFile = oldRename })
+		renameErr := errors.New("injected rename failure")
+		var calls int
+		var from, to string
+		renameFile = func(src, dst string) error {
+			calls++
+			from, to = src, dst
+			return renameErr
+		}
+
+		replacement := Default()
+		replacement.ShowHidden = false
+		replacement.LastConnectionID = "changed-should-not-be-written"
+		err := Save(path, replacement)
+		if err == nil {
+			t.Fatal("Save succeeded despite injected rename failure")
+		}
+		if !errors.Is(err, renameErr) {
+			t.Fatalf("Save error = %v, want wrapping injected rename failure", err)
+		}
+		if calls != 1 || to != path || filepath.Dir(from) != dir {
+			t.Fatalf("renameFile call = (%q -> %q) x%d, want temp in %q -> %q", from, to, calls, dir, path)
+		}
+		after, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatalf("read config after failed save: %v", readErr)
+		}
+		if !bytes.Equal(after, original) {
+			t.Fatalf("failed Save changed existing target: %q, want %q", after, original)
+		}
+		if _, statErr := os.Stat(from); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Errorf("temp file %q was not removed after failed rename: %v", from, statErr)
+		}
+		if names := readDirNames(t, dir); !reflect.DeepEqual(names, []string{"config.json"}) {
+			t.Errorf("directory entries after failed Save = %v, want only config.json", names)
+		}
+	})
+}
+
 func TestSaveRejectsEmptyPath(t *testing.T) {
 	for _, path := range []string{"", "   ", "\t\n"} {
 		if err := Save(path, Default()); err == nil {

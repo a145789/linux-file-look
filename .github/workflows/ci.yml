@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux Rust helper and Go race checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Rust helper tests (Linux unix paths)
+        working-directory: helper
+        run: cargo test --offline --locked
+
+      - name: Download Go modules
+        run: go mod download
+
+      - name: Go tests with race detector and embedded helper
+        run: >-
+          go test -race -count=1
+          ./internal/thumbhelper
+          ./internal/remote/...
+          ./internal/stream
+          ./internal/preview
+          ./internal/config
+          -timeout 300s
+
+  windows:
+    name: Windows race, vet and offline build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain with Linux musl targets
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install MinGW GCC for cgo race tests
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Rust helper tests (Windows)
+        run: pwsh -NoProfile -File .\helper\test.ps1
+
+      - name: Go tests with race detector
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          $env:CGO_ENABLED = "1"
+          $env:CC = "gcc"
+          gcc --version
+          go test -race -count=1 ./... -timeout 360s
+
+      - name: Go vet and MyGo ownership vet
+        run: |
+          go vet ./...
+          go tool mygo vet ./...
+
+      - name: Offline unified build (installer skipped)
+        run: pwsh -NoProfile -File .\build.ps1 -SkipInstaller

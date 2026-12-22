@@ -114,26 +114,15 @@ fn cleanup_session_install(running: &RunningExe) {
     }
 }
 
-fn real_main() -> i32 {
+fn run_installed(running: &RunningExe) -> i32 {
     if is_root_user() {
-        eprintln!("lfl-thumb-helper: refusing to run as root");
+        let _ = writeln!(std::io::stderr(), "lfl-thumb-helper: refusing to run as root");
         return 1;
     }
-    if !parse_args(std::env::args_os().skip(1)) {
-        let _ = writeln!(std::io::stderr(), "usage: lfl-thumb-helper --stdio");
-        return 2;
-    }
-    let running = match RunningExe::capture() {
-        Ok(running) => running,
-        Err(message) => {
-            eprintln!("lfl-thumb-helper: {message}");
-            return 1;
-        }
-    };
     let binary_sha256 = match sha256_running_executable(&running.path) {
         Ok(digest) => digest,
         Err(message) => {
-            eprintln!("lfl-thumb-helper: {message}");
+            let _ = writeln!(std::io::stderr(), "lfl-thumb-helper: {message}");
             return 1;
         }
     };
@@ -148,9 +137,26 @@ fn real_main() -> i32 {
             cache_base_override: None,
         },
     );
-    if code == 0 {
-        cleanup_session_install(&running);
+    code
+}
+
+fn real_main() -> i32 {
+    // Argument errors are the only exit path that must never touch the
+    // installed session binary. Every other outcome (including protocol
+    // errors and fatal I/O failures) attempts the exact-inode self-cleanup.
+    if !parse_args(std::env::args_os().skip(1)) {
+        let _ = writeln!(std::io::stderr(), "usage: lfl-thumb-helper --stdio");
+        return 2;
     }
+    let running = match RunningExe::capture() {
+        Ok(running) => running,
+        Err(message) => {
+            let _ = writeln!(std::io::stderr(), "lfl-thumb-helper: {message}");
+            return 1;
+        }
+    };
+    let code = run_installed(&running);
+    cleanup_session_install(&running);
     code
 }
 
@@ -178,5 +184,61 @@ mod tests {
         assert!(!is_session_parent(Path::new("/tmp/lfl/s-xyz")));
         assert!(!is_session_parent(Path::new("/tmp/lfl/session-a1")));
         assert!(!is_session_parent(Path::new("/tmp/lfl/target")));
+    }
+
+    #[test]
+    fn cleanup_unlinks_only_the_matching_session_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("s-a1B2c3");
+        std::fs::create_dir(&session).unwrap();
+        let installed = session.join("lfl-thumb-helper");
+        std::fs::write(&installed, b"helper").unwrap();
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&installed).unwrap();
+            Some((meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let identity: Option<(u64, u64)> = {
+            let _ = &installed;
+            None
+        };
+        let _ = &identity;
+        let running = RunningExe {
+            path: installed.clone(),
+            #[cfg(unix)]
+            identity,
+        };
+        cleanup_session_install(&running);
+        assert!(!installed.exists(), "session install should be unlinked");
+        assert!(!session.exists(), "empty session directory should be removed");
+
+        // A different inode at the same path is never removed.
+        let session = temp.path().join("s-deadbeef");
+        std::fs::create_dir(&session).unwrap();
+        let installed = session.join("lfl-thumb-helper");
+        std::fs::write(&installed, b"replacement").unwrap();
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&installed).unwrap();
+            Some((meta.dev(), meta.ino().wrapping_add(1)))
+        };
+        #[cfg(not(unix))]
+        let identity: Option<(u64, u64)> = {
+            let _ = &installed;
+            None
+        };
+        let _ = &identity;
+        let running = RunningExe {
+            path: installed.clone(),
+            #[cfg(unix)]
+            identity,
+        };
+        cleanup_session_install(&running);
+        #[cfg(unix)]
+        assert!(installed.exists(), "mismatched inode must be preserved");
+        let _ = identity;
     }
 }

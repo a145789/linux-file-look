@@ -895,6 +895,13 @@ func (e *testEnv) waitQuiet(desc string, cond func() bool) {
 	}
 }
 
+// waitCloserCount waits for an asynchronous non-shutdown session close to
+// finish without pumping UI callbacks.
+func (e *testEnv) waitCloserCount(want int) {
+	e.t.Helper()
+	e.waitQuiet("session closer close", func() bool { return e.closer.count() >= want })
+}
+
 // waitDrain waits until at least target callbacks have been posted and every
 // currently posted callback has run.
 func (e *testEnv) waitDrain(desc string, target int) {

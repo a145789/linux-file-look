@@ -97,10 +97,12 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 			})
 
 			// Address bar: a rounded surface with breadcrumb buttons. Clicking
-			// its blank space or pressing Ctrl+L turns it into a path field.
+			// the breadcrumb row's blank space or pressing Ctrl+L turns it
+			// into a path field. The outer row itself has no click handler:
+			// while editing, a click on its padding must not restart editing
+			// and discard the typed draft.
 			mgo.Row().Label("地址栏").
 				Tooltip("点击地址栏或按 Ctrl+L，输入远程绝对路径").
-				OnClick(startEdit).
 				Style(
 					s.Grow(1), s.Basis(0), s.MinWidth(130), s.Height(34),
 					s.Align(s.Center), s.Padding(0, 5),
@@ -133,7 +135,7 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 					)
 					addressInput = input
 				}, func() {
-					mgo.Row().Style(
+					mgo.Row().OnClick(startEdit).Style(
 						s.Width(s.Fill), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(1),
 					).Children(func() {
 						mgo.DynamicOn(func() shellCrumbKey {

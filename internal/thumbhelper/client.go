@@ -21,6 +21,15 @@ type callEvent struct {
 type pendingCall struct {
 	kind FrameType
 	ch   chan callEvent
+	// done is closed by unregister when the caller stops waiting (return or
+	// cancellation). The read loop selects on it while delivering events so a
+	// full ch can never wedge the single reader forever.
+	done chan struct{}
+}
+
+type queuedFrame struct {
+	frame Frame
+	sent  chan error // optional, buffered; signaled after the write attempt
 }
 
 // stdioSession is the multiplexing protocol client for one helper process.
@@ -32,7 +41,12 @@ type stdioSession struct {
 	stdin         io.WriteCloser
 	stdout        io.Reader
 
-	writeMu sync.Mutex
+	// writeMu guards writeQueue only; it is never held while writing to
+	// stdin, so a stalled helper cannot block callers or the read loop.
+	writeMu    sync.Mutex
+	writeQueue []queuedFrame
+	writeWake  chan struct{}
+	writerDone chan struct{}
 
 	mu      sync.Mutex
 	nextID  uint32
@@ -53,15 +67,19 @@ func newStdioSession(ctx context.Context, stdin io.WriteCloser, stdout io.Reader
 		return nil, err
 	}
 	s := &stdioSession{
-		manifest: manifest,
-		settings: settings,
-		stdin:    stdin,
-		stdout:   stdout,
-		pending:  make(map[uint32]*pendingCall),
-		done:     make(chan struct{}),
+		manifest:   manifest,
+		settings:   settings,
+		stdin:      stdin,
+		stdout:     stdout,
+		pending:    make(map[uint32]*pendingCall),
+		writeWake:  make(chan struct{}, 1),
+		writerDone: make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	s.nextID = 100
-	if err := s.writeFrame(Frame{Type: FrameHello, Payload: EncodeHello(hello)}); err != nil {
+	// Handshake frames are written synchronously before the writer goroutine
+	// and read loop start, so setup failures surface immediately.
+	if err := WriteFrame(s.stdin, Frame{Type: FrameHello, Payload: EncodeHello(hello)}); err != nil {
 		return nil, fmt.Errorf("send helper hello: %w", err)
 	}
 	f, err := readFrameWithContext(ctx, stdout)
@@ -97,11 +115,12 @@ func newStdioSession(ctx context.Context, stdin io.WriteCloser, stdout io.Reader
 	if gotSum != expectedSHA {
 		return nil, fmt.Errorf("helper executable digest %s does not match manifest %s", gotSum, expectedSHA)
 	}
-	if err := s.sendCredit(InitialCredit); err != nil {
+	if err := WriteFrame(s.stdin, Frame{Type: FrameCredit, Payload: EncodeCredit(InitialCredit)}); err != nil {
 		return nil, fmt.Errorf("grant helper credit: %w", err)
 	}
 	s.remoteVersion = ack.Version
 	s.remoteBuildID = ack.BuildID
+	go s.writerLoop()
 	go s.readLoop()
 	return s, nil
 }
@@ -130,13 +149,66 @@ func readFrameWithContext(ctx context.Context, r io.Reader) (Frame, error) {
 	}
 }
 
+// writeFrame queues a frame for the session's single writer goroutine. It
+// never blocks on stdin, so neither the read loop (credit replenishment) nor a
+// canceling caller can be stalled by a helper that stopped reading its input.
 func (s *stdioSession) writeFrame(f Frame) error {
+	return s.enqueueFrame(f, nil)
+}
+
+func (s *stdioSession) enqueueFrame(f Frame, sent chan error) error {
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	if s.isDone() {
+		s.writeMu.Unlock()
 		return s.failureCause()
 	}
-	return WriteFrame(s.stdin, f)
+	s.writeQueue = append(s.writeQueue, queuedFrame{frame: f, sent: sent})
+	s.writeMu.Unlock()
+	select {
+	case s.writeWake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// writerLoop is the only goroutine that writes to stdin after the handshake.
+// A blocked pipe stalls only this goroutine; fail() closes stdin to unblock
+// it, and it exits once the session is done so no goroutine is leaked.
+func (s *stdioSession) writerLoop() {
+	defer close(s.writerDone)
+	for {
+		s.writeMu.Lock()
+		if len(s.writeQueue) == 0 {
+			s.writeMu.Unlock()
+			select {
+			case <-s.writeWake:
+				continue
+			case <-s.done:
+				return
+			}
+		}
+		q := s.writeQueue[0]
+		s.writeQueue[0] = queuedFrame{}
+		s.writeQueue = s.writeQueue[1:]
+		if len(s.writeQueue) == 0 {
+			s.writeQueue = nil
+		}
+		s.writeMu.Unlock()
+		if s.isDone() {
+			if q.sent != nil {
+				q.sent <- s.failureCause()
+			}
+			return
+		}
+		err := WriteFrame(s.stdin, q.frame)
+		if q.sent != nil {
+			q.sent <- err
+		}
+		if err != nil {
+			s.fail(err)
+			return
+		}
+	}
 }
 
 func (s *stdioSession) sendCredit(n uint32) error {
@@ -168,7 +240,7 @@ func (s *stdioSession) registerNew(kind FrameType, buffer int) (uint32, *pending
 		if _, used := s.pending[id]; used {
 			continue
 		}
-		pc := &pendingCall{kind: kind, ch: make(chan callEvent, buffer)}
+		pc := &pendingCall{kind: kind, ch: make(chan callEvent, buffer), done: make(chan struct{})}
 		s.pending[id] = pc
 		return id, pc, true
 	}
@@ -208,6 +280,11 @@ func (s *stdioSession) fail(err error) {
 		s.pending = make(map[uint32]*pendingCall)
 		s.mu.Unlock()
 		close(s.done)
+		// Close stdin once so a writer goroutine blocked on a full pipe (or a
+		// helper that stopped reading) unwinds instead of leaking.
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
 	})
 }
 
@@ -217,6 +294,7 @@ func (s *stdioSession) unregister(id uint32, pc *pendingCall) {
 		delete(s.pending, id)
 	}
 	s.mu.Unlock()
+	close(pc.done)
 }
 
 func (s *stdioSession) readLoop() {
@@ -270,9 +348,7 @@ func (s *stdioSession) readLoop() {
 				// under a ThumbData frame type.
 				continue
 			}
-			select {
-			case pc.ch <- callEvent{frame: f, thumb: tp}:
-			case <-s.done:
+			if !s.deliver(pc, callEvent{frame: f, thumb: tp}) {
 				return
 			}
 		case FrameCacheStats:
@@ -322,9 +398,18 @@ func (s *stdioSession) dispatch(id uint32, kind FrameType, ev callEvent) bool {
 		s.fail(protoErr("response %s for request expecting %s", kind, pc.kind))
 		return false
 	}
+	return s.deliver(pc, ev)
+}
+
+// deliver hands one event to its caller. A canceled call closes pc.done, so a
+// full pc.ch lets the read loop drop the late event and keep reading instead
+// of deadlocking the session.
+func (s *stdioSession) deliver(pc *pendingCall, ev callEvent) bool {
 	select {
 	case pc.ch <- ev:
 		return true
+	case <-pc.done:
+		return !s.isDone()
 	case <-s.done:
 		return false
 	}
@@ -337,6 +422,11 @@ func (s *stdioSession) Thumbnail(ctx context.Context, req Request) (Result, erro
 		ctx = context.Background()
 	}
 	if !ValidCanonicalPath(req.Path) {
+		return Result{Status: StatusInvalidRequest}, nil
+	}
+	// One oversized path is a per-request error, not a protocol failure: reject
+	// it before registering or writing so the session stays usable.
+	if 24+len(req.Path) > MaxPayloadSize {
 		return Result{Status: StatusInvalidRequest}, nil
 	}
 	id, pc, ok := s.registerNew(FrameThumbData, 16)
@@ -481,6 +571,7 @@ func (s *stdioSession) ClearCache(ctx context.Context) (ClearResult, error) {
 	}
 	select {
 	case <-ctx.Done():
+		s.sendCancel(id)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			s.fail(ctx.Err())
 			return ClearResult{}, &FatalError{Err: ctx.Err()}
@@ -500,33 +591,24 @@ func (s *stdioSession) shutdown() error {
 		return nil
 	}
 	if !s.isDone() {
-		sent := make(chan struct{})
-		go func() {
-			_ = s.writeFrame(Frame{Type: FrameShutdown})
-			close(sent)
-		}()
-		select {
-		case <-sent:
-		case <-time.After(150 * time.Millisecond):
+		sent := make(chan error, 1)
+		if err := s.enqueueFrame(Frame{Type: FrameShutdown}, sent); err == nil {
+			select {
+			case <-sent:
+			case <-s.done:
+			case <-time.After(150 * time.Millisecond):
+			}
 		}
 	}
 	s.fail(context.Canceled)
 	return nil
 }
 
-// sendCancel is best-effort and never blocks the caller: a stalled helper
-// must not hold up scrolling or UI cancellation. A fatal timeout closes the
-// whole session and unblocks any pending write instead.
+// sendCancel is best-effort and never blocks the caller: the frame joins the
+// non-blocking writer queue, so a stalled helper cannot hold up scrolling or
+// UI cancellation. A fatal timeout closes the whole session instead.
 func (s *stdioSession) sendCancel(id uint32) {
-	done := make(chan struct{})
-	go func() {
-		_ = s.writeFrame(Frame{Type: FrameCancel, RequestID: id})
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(100 * time.Millisecond):
-	}
+	_ = s.writeFrame(Frame{Type: FrameCancel, RequestID: id})
 }
 
 // WaitForClose is a tiny test helper: it waits until the reader loop stops.

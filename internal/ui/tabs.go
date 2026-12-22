@@ -170,9 +170,12 @@ func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 	})
 }
 
-// browserShortcuts installs the window-local tab shortcuts of one browser
-// window. Ctrl+T adds a tab; Ctrl+W closes the active tab.
-func browserShortcuts(win *app.BrowserWindow, mgr *windowManager) {
+// browserShortcuts installs the window-local tab and navigation shortcuts of
+// one browser window. Ctrl+T adds a tab; Ctrl+W closes the active tab.
+// Alt+Left/Right/Up and F5 navigate the active tab, but only while connected
+// and only when the window has a live active tab (so they never act on a
+// stale or closed tab).
+func browserShortcuts(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 	mgo.Shortcut(mgo.Ctrl, mgo.KeyT, func() {
 		win.AddTab()
 	})
@@ -180,6 +183,36 @@ func browserShortcuts(win *app.BrowserWindow, mgr *windowManager) {
 		i := win.Active.Peek()
 		if i >= 0 && i < len(win.Tabs.Peek()) {
 			mgr.closeTab(win, i)
+		}
+	})
+	navTab := func() *app.BrowserTab {
+		if a == nil || a.Phase.Peek() != app.PhaseConnected {
+			return nil
+		}
+		tab := win.ActiveTabPeek()
+		if tab == nil || tab.Closed() {
+			return nil
+		}
+		return tab
+	}
+	mgo.Shortcut(mgo.Alt, mgo.KeyLeft, func() {
+		if tab := navTab(); tab != nil {
+			tab.Back()
+		}
+	})
+	mgo.Shortcut(mgo.Alt, mgo.KeyRight, func() {
+		if tab := navTab(); tab != nil {
+			tab.Forward()
+		}
+	})
+	mgo.Shortcut(mgo.Alt, mgo.KeyUp, func() {
+		if tab := navTab(); tab != nil {
+			tab.Up()
+		}
+	})
+	mgo.Shortcut(0, mgo.KeyF5, func() {
+		if tab := navTab(); tab != nil {
+			tab.Refresh()
 		}
 	})
 }

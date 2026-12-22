@@ -153,6 +153,9 @@ type DownloadState struct {
 
 // HostKeyRequest is a pending first-use confirmation for a host key.
 type HostKeyRequest struct {
+	// WindowID identifies the browser window that initiated the connection
+	// attempt. Only that window should present the first-use confirmation.
+	WindowID    string
 	Host        string
 	Port        int
 	HostPort    string
@@ -204,10 +207,102 @@ type sessionCreds struct {
 	passphrase string
 }
 
+// The cohesive state groups below are embedded in App so existing field access
+// stays unchanged while App itself only composes the major subsystems. They are
+// owned by the UI thread unless noted; background work never mutates them
+// directly.
+type sessionRuntime struct {
+	gen             uint64
+	connCtx         context.Context
+	connCancel      context.CancelFunc
+	sessionFS       remote.FS
+	sessionCloser   io.Closer
+	activeProfile   *config.Connection
+	activeCreds     sessionCreds
+	retryProfile    *config.Connection
+	retryCreds      sessionCreds
+	retryResume     string
+	sessionKeyBytes []byte
+	sessionKeyType  string
+	// autoConnectAttempted makes startup auto-connect a once-per-process
+	// action, even when the first window view is rebuilt.
+	autoConnectAttempted bool
+	noticeSeq            uint64
+}
+
+type downloadRuntime struct {
+	downloadCancel context.CancelFunc
+	downloadID     uint64
+}
+
+type thumbnailRuntime struct {
+	thumbProvider   thumbhelper.Provider
+	thumbSettings   thumbhelper.Settings
+	thumbSession    thumbhelper.Session
+	thumbStatus     ThumbnailStatus
+	thumbEpoch      uint64
+	thumbActive     bool
+	thumbStarting   bool
+	thumbVisible    map[uint64]*thumbVisibleRow
+	thumbJobs       map[thumbCacheKey]*thumbJob
+	thumbCache      map[thumbCacheKey]*thumbCached
+	thumbFailed     map[thumbCacheKey]uint64
+	thumbCacheBytes int64
+	thumbUseSeq     uint64
+	thumbNextView   uint64
+	thumbRunning    int
+	thumbRevision   uint64
+}
+
+type dragRuntime struct {
+	dragStage *dragStager
+}
+
+type uploadRuntime struct {
+	uploadActive *uploadBatch
+	uploadQueue  []*uploadBatch
+	uploadSeq    uint64
+}
+
+type windowRuntime struct {
+	// windows holds every open browser window in creation order. All browser
+	// windows are peers; the first one exists so the application always starts
+	// with somewhere to browse.
+	windows       []*BrowserWindow
+	legacyTab     *BrowserTab
+	lastSelection []string
+	// quickAccessProfile is the ID of the profile whose Quick Access pins
+	// QuickAccessPaths currently shows. It follows the active profile on
+	// connect and is retained across disconnect so pins can be shown disabled.
+	quickAccessProfile string
+	nextID             int
+}
+
+type previewRuntime struct {
+	// Independent preview viewer windows.
+	viewers        map[string]*Viewer
+	viewerByPath   map[string]*Viewer
+	previewPending map[string]*previewProbe
+	previewBatches map[*previewBatch]struct{}
+	previewSlots   chan struct{}
+	previewEpoch   atomic.Uint64
+	viewerSeq      int
+	viewerOpened   func(v *Viewer, created bool)
+	viewerClosed   func(v *Viewer)
+}
+
 // App owns the connection, navigation, preview and download state. All methods
 // that change signals must be called on the UI thread (or in tests, on the
 // thread pumping posted work). Background work reports through post.
 type App struct {
+	sessionRuntime
+	downloadRuntime
+	thumbnailRuntime
+	dragRuntime
+	uploadRuntime
+	windowRuntime
+	previewRuntime
+
 	logger         *log.Logger
 	cfgPath        string
 	knownHostsPath string
@@ -258,74 +353,6 @@ type App struct {
 	RetryAvailable    *ui.Signal[bool]
 	Dropped           *ui.Signal[bool]
 
-	// Session state, owned by the UI thread.
-	gen             uint64
-	connCtx         context.Context
-	connCancel      context.CancelFunc
-	sessionFS       remote.FS
-	sessionCloser   io.Closer
-	activeProfile   *config.Connection
-	activeCreds     sessionCreds
-	retryProfile    *config.Connection
-	retryCreds      sessionCreds
-	retryResume     string
-	downloadCancel  context.CancelFunc
-	downloadID      uint64
-	noticeSeq       uint64
-	sessionKeyBytes []byte
-	sessionKeyType  string
-	// autoConnectAttempted makes startup auto-connect a once-per-process
-	// action, even when the first window view is rebuilt.
-	autoConnectAttempted bool
-
-	// Optional thumbnail helper state (owned by the UI thread).
-	thumbProvider   thumbhelper.Provider
-	thumbSettings   thumbhelper.Settings
-	thumbSession    thumbhelper.Session
-	thumbStatus     ThumbnailStatus
-	thumbEpoch      uint64
-	thumbActive     bool
-	thumbStarting   bool
-	thumbVisible    map[uint64]*thumbVisibleRow
-	thumbJobs       map[thumbCacheKey]*thumbJob
-	thumbCache      map[thumbCacheKey]*thumbCached
-	thumbFailed     map[thumbCacheKey]uint64
-	thumbCacheBytes int64
-	thumbUseSeq     uint64
-	thumbNextView   uint64
-	thumbRunning    int
-	thumbRevision   uint64
-
-	// Drag-out staging (remote files copied to a private local temp dir) and
-	// drag-in upload state (owned by the UI thread).
-	dragStage    *dragStager
-	uploadActive *uploadBatch
-	uploadQueue  []*uploadBatch
-	uploadSeq    uint64
-
-	// Browser windows and tabs. windows holds every open browser window in
-	// creation order. All browser windows are peers; the first one exists so
-	// the application always starts with somewhere to browse.
-	windows       []*BrowserWindow
-	legacyTab     *BrowserTab
-	lastSelection []string
-	// quickAccessProfile is the ID of the profile whose Quick Access pins
-	// QuickAccessPaths currently shows. It follows the active profile on
-	// connect and is retained across disconnect so pins can be shown disabled.
-	quickAccessProfile string
-	nextID             int
-
-	// Independent preview viewer windows.
-	viewers        map[string]*Viewer
-	viewerByPath   map[string]*Viewer
-	previewPending map[string]*previewProbe
-	previewBatches map[*previewBatch]struct{}
-	previewSlots   chan struct{}
-	previewEpoch   atomic.Uint64
-	viewerSeq      int
-	viewerOpened   func(v *Viewer, created bool)
-	viewerClosed   func(v *Viewer)
-
 	background   sync.WaitGroup
 	shutdownOnce sync.Once
 }
@@ -358,8 +385,10 @@ func New(opts Options) (*App, error) {
 	if warning == "" && loadErr != nil {
 		warning = "配置无法读取，已使用默认配置"
 	}
-	if warning == "" && len(cfg.Connections) == 0 && cfg.LastConnectionID != "" {
-		cfg.LastConnectionID = ""
+	if warning == "" && cfg.LastConnectionID != "" {
+		if _, ok := profileByID(cfg.Connections, cfg.LastConnectionID); !ok {
+			cfg.LastConnectionID = ""
+		}
 	}
 	if warning == "" && cfg.DefaultConnectionID != "" {
 		if _, ok := profileByID(cfg.Connections, cfg.DefaultConnectionID); !ok {
@@ -374,14 +403,14 @@ func New(opts Options) (*App, error) {
 	}
 
 	a := &App{
-		logger:            opts.Logger,
-		cfgPath:           opts.ConfigPath,
-		knownHostsPath:    opts.KnownHostsPath,
-		dialTimeout:       opts.DialTimeout,
-		cfg:               cfg,
-		secrets:           opts.Secrets,
-		connector:         opts.Connector,
-		stream:            svc,
+		logger:              opts.Logger,
+		cfgPath:             opts.ConfigPath,
+		knownHostsPath:      opts.KnownHostsPath,
+		dialTimeout:         opts.DialTimeout,
+		cfg:                 cfg,
+		secrets:             opts.Secrets,
+		connector:           opts.Connector,
+		stream:              svc,
 		Profiles:            ui.NewSignalFunc(profiles, slices.Equal),
 		LastConnectionID:    ui.NewSignal(cfg.LastConnectionID),
 		DefaultConnectionID: ui.NewSignal(cfg.DefaultConnectionID),
@@ -569,15 +598,32 @@ func (a *App) DismissBanner() {
 	a.Banner.Set(nil)
 }
 
-// RunBannerAction invokes the action attached to the current banner.
+// SessionGen returns the current connection generation. Background actions
+// captured in an earlier generation (for example a save dialog opened before
+// reconnecting) can compare it with App methods that take an explicit gen.
+func (a *App) SessionGen() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.gen
+}
+
+// RunBannerAction invokes the action attached to the current banner using the
+// first browser window as the initiating window.
 func (a *App) RunBannerAction() {
+	a.RunBannerActionForWindow(a.firstBrowserWindowID())
+}
+
+// RunBannerActionForWindow invokes the action attached to the current banner
+// and attributes any resulting connection prompt to windowID.
+func (a *App) RunBannerActionForWindow(windowID string) {
 	b := a.Banner.Peek()
 	if b == nil {
 		return
 	}
 	switch b.Action {
 	case ActionRetryConnect, ActionReconnect:
-		_ = a.Reconnect()
+		_ = a.ReconnectForWindow(windowID)
 	}
 }
 
@@ -653,27 +699,7 @@ func (a *App) Shutdown() {
 	a.shutdownOnce.Do(func() {
 		a.closed = true
 		a.gen++
-		a.invalidatePreviewWork()
-		a.rootCancel()
-		if a.connCancel != nil {
-			a.connCancel()
-		}
-		for _, w := range a.windows {
-			for _, t := range w.Tabs.Peek() {
-				t.cancelWork()
-			}
-		}
-		a.cancelAllPreviewWork()
-		a.shutdownThumbnailRuntime()
-		a.closeAllViewers()
-		if a.downloadCancel != nil {
-			a.downloadCancel()
-		}
-		if a.sessionCloser != nil {
-			_ = a.sessionCloser.Close()
-			a.sessionCloser = nil
-			a.sessionFS = nil
-		}
+		a.teardownSession(true)
 		done := make(chan struct{})
 		go func() {
 			a.background.Wait()
@@ -685,9 +711,6 @@ func (a *App) Shutdown() {
 			a.logf("shutdown: background cleanup timed out")
 		}
 		a.cleanupDragStaging()
-		if err := a.stream.Close(); err != nil {
-			a.logf("stream close: %v", err)
-		}
 		a.logf("shutdown complete")
 	})
 }

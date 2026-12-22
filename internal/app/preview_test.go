@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"io/fs"
 	"net/url"
 	"reflect"
@@ -262,7 +263,7 @@ func TestRunPreviewTaskPreparesImageBitmap(t *testing.T) {
 	}
 	done := make(chan outcome, 1)
 	// The task is CPU-bound preparation, as in Viewer.reload's background goroutine.
-	a := &App{previewSlots: make(chan struct{}, previewTaskSlots)}
+	a := &App{previewRuntime: previewRuntime{previewSlots: make(chan struct{}, previewTaskSlots)}}
 	go func() {
 		result, err := a.runPreviewTask(context.Background(), &previewGate{}, 0, fsys, entry, preview.KindImage)
 		done <- outcome{result: result, err: err}
@@ -413,15 +414,19 @@ func TestViewerVideoTokensAndIndependentRevocation(t *testing.T) {
 	}
 
 	// Retry on the surviving video replaces only its token; the old URL is
-	// revoked immediately and the new URL serves the same bytes.
+	// revoked immediately, then the background Stat refreshes the size before
+	// the new URL is registered.
 	oldSecondURL, oldSecondToken := second.VideoURL, second.Token
 	v2.Retry()
-	if p := v2.Preview.Peek(); p == nil || p.Phase != PreviewReady || p.Kind != PreviewVideo || p.Token == "" || p.Token == oldSecondToken || p.Token == first.Token || p.VideoURL == oldSecondURL {
-		t.Fatalf("retried video viewer = %+v, want a fresh token distinct from %q and %q", p, oldSecondToken, first.Token)
+	if p := v2.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Kind != PreviewVideo || p.Token != "" || p.VideoURL != "" {
+		t.Fatalf("video viewer right after Retry = %+v, want loading with revoked token", p)
 	}
-	reloaded := v2.Preview.Peek()
 	if status, _ := httpGetOK(t, oldSecondURL); status != 404 {
 		t.Fatalf("old video token after Retry status=%d, want 404", status)
+	}
+	reloaded := env.waitViewer("video ready after Retry Stat", v2, PreviewReady)
+	if reloaded.Kind != PreviewVideo || reloaded.Token == "" || reloaded.Token == oldSecondToken || reloaded.Token == first.Token || reloaded.VideoURL == oldSecondURL {
+		t.Fatalf("retried video viewer = %+v, want a fresh token distinct from %q and %q", reloaded, oldSecondToken, first.Token)
 	}
 	if status, body := httpGetOK(t, reloaded.VideoURL); status != 200 || !reflect.DeepEqual(body, otherData) {
 		t.Fatalf("retried video GET = (%d,%q), want 200 with other bytes", status, body)
@@ -619,7 +624,14 @@ func TestViewerRetryDiscardsLateSupersededAttempt(t *testing.T) {
 	})
 
 	v.Retry()
-	waitClosed(t, entered, "blocked retry read entered")
+	env.pumpUntil("blocked retry read entered", func() bool {
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	})
 	if p := v.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "slow.txt" || p.Kind != PreviewText {
 		t.Fatalf("viewer while retry blocked = %+v", p)
 	}
@@ -706,7 +718,14 @@ func TestReconnectDoesNotAdmitOldViewerResult(t *testing.T) {
 	// returns the same length), and it blocks until released below.
 	fsys.setFile(slowPath, slowData)
 	old.Retry()
-	waitClosed(t, entered, "old-generation viewer read entered")
+	env.pumpUntil("old-generation viewer read entered", func() bool {
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	})
 	if p := old.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Name != "slow.txt" {
 		t.Fatalf("old viewer while blocked = %+v", p)
 	}
@@ -722,6 +741,7 @@ func TestReconnectDoesNotAdmitOldViewerResult(t *testing.T) {
 	if a.ViewerForPath(slowPath) != nil || !old.closed || old.token != "" {
 		t.Fatalf("disconnect did not close old viewer: closed=%v token=%q", old.closed, old.token)
 	}
+	env.waitCloserCount(1)
 	if env.closer.count() != 1 {
 		t.Fatalf("transport disconnect closer count=%d, want 1", env.closer.count())
 	}
@@ -831,5 +851,342 @@ func TestPreviewBaseDownloadFlagTracksOrdinaryFile(t *testing.T) {
 	}
 	if m2 := previewBase(entry, false); m2.CanDownload {
 		t.Fatalf("non-ordinary previewBase CanDownload=true: %+v", m2)
+	}
+}
+
+func TestViewerRetryRefreshesChangedTextSize(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 10, 12, 8, 0, 0, 0, time.UTC)
+	path := home + "/report.txt"
+	fsys := newFakeFS(home)
+	fsys.setFile(path, []byte("x"))
+	fsys.setDir(home, fileEntryWithSize(path, 1, mod))
+	fsys.setOpenError(path, remote.Wrap(remote.KindPermission, "open", fs.ErrPermission))
+	env := newTestEnv(t, fsys)
+	env.connectOK()
+
+	v := env.activateViewer(path)
+	failed := env.waitViewer("initial failed text viewer", v, PreviewError)
+	if failed.Size != 1 || !failed.CanRetry {
+		t.Fatalf("initial failed viewer = %+v", failed)
+	}
+	newData := []byte("recovered report body with a new and larger size")
+	fsys.setFile(path, newData)
+	fsys.setOpenError(path, nil)
+	v.Retry()
+	if p := v.Preview.Peek(); p == nil || p.Phase != PreviewLoading {
+		t.Fatalf("viewer right after Retry = %+v, want loading", p)
+	}
+	m := env.waitViewer("text viewer after Stat + Retry", v, PreviewReady)
+	if m.Kind != PreviewText || m.Text != string(newData) || m.Size != int64(len(newData)) || m.Truncated || !v.CanDownload() {
+		t.Fatalf("retried text viewer = %+v, want fresh size and full content", m)
+	}
+	if got := v.Entry().Size; got != int64(len(newData)) {
+		t.Fatalf("refreshed viewer entry size = %d, want %d", got, len(newData))
+	}
+	if got := fsys.statCount(path); got != 1 {
+		t.Fatalf("Retry Stat count = %d, want 1", got)
+	}
+	if got := fsys.openCount(path); got != 2 {
+		t.Fatalf("Retry Open count = %d, want 2 (failed preflight + retry read)", got)
+	}
+}
+
+func TestViewerRetryRefreshesChangedImageSizeAndLimits(t *testing.T) {
+	t.Run("smaller listed size then larger valid image", func(t *testing.T) {
+		home := "/home/alice"
+		mod := time.Date(2026, 10, 13, 8, 0, 0, 0, time.UTC)
+		path := home + "/picture.png"
+		data := testPNG(t, 4, 3)
+		fsys := newFakeFS(home)
+		fsys.setFile(path, data)
+		fsys.setDir(home, fileEntryWithSize(path, 1, mod))
+		fsys.setOpenError(path, remote.Wrap(remote.KindPermission, "open", fs.ErrPermission))
+		env := newTestEnv(t, fsys)
+		env.connectOK()
+		v := env.activateViewer(path)
+		failed := env.waitViewer("failed image before size refresh", v, PreviewError)
+		if failed.Kind != PreviewImage || !failed.CanRetry || failed.Size != 1 {
+			t.Fatalf("initial failed image = %+v", failed)
+		}
+		fsys.setOpenError(path, nil)
+		v.Retry()
+		if p := v.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Kind != PreviewImage {
+			t.Fatalf("image viewer right after Retry = %+v, want loading", p)
+		}
+		m := env.waitViewer("image ready after size refresh", v, PreviewReady)
+		if m.Kind != PreviewImage || m.Image == nil || m.ImageWidth != 4 || m.ImageHeight != 3 || m.Size != int64(len(data)) {
+			t.Fatalf("retried image = %+v, want 4x3 bitmap with size %d", m, len(data))
+		}
+		if got := v.Entry().Size; got != int64(len(data)) {
+			t.Fatalf("refreshed image entry size = %d, want %d", got, len(data))
+		}
+		if fsys.statCount(path) != 1 || fsys.openCount(path) != 2 {
+			t.Fatalf("image Retry calls stat=%d open=%d, want 1/2", fsys.statCount(path), fsys.openCount(path))
+		}
+	})
+
+	t.Run("grow past ImageMaxBytes is rejected before Open", func(t *testing.T) {
+		home := "/home/alice"
+		mod := time.Date(2026, 10, 13, 9, 0, 0, 0, time.UTC)
+		path := home + "/growing.png"
+		data := testPNG(t, 3, 2)
+		fsys := newFakeFS(home)
+		fsys.setFile(path, data)
+		fsys.setDir(home, fileEntryWithSize(path, 1, mod))
+		fsys.setOpenError(path, remote.Wrap(remote.KindPermission, "open", fs.ErrPermission))
+		env := newTestEnv(t, fsys)
+		env.connectOK()
+		v := env.activateViewer(path)
+		env.waitViewer("failed image before oversize Retry", v, PreviewError)
+		fsys.setOpenError(path, nil)
+		fsys.setStat(path, fileEntryWithSize(path, preview.ImageMaxBytes+1, mod))
+		v.Retry()
+		tooLarge := env.waitViewer("oversized image after Stat Retry", v, PreviewError)
+		if tooLarge.Message != "图片文件过大（上限 64 MiB），无法预览。" || tooLarge.CanRetry || tooLarge.Size != preview.ImageMaxBytes+1 {
+			t.Fatalf("oversized retry viewer = %+v", tooLarge)
+		}
+		if got := fsys.openCount(path); got != 1 {
+			t.Fatalf("oversized retry Open count = %d, want 1 (initial failed attempt only)", got)
+		}
+		if got := v.Entry().Size; got != preview.ImageMaxBytes+1 {
+			t.Fatalf("oversized refreshed entry size = %d, want %d", got, preview.ImageMaxBytes+1)
+		}
+
+		fsys.setFile(path, data)
+		fsys.setStat(path, fileEntry(path, data, mod))
+		v.Retry()
+		recovered := env.waitViewer("image recovered after shrinking below limit", v, PreviewReady)
+		if recovered.Kind != PreviewImage || recovered.Image == nil || recovered.Size != int64(len(data)) {
+			t.Fatalf("recovered image = %+v", recovered)
+		}
+		if fsys.statCount(path) != 2 || fsys.openCount(path) != 2 {
+			t.Fatalf("recovered image calls stat=%d open=%d, want 2/2", fsys.statCount(path), fsys.openCount(path))
+		}
+	})
+}
+
+func TestViewerRetryRefreshesChangedVideoSize(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 10, 14, 8, 0, 0, 0, time.UTC)
+	path := home + "/clip.mp4"
+	oldData := []byte("old-video")
+	newData := bytes.Repeat([]byte("V-video-"), 1024)
+	fsys := newFakeFS(home)
+	fsys.setFile(path, oldData)
+	fsys.setDir(home, fileEntry(path, oldData, mod))
+	env := newTestEnv(t, fsys)
+	env.connectOK()
+	v := env.activateViewer(path)
+	first := env.waitViewer("initial video viewer", v, PreviewReady)
+	if first.Kind != PreviewVideo || first.Size != int64(len(oldData)) {
+		t.Fatalf("initial video viewer = %+v", first)
+	}
+	fsys.setFile(path, newData)
+	v.Retry()
+	if p := v.Preview.Peek(); p == nil || p.Phase != PreviewLoading || p.Kind != PreviewVideo || p.Token != "" {
+		t.Fatalf("video viewer right after Retry = %+v, want loading", p)
+	}
+	if status, _ := httpGetOK(t, first.VideoURL); status != 404 {
+		t.Fatalf("old video URL after Retry status=%d, want 404", status)
+	}
+	retried := env.waitViewer("video ready after size refresh", v, PreviewReady)
+	if retried.Kind != PreviewVideo || retried.Size != int64(len(newData)) || retried.Token == "" || retried.Token == first.Token || retried.VideoURL == first.VideoURL {
+		t.Fatalf("retried video viewer = %+v, want fresh token and new size %d", retried, len(newData))
+	}
+	if got := v.Entry().Size; got != int64(len(newData)) {
+		t.Fatalf("refreshed video entry size = %d, want %d", got, len(newData))
+	}
+	if status, body := httpGetOK(t, retried.VideoURL); status != 200 || !bytes.Equal(body, newData) {
+		t.Fatalf("retried video GET = status %d, %d bytes, want 200 and %d bytes", status, len(body), len(newData))
+	}
+	env.pumpUntil("retried video stream reader closed", func() bool { return fsys.allReadersClosed() })
+	if fsys.statCount(path) != 1 {
+		t.Fatalf("video Retry Stat count = %d, want 1", fsys.statCount(path))
+	}
+}
+
+func TestViewerRetryDiscardsStaleOrCanceledStatResult(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 10, 15, 8, 0, 0, 0, time.UTC)
+	path := home + "/stat-race.txt"
+	initialData := []byte("initial")
+	newData := []byte("new content after resize")
+
+	t.Run("superseded Retry", func(t *testing.T) {
+		fsys := newFakeFS(home)
+		fsys.setFile(path, initialData)
+		fsys.setDir(home, fileEntry(path, initialData, mod))
+		env := newTestEnv(t, fsys)
+		env.connectOK()
+		v := env.activateViewer(path)
+		env.waitViewer("initial viewer before stat race", v, PreviewReady)
+		fsys.setFile(path, newData)
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var firstOnce, releaseOnce sync.Once
+		release := func() { closeChannelOnce(releaseFirst, &releaseOnce) }
+		defer release()
+		var stats atomic.Int32
+		fsys.mu.Lock()
+		fsys.statHook = func(ctx context.Context, p string) (remote.Entry, error) {
+			if stats.Add(1) == 1 {
+				firstOnce.Do(func() { close(firstEntered) })
+				<-releaseFirst // ignore cancellation: late stat callback must be rejected by req
+				return fileEntryWithSize(p, 3, mod), nil
+			}
+			return fileEntry(p, newData, mod), nil
+		}
+		fsys.mu.Unlock()
+
+		v.Retry()
+		waitClosed(t, firstEntered, "first retry Stat entered")
+		v.Retry()
+		ready := env.waitViewer("second retry Stat complete", v, PreviewReady)
+		if ready.Kind != PreviewText || ready.Text != string(newData) || ready.Size != int64(len(newData)) {
+			t.Fatalf("second retry viewer = %+v", ready)
+		}
+		opensBefore := fsys.openCount(path)
+		postedBefore := env.sched.postedCount()
+		release()
+		env.waitDrain("late superseded Stat callback", postedBefore+1)
+		after := v.Preview.Peek()
+		if after == nil || after.Phase != PreviewReady || after.Text != string(newData) || after.Size != int64(len(newData)) {
+			t.Fatalf("late superseded Stat polluted viewer: %+v", after)
+		}
+		if fsys.openCount(path) != opensBefore {
+			t.Fatalf("late superseded Stat reopened file: %d -> %d", opensBefore, fsys.openCount(path))
+		}
+		if stats.Load() != 2 {
+			t.Fatalf("Stat calls = %d, want 2", stats.Load())
+		}
+	})
+
+	t.Run("closed viewer", func(t *testing.T) {
+		fsys := newFakeFS(home)
+		fsys.setFile(path, initialData)
+		fsys.setDir(home, fileEntry(path, initialData, mod))
+		env := newTestEnv(t, fsys)
+		env.connectOK()
+		v := env.activateViewer(path)
+		env.waitViewer("initial viewer before closed Stat", v, PreviewReady)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enterOnce, releaseOnce sync.Once
+		releaseFn := func() { closeChannelOnce(release, &releaseOnce) }
+		defer releaseFn()
+		fsys.mu.Lock()
+		fsys.statHook = func(ctx context.Context, p string) (remote.Entry, error) {
+			enterOnce.Do(func() { close(entered) })
+			<-release
+			return fileEntry(p, newData, mod), nil
+		}
+		fsys.mu.Unlock()
+
+		v.Retry()
+		waitClosed(t, entered, "closed viewer retry Stat entered")
+		v.Close()
+		opensBefore := fsys.openCount(path)
+		postedBefore := env.sched.postedCount()
+		releaseFn()
+		env.waitDrain("closed viewer late Stat callback", postedBefore+1)
+		if p := v.Preview.Peek(); p == nil || p.Phase != PreviewLoading {
+			t.Fatalf("closed viewer accepted late Stat result: %+v", p)
+		}
+		if fsys.openCount(path) != opensBefore {
+			t.Fatalf("closed viewer late Stat opened file: %d -> %d", opensBefore, fsys.openCount(path))
+		}
+		if got := env.app.ViewerForPath(path); got != nil {
+			t.Fatalf("closed viewer remains registered: %v", env.app.ViewerForPath(path))
+		}
+	})
+}
+
+type fixedReadAtResult struct {
+	n   int
+	err error
+}
+
+func (r fixedReadAtResult) ReadAt(p []byte, off int64) (int, error) {
+	return r.n, r.err
+}
+
+func TestReadAtFullRejectsInvalidReadCounts(t *testing.T) {
+	cases := []struct {
+		name string
+		n    int
+		err  error
+	}{
+		{"negative count", -1, nil},
+		{"count larger than buffer", 9, nil},
+		{"negative with EOF", -1, io.EOF},
+		{"oversized with EOF", 9, io.EOF},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := make([]byte, 8)
+			err := readAtFull(context.Background(), fixedReadAtResult{n: tc.n, err: tc.err}, buf)
+			if err == nil {
+				t.Fatalf("readAtFull(n=%d, err=%v) succeeded, want invalid-count error", tc.n, tc.err)
+			}
+		})
+	}
+}
+
+func TestRunPreviewTaskRejectsOversizedImageBeforeOpen(t *testing.T) {
+	home := "/home/alice"
+	path := home + "/huge.png"
+	fsys := newFakeFS(home)
+	entry := fileEntryWithSize(path, preview.ImageMaxBytes+1, time.Time{})
+	a := &App{previewRuntime: previewRuntime{previewSlots: make(chan struct{}, previewTaskSlots)}}
+	result, err := a.runPreviewTask(context.Background(), &previewGate{}, 0, fsys, entry, preview.KindImage)
+	if result != nil || !errors.Is(err, preview.ErrImageTooLarge) {
+		t.Fatalf("runPreviewTask oversized image = (%+v, %v), want nil and ErrImageTooLarge", result, err)
+	}
+	if got := fsys.openCount(path); got != 0 {
+		t.Fatalf("oversized image fallback opened remote file %d times", got)
+	}
+}
+
+func TestRequestPreviewRejectsNilSessionFS(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 10, 16, 8, 0, 0, 0, time.UTC)
+	textData := []byte("text")
+	imageData := []byte("image")
+	videoData := []byte("video")
+	fsys := newFakeFS(home)
+	fsys.setFile(home+"/a.txt", textData)
+	fsys.setFile(home+"/a.png", imageData)
+	fsys.setFile(home+"/a.mp4", videoData)
+	fsys.setDir(home,
+		fileEntry(home+"/a.txt", textData, mod),
+		fileEntry(home+"/a.png", imageData, mod),
+		fileEntry(home+"/a.mp4", videoData, mod),
+	)
+	env := newTestEnv(t, fsys)
+	env.connectOK()
+	a := env.app
+	entries := []remote.Entry{
+		fileEntry(home+"/a.txt", textData, mod),
+		fileEntry(home+"/a.png", imageData, mod),
+		fileEntry(home+"/a.mp4", videoData, mod),
+	}
+	a.sessionFS = nil
+	for _, entry := range entries {
+		if v, l := a.requestPreview(entry, true, "", nil, nil); v != nil || l != nil {
+			t.Fatalf("requestPreview(%s) with nil session = (%v,%v), want nil,nil", entry.Path, v, l)
+		}
+		if v := a.OpenViewer(entry); v != nil {
+			t.Fatalf("OpenViewer(%s) with nil session = %v, want nil", entry.Path, v)
+		}
+	}
+	if got := a.OpenPreviewEntries(entries); len(got) != 0 {
+		t.Fatalf("OpenPreviewEntries with nil session = %v, want none", got)
+	}
+	if len(a.Viewers()) != 0 || len(a.previewPending) != 0 || len(a.previewBatches) != 0 {
+		t.Fatalf("nil session created preview state: viewers=%v pending=%d batches=%d", a.Viewers(), len(a.previewPending), len(a.previewBatches))
+	}
+	if a.Notice.Peek() != nil || a.Banner.Peek() != nil {
+		t.Fatalf("nil session preview raised feedback: notice=%#v banner=%#v", a.Notice.Peek(), a.Banner.Peek())
 	}
 }

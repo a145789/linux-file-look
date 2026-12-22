@@ -40,7 +40,7 @@ func TestNormalizeRemotePath(t *testing.T) {
 		})
 	}
 
-	bad := []string{"", "   \t\n", "var/log", ".", "./logs", "~", "~/logs", "C:/Users/me", `\\server\share`}
+	bad := []string{"", "   \t\n", "var/log", ".", "./logs", "~", "~/logs", "C:/Users/me", `\\server\share`, "/srv/a\x00b", "/\x00"}
 	for _, raw := range bad {
 		t.Run("reject "+raw, func(t *testing.T) {
 			got, err := NormalizeRemotePath(raw)

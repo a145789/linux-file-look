@@ -19,6 +19,7 @@ path = "src/main.rs"
 crc32fast = "=1.5.4"
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 libc = "=0.2.191"
+png = "=0.18.1"
 sha2 = "=0.10.9"
 
 [dev-dependencies]

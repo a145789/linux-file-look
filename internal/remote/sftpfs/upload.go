@@ -33,8 +33,9 @@ func (c *Client) MkdirAll(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
-	for _, prefix := range pathPrefixes(abs) {
-		if err := c.ensureDir(ctx, prefix); err != nil {
+	prefixes := pathPrefixes(abs)
+	for i, prefix := range prefixes {
+		if err := c.ensureDir(ctx, prefix, i == len(prefixes)-1); err != nil {
 			return err
 		}
 	}
@@ -61,14 +62,22 @@ func pathPrefixes(abs string) []string {
 	return out
 }
 
-func (c *Client) ensureDir(ctx context.Context, dir string) error {
+func (c *Client) ensureDir(ctx context.Context, dir string, final bool) error {
 	const op = "mkdir"
 	if err := ctx.Err(); err != nil {
 		return ctxError(op, err, nil)
 	}
-	entry, statErr := c.Stat(ctx, dir)
+	// Existing parent directories may legitimately be reached through server
+	// symlinks, but the upload target itself must never merge with a symlink.
+	var entry remote.Entry
+	var statErr error
+	if final {
+		entry, statErr = c.Lstat(ctx, dir)
+	} else {
+		entry, statErr = c.Stat(ctx, dir)
+	}
 	if statErr == nil {
-		if entry.IsDir {
+		if entry.IsDir && !(final && entry.IsSymlink) {
 			return nil
 		}
 		return remote.Wrap(remote.KindOther, op, fmt.Errorf("%s 已存在且不是目录", dir))
@@ -82,7 +91,13 @@ func (c *Client) ensureDir(ctx context.Context, dir string) error {
 	if err != nil {
 		// A concurrent creation or a server that reports an existing entry
 		// as a generic failure: accept only if the path is a directory now.
-		if e, statErr := c.Stat(ctx, dir); statErr == nil && e.IsDir {
+		var e remote.Entry
+		if final {
+			e, statErr = c.Lstat(ctx, dir)
+		} else {
+			e, statErr = c.Stat(ctx, dir)
+		}
+		if statErr == nil && e.IsDir && !(final && e.IsSymlink) {
 			return nil
 		}
 		return err
@@ -114,7 +129,7 @@ func (c *Client) Create(ctx context.Context, p string) (remote.Writer, error) {
 		}
 		return nil, ctxError(op, ctxErr, nil)
 	}
-	w := newFileWriter(ctx, file, c)
+	w := newFileWriter(ctx, file)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		_ = w.Close()
 		return nil, ctxError(op, ctxErr, nil)
@@ -122,8 +137,9 @@ func (c *Client) Create(ctx context.Context, p string) (remote.Writer, error) {
 	return w, nil
 }
 
-// Remove removes a regular file at p. It is used for the temporary upload
-// file and for replacing an existing target after explicit confirmation.
+// Remove removes a regular file or symlink entry at p (never a directory).
+// Uploads use it to clean temporary/backup names and, after explicit
+// confirmation, to clear a non-directory conflict blocking a directory.
 func (c *Client) Remove(ctx context.Context, p string) error {
 	ctx = normalizeContext(ctx)
 	const op = "remove"
@@ -138,6 +154,35 @@ func (c *Client) Remove(ctx context.Context, p string) error {
 		return struct{}{}, c.sftp.Remove(abs)
 	}, nil)
 	return err
+}
+
+// Lstat returns metadata for p without following a final symlink. Upload
+// preflight uses it so dangling links and links to directories are surfaced
+// as conflicts instead of being mistaken for absent paths or mergeable dirs.
+func (c *Client) Lstat(ctx context.Context, p string) (remote.Entry, error) {
+	ctx = normalizeContext(ctx)
+	const op = "lstat"
+	if err := c.precheck(ctx, op); err != nil {
+		return remote.Entry{}, err
+	}
+	abs, err := c.resolveInput(ctx, p)
+	if err != nil {
+		return remote.Entry{}, err
+	}
+	fi, err := callWithContext(ctx, c, op, func() (os.FileInfo, error) {
+		return c.sftp.Lstat(abs)
+	}, nil)
+	if err != nil {
+		return remote.Entry{}, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return remote.Entry{}, ctxError(op, ctxErr, nil)
+	}
+	name := path.Base(abs)
+	if abs == "/" {
+		name = "/"
+	}
+	return entryFromInfo(abs, name, fi), nil
 }
 
 // Rename renames oldPath to newPath. It prefers the POSIX rename extension
@@ -159,7 +204,7 @@ func (c *Client) Rename(ctx context.Context, oldPath, newPath string) error {
 	}
 	_, err = callWithContext(ctx, c, op, func() (struct{}, error) {
 		if rerr := c.sftp.PosixRename(oldAbs, newAbs); rerr != nil {
-			if errors.Is(rerr, sftp.ErrSSHFxOpUnsupported) {
+			if isOpUnsupported(rerr) {
 				return struct{}{}, c.sftp.Rename(oldAbs, newAbs)
 			}
 			return struct{}{}, rerr
@@ -167,6 +212,75 @@ func (c *Client) Rename(ctx context.Context, oldPath, newPath string) error {
 		return struct{}{}, nil
 	}, nil)
 	return err
+}
+
+// RenameNoReplace uses the standard SFTP rename, which must refuse an
+// existing destination. Uploads that were not explicitly confirmed for
+// overwrite use this operation so a file appearing after preflight cannot be
+// silently replaced.
+func (c *Client) RenameNoReplace(ctx context.Context, oldPath, newPath string) error {
+	ctx = normalizeContext(ctx)
+	const op = "rename"
+	if err := c.precheck(ctx, op); err != nil {
+		return err
+	}
+	oldAbs, err := c.resolveInput(ctx, oldPath)
+	if err != nil {
+		return err
+	}
+	newAbs, err := c.resolveInput(ctx, newPath)
+	if err != nil {
+		return err
+	}
+	_, err = callWithContext(ctx, c, op, func() (struct{}, error) {
+		return struct{}{}, c.sftp.Rename(oldAbs, newAbs)
+	}, nil)
+	return err
+}
+
+// Replace atomically replaces newPath with oldPath using posix-rename. It
+// never deletes or moves the original target as a fallback. When the server
+// does not advertise or rejects the extension, the returned error matches
+// remote.ErrReplaceUnsupported and both paths remain untouched.
+func (c *Client) Replace(ctx context.Context, oldPath, newPath string) error {
+	ctx = normalizeContext(ctx)
+	const op = "replace"
+	if err := c.precheck(ctx, op); err != nil {
+		return err
+	}
+	oldAbs, err := c.resolveInput(ctx, oldPath)
+	if err != nil {
+		return err
+	}
+	newAbs, err := c.resolveInput(ctx, newPath)
+	if err != nil {
+		return err
+	}
+	if _, ok := c.sftp.HasExtension("posix-rename@openssh.com"); !ok {
+		if err := ctx.Err(); err != nil {
+			return ctxError(op, err, nil)
+		}
+		return remote.Wrap(remote.KindOther, op, remote.ErrReplaceUnsupported)
+	}
+	_, err = callWithContext(ctx, c, op, func() (struct{}, error) {
+		rerr := c.sftp.PosixRename(oldAbs, newAbs)
+		if isOpUnsupported(rerr) {
+			return struct{}{}, remote.ErrReplaceUnsupported
+		}
+		return struct{}{}, rerr
+	}, nil)
+	return err
+}
+
+func isOpUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
+		return true
+	}
+	var status *sftp.StatusError
+	return errors.As(err, &status) && status.FxCode() == sftp.ErrSSHFxOpUnsupported
 }
 
 type writeResult struct {
@@ -181,7 +295,6 @@ type writeResult struct {
 type fileWriter struct {
 	ctx      context.Context
 	file     *sftp.File
-	client   *Client
 	stop     func() bool
 	stopOnce sync.Once
 
@@ -191,14 +304,15 @@ type fileWriter struct {
 	active       int
 	closeErr     error
 	closeSignal  chan struct{}
+	closeDone    chan struct{}
 }
 
-func newFileWriter(ctx context.Context, file *sftp.File, client *Client) *fileWriter {
+func newFileWriter(ctx context.Context, file *sftp.File) *fileWriter {
 	w := &fileWriter{
 		ctx:         ctx,
 		file:        file,
-		client:      client,
 		closeSignal: make(chan struct{}),
+		closeDone:   make(chan struct{}),
 	}
 	w.stop = context.AfterFunc(ctx, w.initiateClose)
 	return w
@@ -215,38 +329,31 @@ func (w *fileWriter) initiateClose() {
 	w.closing = true
 	close(w.closeSignal)
 	w.mu.Unlock()
-	_ = w.startFileClose(false)
+	w.startFileClose()
 }
 
 // startFileClose starts the single underlying sftp.File.Close once the
-// writer is closing and no Write is active. With syncClose it runs on the
-// calling goroutine and returns the close error (normal completion); without
-// it the close runs in the background (cancellation).
-func (w *fileWriter) startFileClose(syncClose bool) error {
+// writer is closing and no Write is active. The result is classified and
+// published through closeDone for every caller of Close.
+func (w *fileWriter) startFileClose() {
 	w.mu.Lock()
 	if !w.closing || w.closeStarted || w.active > 0 {
 		w.mu.Unlock()
-		return nil
+		return
 	}
 	w.closeStarted = true
 	file := w.file
 	w.mu.Unlock()
-	finish := func(err error) error {
-		w.mu.Lock()
-		if err != nil && (w.ctx.Err() != nil || w.client == nil || w.client.closed.Load() || isConnLost(err)) {
-			// The handle was closed to honor cancellation or transport loss;
-			// the local handle is released even if CLOSE could not be sent.
-			err = nil
+	go func() {
+		err := file.Close()
+		if err != nil {
+			err = classifySessionError("close", err)
 		}
+		w.mu.Lock()
 		w.closeErr = err
+		close(w.closeDone)
 		w.mu.Unlock()
-		return err
-	}
-	if syncClose {
-		return finish(file.Close())
-	}
-	go func() { _ = finish(file.Close()) }()
-	return nil
+	}()
 }
 
 func (w *fileWriter) isClosing() bool {
@@ -256,10 +363,11 @@ func (w *fileWriter) isClosing() bool {
 }
 
 // Close flushes and releases the writer's SFTP handle. It is idempotent and
-// safe for concurrent use. On the normal path (no Write in flight) the CLOSE
-// request is awaited and its error returned; when a canceled write is still
-// unwinding, Close returns promptly and the handle is released in the
-// background.
+// safe for concurrent use. When ctx is live it waits for the actual CLOSE
+// result (including a classified transport failure), even if another caller
+// or cancellation initiated the same close. Once ctx is canceled it returns
+// promptly with a canceled classification while the single in-flight close
+// finishes in the background; the shared Client is never closed here.
 func (w *fileWriter) Close() error {
 	if w == nil {
 		return nil
@@ -274,10 +382,31 @@ func (w *fileWriter) Close() error {
 		w.closing = true
 		close(w.closeSignal)
 	}
+	done := w.closeDone
 	w.mu.Unlock()
-	if err := w.startFileClose(true); err != nil {
-		return err
+	w.startFileClose()
+	select {
+	case <-done:
+		return w.closedError()
+	default:
 	}
+	if err := w.ctx.Err(); err != nil {
+		return ctxError("close", err, nil)
+	}
+	select {
+	case <-done:
+		return w.closedError()
+	case <-w.ctx.Done():
+		select {
+		case <-done:
+			return w.closedError()
+		default:
+			return ctxError("close", w.ctx.Err(), nil)
+		}
+	}
+}
+
+func (w *fileWriter) closedError() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.closeErr
@@ -312,7 +441,7 @@ func (w *fileWriter) Write(p []byte) (int, error) {
 		w.mu.Lock()
 		w.active--
 		w.mu.Unlock()
-		_ = w.startFileClose(false)
+		w.startFileClose()
 		if w.ctx.Err() != nil || w.isClosing() {
 			return
 		}
@@ -359,7 +488,7 @@ func errWriterClosed(op string) error {
 
 // Compile-time check that fileWriter satisfies io.Writer and io.Closer.
 var (
-	_ io.Writer    = (*fileWriter)(nil)
-	_ io.Closer    = (*fileWriter)(nil)
+	_ io.Writer     = (*fileWriter)(nil)
+	_ io.Closer     = (*fileWriter)(nil)
 	_ remote.Writer = (*fileWriter)(nil)
 )

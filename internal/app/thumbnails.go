@@ -8,9 +8,11 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"path"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -141,7 +143,9 @@ func (a *App) initThumbnails() {
 	a.thumbJobs = make(map[thumbCacheKey]*thumbJob)
 	a.thumbCache = make(map[thumbCacheKey]*thumbCached)
 	a.thumbFailed = make(map[thumbCacheKey]uint64)
-	a.thumbSettings = thumbhelper.DefaultSettings()
+	if a.thumbSettings == (thumbhelper.Settings{}) {
+		a.thumbSettings = thumbhelper.DefaultSettings()
+	}
 	if a.thumbProvider != nil {
 		a.thumbStatus.Supported = a.thumbProvider.Available()
 		a.thumbStatus.BuildID = a.thumbProvider.BuildID()
@@ -180,9 +184,12 @@ func (a *App) bumpThumbnailRevision() {
 // The table's virtualization calls this only while a row's first cell is
 // mounted, so only currently visible rows become eligible for requests.
 func (a *App) ThumbnailRowVisible(tab *BrowserTab, entry remote.Entry) uint64 {
+	if a == nil {
+		return 0
+	}
 	a.thumbNextView++
 	token := a.thumbNextView
-	if a == nil || a.closed || tab == nil || tab.closed || !IsThumbnailEntry(entry) {
+	if a.closed || tab == nil || tab.closed || !IsThumbnailEntry(entry) {
 		return token
 	}
 	if a.thumbVisible == nil {
@@ -294,12 +301,6 @@ func (a *App) retireThumbJob(job *thumbJob) {
 	if job.cancel != nil {
 		job.cancel()
 	}
-	if job.running {
-		job.running = false
-		if a.thumbRunning > 0 {
-			a.thumbRunning--
-		}
-	}
 	if a.thumbJobs[job.key] == job {
 		delete(a.thumbJobs, job.key)
 	}
@@ -370,47 +371,80 @@ func max64(v, floor int64) int64 {
 // checked before decoding so a misbehaving helper cannot allocate a full-size
 // image in the client.
 func decodeThumbnail(res thumbhelper.Result) (*ui.Bitmap, int, int, error) {
+	return decodeThumbnailWith(res, image.DecodeConfig, image.Decode)
+}
+
+func decodeThumbnailWith(
+	res thumbhelper.Result,
+	decodeConfig func(io.Reader) (image.Config, string, error),
+	decode func(io.Reader) (image.Image, string, error),
+) (bmp *ui.Bitmap, width, height int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			bmp, width, height = nil, 0, 0
+			err = fmt.Errorf("thumbnail decode panic: %v", r)
+		}
+	}()
+	if res.Format != thumbhelper.FormatJPEG && res.Format != thumbhelper.FormatPNG {
+		return nil, 0, 0, fmt.Errorf("unknown thumbnail format %d", res.Format)
+	}
 	if len(res.Data) == 0 || len(res.Data) > thumbhelper.MaxThumbnailBytes {
 		return nil, 0, 0, errors.New("thumbnail bytes outside limit")
 	}
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(res.Data))
+	cfg, format, err := decodeConfig(bytes.NewReader(res.Data))
 	if err != nil {
 		return nil, 0, 0, err
+	}
+	wantFormat := "jpeg"
+	if res.Format == thumbhelper.FormatPNG {
+		wantFormat = "png"
 	}
 	if format != "jpeg" && format != "png" {
 		return nil, 0, 0, fmt.Errorf("unexpected thumbnail format %q", format)
 	}
-	if res.Format == thumbhelper.FormatJPEG && format != "jpeg" || res.Format == thumbhelper.FormatPNG && format != "png" {
+	if format != wantFormat {
 		return nil, 0, 0, errors.New("thumbnail encoding does not match reported format")
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 256 || cfg.Height > 256 || cfg.Width*cfg.Height > 256*256 {
 		return nil, 0, 0, errors.New("thumbnail dimensions outside small-image bound")
 	}
-	img, _, err := image.Decode(bytes.NewReader(res.Data))
+	img, decodedFormat, err := decode(bytes.NewReader(res.Data))
 	if err != nil {
 		return nil, 0, 0, err
+	}
+	if img == nil {
+		return nil, 0, 0, errors.New("thumbnail decoder returned no image")
+	}
+	if decodedFormat != wantFormat {
+		return nil, 0, 0, fmt.Errorf("decoded thumbnail format %q does not match reported format", decodedFormat)
+	}
+	bounds := img.Bounds()
+	if bounds.Dx() <= 0 || bounds.Dy() <= 0 || bounds.Dx() > 256 || bounds.Dy() > 256 ||
+		bounds.Dx()*bounds.Dy() > 256*256 || bounds.Dx() != cfg.Width || bounds.Dy() != cfg.Height {
+		return nil, 0, 0, errors.New("decoded thumbnail bounds outside small-image bound")
 	}
 	return ui.NewBitmap(img), cfg.Width, cfg.Height, nil
 }
 
 func (a *App) finishThumbJob(gen, epoch uint64, job *thumbJob, res thumbhelper.Result, err error, bmp *ui.Bitmap, width, height int, decodeErr error) {
-	if job == nil || job.retired {
+	if job == nil {
 		return
 	}
+	retired := job.retired
 	job.retired = true
 	if job.cancel != nil {
 		job.cancel()
 	}
-	if a.thumbJobs[job.key] == job {
-		delete(a.thumbJobs, job.key)
-	}
 	if job.running {
 		job.running = false
-		if a.thumbRunning > 0 {
+		if epoch == a.thumbEpoch && a.thumbRunning > 0 {
 			a.thumbRunning--
 		}
 	}
-	if a.closed || gen != a.gen || epoch != a.thumbEpoch || !a.thumbActive || a.Phase.Peek() != PhaseConnected {
+	if a.thumbJobs[job.key] == job {
+		delete(a.thumbJobs, job.key)
+	}
+	if retired || a.closed || gen != a.gen || epoch != a.thumbEpoch || !a.thumbActive || a.Phase.Peek() != PhaseConnected {
 		a.scheduleThumbnails()
 		return
 	}
@@ -429,6 +463,11 @@ func (a *App) finishThumbJob(gen, epoch uint64, job *thumbJob, res thumbhelper.R
 		return
 	}
 	if res.Status != thumbhelper.StatusOK {
+		if res.Status == thumbhelper.StatusBusy || res.Status == thumbhelper.StatusCanceled {
+			a.logf("thumbnail temporarily unavailable path=%q status=%s", job.req.Path, res.Status)
+			a.scheduleThumbnails()
+			return
+		}
 		a.markThumbFailed(job.key)
 		a.logf("thumbnail unavailable path=%q status=%s", job.req.Path, res.Status)
 		a.scheduleThumbnails()
@@ -451,8 +490,14 @@ func (a *App) storeThumbnail(key thumbCacheKey, bmp *ui.Bitmap, width, height in
 		bytes = 1
 	}
 	a.thumbUseSeq++
+	if old := a.thumbCache[key]; old != nil {
+		a.thumbCacheBytes -= old.bytes
+	}
 	a.thumbCache[key] = &thumbCached{bitmap: bmp, width: width, height: height, bytes: bytes, lastUsed: a.thumbUseSeq}
 	a.thumbCacheBytes += bytes
+	if a.thumbCacheBytes < 0 {
+		a.thumbCacheBytes = 0
+	}
 	a.evictThumbnailCache()
 }
 
@@ -596,19 +641,50 @@ func (a *App) startThumbnailHelper(gen uint64) {
 	go func() {
 		defer a.background.Done()
 		sess, err := a.thumbProvider.Start(ctx, cfg)
+		if ctx.Err() != nil {
+			if sess != nil {
+				_ = sess.Close()
+			}
+			return
+		}
+		if err == nil && sess == nil {
+			err = errors.New("thumbnail provider returned no session")
+		}
+		if err != nil && sess != nil {
+			_ = sess.Close()
+			sess = nil
+		}
+		var claimed atomic.Bool
+		var handled chan struct{}
+		if sess != nil {
+			handled = make(chan struct{})
+		}
 		a.dispatch(func() {
+			cbSess := sess
+			if cbSess != nil {
+				if claimed.CompareAndSwap(false, true) {
+					close(handled)
+				} else {
+					cbSess = nil
+				}
+			}
 			if a.closed || gen != a.gen || epoch != a.thumbEpoch || a.Phase.Peek() != PhaseConnected || !a.thumbStarting {
-				if sess != nil {
-					a.background.Add(1)
-					go func() {
-						defer a.background.Done()
-						_ = sess.Close()
-					}()
+				if cbSess != nil {
+					if a.closed {
+						_ = cbSess.Close()
+					} else {
+						go func() {
+							_ = cbSess.Close()
+						}()
+					}
 				}
 				return
 			}
 			a.thumbStarting = false
-			if err != nil {
+			if err != nil || cbSess == nil {
+				if err == nil {
+					err = errors.New("thumbnail helper session is no longer available")
+				}
 				a.logf("thumbnail helper unavailable: %v", err)
 				a.setThumbStatus(func(st *ThumbnailStatus) {
 					st.Active = false
@@ -618,10 +694,10 @@ func (a *App) startThumbnailHelper(gen uint64) {
 				a.Notify(NoticeWarning, "缩略图助手不可用，已恢复文件图标。", "")
 				return
 			}
-			a.thumbSession = sess
+			a.thumbSession = cbSess
 			a.thumbActive = true
-			remoteVersion := sess.RemoteVersion()
-			remoteBuildID := sess.RemoteBuildID()
+			remoteVersion := cbSess.RemoteVersion()
+			remoteBuildID := cbSess.RemoteBuildID()
 			if remoteVersion == "" {
 				remoteVersion = a.thumbProvider.Version()
 			}
@@ -639,6 +715,15 @@ func (a *App) startThumbnailHelper(gen uint64) {
 			a.scheduleThumbnails()
 			a.RefreshThumbnailCache()
 		})
+		if sess != nil {
+			select {
+			case <-handled:
+			case <-ctx.Done():
+				if claimed.CompareAndSwap(false, true) {
+					_ = sess.Close()
+				}
+			}
+		}
 	}()
 }
 
@@ -831,13 +916,13 @@ func (a *App) RefreshThumbnailCache() {
 	}
 	epoch := a.thumbEpoch
 	gen := a.gen
+	parent := a.connCtx
+	if parent == nil {
+		parent = context.Background()
+	}
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		parent := a.connCtx
-		if parent == nil {
-			parent = context.Background()
-		}
 		ctx, cancel := context.WithTimeout(parent, thumbnailStatsTimeout)
 		defer cancel()
 		stats, err := sess.CacheStats(ctx)
@@ -873,13 +958,13 @@ func (a *App) ClearThumbnailCache() {
 	}
 	epoch := a.thumbEpoch
 	gen := a.gen
+	parent := a.connCtx
+	if parent == nil {
+		parent = context.Background()
+	}
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		parent := a.connCtx
-		if parent == nil {
-			parent = context.Background()
-		}
 		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 		defer cancel()
 		res, err := sess.ClearCache(ctx)

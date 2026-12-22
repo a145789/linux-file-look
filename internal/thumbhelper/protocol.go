@@ -534,7 +534,7 @@ type CacheStats struct {
 	Safe      bool
 }
 
-// EncodeCacheStats encodes the complete 68-byte stats payload described in
+// EncodeCacheStats encodes the complete 72-byte stats payload described in
 // the protocol document (eight u64 counters plus flags and reserved bytes).
 func EncodeCacheStats(p CacheStats) []byte {
 	b := make([]byte, 72)

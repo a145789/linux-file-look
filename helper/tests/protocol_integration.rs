@@ -368,39 +368,65 @@ fn credit_gates_full_payload_multipart_cache_hit_and_clear() {
     // Initial credit is zero: a request must not produce ThumbData yet.
     helper.send_thumb(1, &image_path, 128, None, None);
     helper.expect_quiet(QUIET);
+    let mut outstanding_credit: u64 = 0;
 
-    // Credit smaller than the first complete payload cannot emit a partial frame.
+    // A small credit window is honored by clipping the chunk to the remaining
+    // credit instead of waiting forever for a maximal 65516-byte frame.
     helper.grant_credit(1000);
-    helper.expect_quiet(QUIET);
-
-    // Bring credit to exactly 48 + 65468 bytes (the first maximal chunk).
-    let first_payload_len = 48u32 + 65468u32;
-    helper.grant_credit(first_payload_len - 1000);
+    outstanding_credit += 1000;
     let first = helper.expect_frame(WAIT);
+    outstanding_credit -= first.payload.len() as u64;
     assert_eq!(first.typ, FrameType::ThumbData);
     assert_eq!((first.request_id, first.seq), (1, 0));
-    assert_eq!(first.payload.len(), first_payload_len as usize);
+    assert_eq!(first.payload.len(), 1000);
     let (info0, chunk0) = parse_thumb_data(&first.payload).unwrap();
     assert_eq!(info0.status, Status::Ok);
     assert_eq!(info0.format, ThumbFormat::Png);
     assert_eq!((info0.width, info0.height), (128, 128));
     assert_eq!(info0.flags & THUMB_FLAG_CACHE_HIT, 0);
     assert_eq!(info0.offset, 0);
-    assert_eq!(chunk0.len(), 65468);
+    assert_eq!(chunk0.len(), 1000 - 48);
     assert!(
         info0.total_len as usize > chunk0.len(),
         "fixture must require multiple chunks, total={}",
         info0.total_len
     );
 
-    // The full first payload consumed all credit; the remainder waits.
+    // The clipped payload consumed all credit; the remainder waits.
     helper.expect_quiet(QUIET);
-    helper.grant_credit(MAX_CREDIT);
+    let first_payload_len = 48u32 + 65468u32;
+    helper.grant_credit(first_payload_len);
+    outstanding_credit += u64::from(first_payload_len);
 
     let mut assembled = chunk0.to_vec();
     let mut expected_seq = 1u32;
+    let remaining = info0.total_len as usize - assembled.len();
+    let second_payload_len = remaining.min(65468) + 48;
+    let second = helper.expect_frame(WAIT);
+    outstanding_credit -= second.payload.len() as u64;
+    assert_eq!(second.typ, FrameType::ThumbData);
+    assert_eq!((second.request_id, second.seq), (1, expected_seq));
+    assert_eq!(second.payload.len(), second_payload_len);
+    let (info_second, chunk_second) = parse_thumb_data(&second.payload).unwrap();
+    assert_eq!(info_second.offset as usize, assembled.len());
+    assert_eq!(info_second.total_len, info0.total_len);
+    assert_eq!(info_second.sha256, info0.sha256);
+    assert_eq!(info_second.flags, info0.flags);
+    assert!(!chunk_second.is_empty());
+    assembled.extend_from_slice(chunk_second);
+    expected_seq += 1;
+    if assembled.len() < info0.total_len as usize {
+        helper.expect_quiet(QUIET);
+        let top_up = u64::from(MAX_CREDIT) - outstanding_credit;
+        if top_up > 0 {
+            helper.grant_credit(top_up as u32);
+            outstanding_credit += top_up;
+        }
+    }
+
     while assembled.len() < info0.total_len as usize {
         let frame = helper.expect_frame(WAIT);
+        outstanding_credit -= frame.payload.len() as u64;
         assert_eq!(frame.typ, FrameType::ThumbData);
         assert_eq!((frame.request_id, frame.seq), (1, expected_seq));
         let (info, chunk) = parse_thumb_data(&frame.payload).unwrap();
@@ -411,7 +437,10 @@ fn credit_gates_full_payload_multipart_cache_hit_and_clear() {
         assert!(!chunk.is_empty());
         assembled.extend_from_slice(chunk);
         expected_seq += 1;
-        assert!(expected_seq <= 3);
+        assert!(expected_seq <= 4);
+    }
+    if outstanding_credit < u64::from(MAX_CREDIT) {
+        helper.grant_credit((u64::from(MAX_CREDIT) - outstanding_credit) as u32);
     }
     assert_eq!(assembled.len(), info0.total_len as usize);
     assert_eq!(sha256(&assembled), info0.sha256);
@@ -760,6 +789,126 @@ fn clean_eof_exits_zero_and_bad_arguments_exit_nonzero() {
     }
 }
 
+#[test]
+fn small_credit_window_streams_chunks_without_deadlock() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let image_path = temp.path().join("noise-alpha.png");
+    png_transparent_noise_128(&image_path);
+    let mut helper = Helper::spawn(&cache);
+    let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
+    assert!(ack.cache_enabled && ack.cache_safe);
+    helper.send_thumb(1, &image_path, 128, None, None);
+    helper.grant_credit(4096);
+
+    let mut assembled = Vec::new();
+    let mut expected_seq = 0u32;
+    let mut first_info: Option<ThumbDataInfo> = None;
+    loop {
+        let frame = helper.expect_frame(WAIT);
+        assert_eq!(frame.typ, FrameType::ThumbData);
+        assert_eq!(frame.request_id, 1);
+        assert_eq!(frame.seq, expected_seq);
+        assert!(
+            frame.payload.len() <= 4096,
+            "frame payload {} exceeds granted window",
+            frame.payload.len()
+        );
+        let (info, chunk) = parse_thumb_data(&frame.payload).unwrap();
+        assert_eq!(info.status, Status::Ok);
+        assert_eq!(info.offset as usize, assembled.len());
+        assert!(!chunk.is_empty());
+        if let Some(previous) = first_info {
+            assert_eq!(info.total_len, previous.total_len);
+            assert_eq!(info.sha256, previous.sha256);
+            assert_eq!(info.format, previous.format);
+        } else {
+            assert_eq!(info.offset, 0);
+            assert_eq!(info.format, ThumbFormat::Png);
+            assert!(info.total_len as usize > 4096);
+            first_info = Some(info);
+        }
+        assembled.extend_from_slice(chunk);
+        expected_seq += 1;
+        if assembled.len() == info.total_len as usize {
+            break;
+        }
+        // Replenish exactly the consumed payload bytes, as the Go client does.
+        helper.grant_credit(frame.payload.len() as u32);
+        assert!(expected_seq < 64, "too many chunks for 4 KiB window");
+    }
+    let info = first_info.unwrap();
+    assert_eq!(sha256(&assembled), info.sha256);
+    let decoded = image::load_from_memory_with_format(&assembled, image::ImageFormat::Png)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!((decoded.width(), decoded.height()), (128, 128));
+    assert!(decoded.pixels().any(|p| p[3] < 255));
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+#[test]
+fn zero_cache_ttl_disables_persistent_cache() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let image_path = temp.path().join("tiny.png");
+    png_rgb(&image_path, 32, 32);
+    let mut helper = Helper::spawn(&cache);
+    let mut settings = hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024);
+    settings.cache_ttl_secs = 0;
+    let ack = helper.handshake(settings);
+    assert!(!ack.cache_enabled);
+    assert!(!ack.cache_safe);
+    helper.grant_credit(MAX_CREDIT);
+    helper.send_thumb(1, &image_path, 128, None, None);
+    let (first, first_data) = helper.recv_thumb_all(1);
+    assert_eq!(first.status, Status::Ok);
+    assert_eq!(first.flags & THUMB_FLAG_CACHE_HIT, 0);
+    helper.send_thumb(2, &image_path, 128, None, None);
+    let (second, second_data) = helper.recv_thumb_all(2);
+    assert_eq!(second.status, Status::Ok);
+    assert_eq!(second.flags & THUMB_FLAG_CACHE_HIT, 0);
+    assert_eq!(first_data, second_data);
+    helper.send_frame(FrameType::CacheQuery, 50, 0, &[]);
+    let stats = parse_cache_stats(&helper.expect_frame(WAIT).payload).unwrap();
+    assert!(!stats.enabled && !stats.safe);
+    assert_eq!(stats.entries, 0);
+    assert_eq!(stats.writes, 0);
+    assert!(
+        !cache.join("linux-file-look").exists(),
+        "ttl=0 must not create or touch the persistent cache directory"
+    );
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+#[test]
+fn hello_max_side_bounds_thumbnail_requests() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let image_path = temp.path().join("tiny.png");
+    png_rgb(&image_path, 16, 16);
+    let mut helper = Helper::spawn(&cache);
+    let mut settings = hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024);
+    settings.max_side = 96;
+    let ack = helper.handshake(settings);
+    assert!(ack.cache_enabled);
+    helper.grant_credit(MAX_CREDIT);
+    helper.send_thumb(1, &image_path, 128, None, None);
+    assert_eq!(
+        helper.recv_error_status(1).0.status,
+        Status::InvalidRequest
+    );
+    helper.send_thumb(2, &image_path, 96, None, None);
+    let (ok, data) = helper.recv_thumb_all(2);
+    assert_eq!(ok.status, Status::Ok);
+    assert_eq!((ok.width, ok.height), (16, 16));
+    assert_eq!(sha256(&data), ok.sha256);
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
 #[cfg(unix)]
 #[test]
 fn session_install_is_removed_only_after_clean_exit() {
@@ -816,4 +965,43 @@ fn session_install_is_removed_only_after_clean_exit() {
     assert!(child.wait().unwrap().success());
     assert!(!installed.exists());
     assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
+
+    // Protocol errors (non-zero exit) also self-clean the exact install.
+    let session = temp.path().join("s-badf00d");
+    std::fs::create_dir(&session).unwrap();
+    let installed = session.join("lfl-thumb-helper");
+    std::fs::copy(BIN, &installed).unwrap();
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = Command::new(&installed)
+        .arg("--stdio")
+        .env("XDG_CACHE_HOME", temp.path().join("cache"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"NOT-A-VALID-HEADER!!").unwrap();
+    }
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "malformed frame must exit non-zero");
+    assert!(
+        !installed.exists(),
+        "non-argument error exits must also unlink the session install"
+    );
+    assert!(!session.exists());
+
+    // Argument errors must leave the installed binary alone.
+    let session = temp.path().join("s-a1150000");
+    std::fs::create_dir(&session).unwrap();
+    let installed = session.join("lfl-thumb-helper");
+    std::fs::copy(BIN, &installed).unwrap();
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(&installed).arg("--help").output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        installed.exists(),
+        "argument errors must not self-clean the installed binary"
+    );
 }

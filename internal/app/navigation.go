@@ -117,8 +117,14 @@ func (a *App) ActivateEntry(entry remote.Entry) {
 // navigation clears the forward stack; the previous target stays in the back
 // stack even when the new directory fails to load.
 func (t *BrowserTab) NavigateTo(target string) {
+	if t == nil || t.closed {
+		return
+	}
 	a := t.app
-	if a.closed || t.closed || a.Phase.Peek() != PhaseConnected {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected {
+		return
+	}
+	if strings.IndexByte(target, 0) >= 0 {
 		return
 	}
 	cleaned := path.Clean(target)
@@ -141,8 +147,11 @@ func (t *BrowserTab) NavigateTo(target string) {
 
 // OpenAddress validates and submits text from the editable address bar.
 func (t *BrowserTab) OpenAddress(raw string) error {
+	if t == nil || t.closed {
+		return errors.New("标签页已关闭")
+	}
 	a := t.app
-	if a.closed || a.Phase.Peek() != PhaseConnected {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected {
 		return errors.New("当前未连接")
 	}
 	target, err := NormalizeRemotePath(raw)
@@ -155,8 +164,11 @@ func (t *BrowserTab) OpenAddress(raw string) error {
 
 // Back returns to the previous entry in this tab's history.
 func (t *BrowserTab) Back() {
+	if t == nil || t.closed {
+		return
+	}
 	a := t.app
-	if a.closed || a.Phase.Peek() != PhaseConnected || len(t.back) == 0 {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected || len(t.back) == 0 {
 		return
 	}
 	prev := t.back[len(t.back)-1]
@@ -169,8 +181,11 @@ func (t *BrowserTab) Back() {
 
 // Forward moves to the next entry in this tab's forward history.
 func (t *BrowserTab) Forward() {
+	if t == nil || t.closed {
+		return
+	}
 	a := t.app
-	if a.closed || a.Phase.Peek() != PhaseConnected || len(t.forward) == 0 {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected || len(t.forward) == 0 {
 		return
 	}
 	next := t.forward[len(t.forward)-1]
@@ -183,8 +198,11 @@ func (t *BrowserTab) Forward() {
 
 // Up navigates to the parent directory. At "/" it does nothing.
 func (t *BrowserTab) Up() {
+	if t == nil || t.closed {
+		return
+	}
 	a := t.app
-	if a.closed || a.Phase.Peek() != PhaseConnected {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected {
 		return
 	}
 	current := t.CurrentPath.Peek()
@@ -196,8 +214,11 @@ func (t *BrowserTab) Up() {
 
 // Refresh reloads this tab's current directory in place, keeping history.
 func (t *BrowserTab) Refresh() {
+	if t == nil || t.closed {
+		return
+	}
 	a := t.app
-	if a.closed || a.Phase.Peek() != PhaseConnected {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected {
 		return
 	}
 	current := t.CurrentPath.Peek()
@@ -209,8 +230,11 @@ func (t *BrowserTab) Refresh() {
 
 // GoHome navigates this tab to the remote home directory.
 func (t *BrowserTab) GoHome() {
+	if t == nil || t.closed {
+		return
+	}
 	a := t.app
-	if a.closed || a.Phase.Peek() != PhaseConnected {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected {
 		return
 	}
 	home := a.HomePath.Peek()
@@ -222,8 +246,11 @@ func (t *BrowserTab) GoHome() {
 
 // GoRoot navigates this tab to the remote root.
 func (t *BrowserTab) GoRoot() {
+	if t == nil || t.closed {
+		return
+	}
 	a := t.app
-	if a.closed || a.Phase.Peek() != PhaseConnected {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected {
 		return
 	}
 	t.NavigateTo("/")

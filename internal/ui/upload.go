@@ -106,7 +106,7 @@ func (u *uploadUI) dialog(panel mgo.Element) {
 						shown = shown[:6]
 					}
 					for _, c := range shown {
-						mgo.Text("• " + c).Style(s.FontSize(12.5), s.SingleLine(true), s.NoWrap(true)).Tooltip(c)
+						mgo.Text("• "+c).Style(s.FontSize(12.5), s.SingleLine(true), s.NoWrap(true)).Tooltip(c)
 					}
 					if len(req.Conflicts) > len(shown) {
 						mgo.Text(fmt.Sprintf("…等 %d 项", len(req.Conflicts))).Style(
@@ -162,4 +162,30 @@ func handleBrowserDrop(a *app.App, win *app.BrowserWindow, files []string) {
 		return
 	}
 	_ = a.StartUploadDrop(tab, kept)
+}
+
+// acceptsUploadDrag reports whether a drag hovering over win should show the
+// upload overlay: the window must be connected with a ready active tab, and
+// the drag must not consist only of files this app staged for its own
+// drag-out. files is the system's hover-time path list (transfer.Offer.Files);
+// it is empty for legacy file drags and for this app's in-process drags,
+// whose paths MyGo only exposes at drop time. In that case an in-flight
+// app drag-out is treated as our own and does not light the overlay.
+func acceptsUploadDrag(a *app.App, win *app.BrowserWindow, files []string, over bool) bool {
+	if a == nil || win == nil || !over || a.Phase.Peek() != app.PhaseConnected {
+		return false
+	}
+	tab := win.ActiveTabPeek()
+	if tab == nil || tab.Closed() || tab.NavPhase.Peek() != app.NavReady {
+		return false
+	}
+	if len(files) > 0 {
+		for _, f := range files {
+			if f != "" && !a.IsStagedDragPath(f) {
+				return true
+			}
+		}
+		return false
+	}
+	return !appFileDragActive(a)
 }

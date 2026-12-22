@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/egoist/mygo"
 	mgo "github.com/egoist/mygo/ui"
@@ -52,7 +53,20 @@ func (sftpConnector) Connect(ctx context.Context, cfg sftpfs.Config, prompt sftp
 	return client, client, client.HostKeyWarning(), nil
 }
 
-var logFile *os.File
+const (
+	// appLogMaxBytes bounds app.log. A write that would exceed it rotates the
+	// current file to app.log.1 (replacing the previous backup) and starts a
+	// fresh app.log; if rotation is not possible the file is truncated.
+	appLogMaxBytes     = 5 << 20
+	appLogBackupSuffix = ".1"
+)
+
+var (
+	appLogCloser io.Closer
+
+	errAppLogClosed      = errors.New("app log is closed")
+	errAppLogUnavailable = errors.New("app log is unavailable")
+)
 
 func main() {
 	log.SetPrefix("[startup] ")
@@ -62,14 +76,20 @@ func main() {
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Printf("application exited: %v", err)
-		if logFile != nil {
-			_ = logFile.Close()
-		}
+		closeAppLog()
 		os.Exit(1)
 	}
-	if logFile != nil {
-		_ = logFile.Close()
+	closeAppLog()
+}
+
+func closeAppLog() {
+	if appLogCloser == nil {
+		return
 	}
+	if err := appLogCloser.Close(); err != nil {
+		log.Printf("close app log: %v", err)
+	}
+	appLogCloser = nil
 }
 
 func start() {
@@ -77,23 +97,12 @@ func start() {
 	if err != nil {
 		log.Fatalf("resolve user data directory: %v", err)
 	}
-	logsDir, err := mygo.App.Path(mygo.PathLogs)
-	if err != nil {
-		log.Fatalf("resolve log directory: %v", err)
-	}
-	logPath := filepath.Join(logsDir, "app.log")
-	logFile, err = os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		// File logging is best-effort: a read-only or sandboxed profile must
-		// not prevent the browser window from appearing.
-		logFile = nil
-		log.Printf("open app log: %v (continuing without file logging)", err)
-	}
-	var logOut io.Writer = os.Stderr
-	if logFile != nil {
-		logOut = logFile
-	}
-	logger := log.New(logOut, "", log.LstdFlags|log.Lmicroseconds)
+	logsDir, logsErr := mygo.App.Path(mygo.PathLogs)
+	// File logging is best-effort: an unresolvable log directory or an
+	// unwritable app.log must not prevent the browser window from appearing.
+	// Either failure degrades to stderr-only logging instead of exiting.
+	logger, closer := newAppLogger(logsDir, logsErr)
+	appLogCloser = closer
 	logger.Printf("starting %s %s", mygo.App.Name(), mygo.App.Version())
 
 	a, err := app.New(app.Options{
@@ -121,4 +130,137 @@ func start() {
 		Content:   mgo.View(ui.Root(a)),
 	})
 	logger.Printf("startup browser window created")
+}
+
+// newAppLogger builds the application logger. File logging is best-effort:
+// when the log directory could not be resolved or app.log cannot be opened or
+// rotated, the reason is reported on the standard logger (stderr) and the
+// returned logger keeps writing to stderr with a nil closer.
+func newAppLogger(logsDir string, logsErr error) (*log.Logger, io.Closer) {
+	var out io.Writer = os.Stderr
+	var closer io.Closer
+	if logsErr != nil {
+		log.Printf("resolve log directory: %v (continuing without file logging)", logsErr)
+	} else if logsDir == "" {
+		log.Printf("resolve log directory: empty path (continuing without file logging)")
+	} else if w, err := openAppLog(filepath.Join(logsDir, "app.log"), appLogMaxBytes); err != nil {
+		log.Printf("open app log: %v (continuing without file logging)", err)
+	} else {
+		out = w
+		closer = w
+	}
+	return log.New(out, "", log.LstdFlags|log.Lmicroseconds), closer
+}
+
+// appLogWriter appends log lines to a single file while bounding its size.
+// When the next write would take the file past maxBytes, the current file is
+// closed and renamed to <path>.1 (replacing an older backup) and writes
+// continue in a fresh file; if that rename fails, the old file is truncated in
+// place. All methods are safe for concurrent use.
+type appLogWriter struct {
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
+	file     *os.File
+	size     int64
+	closed   bool
+}
+
+// openAppLog opens path for appending and rolls over an already oversized file
+// from a previous run before returning the writer.
+func openAppLog(path string, maxBytes int64) (*appLogWriter, error) {
+	if maxBytes <= 0 {
+		maxBytes = appLogMaxBytes
+	}
+	w := &appLogWriter{path: path, maxBytes: maxBytes}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	w.file = f
+	w.size = info.Size()
+	if w.size >= w.maxBytes {
+		if err := w.rotateLocked(); err != nil {
+			return nil, err
+		}
+	}
+	return w, nil
+}
+
+// rotateLocked closes the current file, moves it to <path>.1 and opens a fresh
+// file. If the old file cannot be moved aside it is truncated instead, so file
+// logging stays bounded and the application keeps running.
+func (w *appLogWriter) rotateLocked() error {
+	if w.file != nil {
+		_ = w.file.Close()
+		w.file = nil
+	}
+	w.size = 0
+	backup := w.path + appLogBackupSuffix
+	_ = os.Remove(backup)
+	flags := os.O_CREATE | os.O_APPEND | os.O_WRONLY
+	if err := os.Rename(w.path, backup); err != nil {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(w.path, flags, 0o600)
+	if err != nil {
+		return err
+	}
+	w.file = f
+	return nil
+}
+
+// Write appends p as one entry, rotating first when it would exceed the size
+// limit. Entries larger than the whole limit keep only their newest tail.
+func (w *appLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, errAppLogClosed
+	}
+	if w.file == nil {
+		return 0, errAppLogUnavailable
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	originalLen := len(p)
+	if w.size >= w.maxBytes || (w.size > 0 && w.size+int64(len(p)) > w.maxBytes) {
+		if err := w.rotateLocked(); err != nil {
+			return 0, err
+		}
+	}
+	if int64(len(p)) > w.maxBytes {
+		p = p[len(p)-int(w.maxBytes):]
+	}
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	if err != nil {
+		return n, err
+	}
+	return originalLen, nil
+}
+
+// Close releases the underlying file. It is idempotent; later writes fail.
+func (w *appLogWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
 }

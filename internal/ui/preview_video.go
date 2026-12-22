@@ -80,6 +80,25 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 	muted := mgo.NewSignal(p.Muted())
 	var guard seekGuard
 	started := false
+	var releaseTimer, keyTimer func()
+	cancelReleaseTimer := func() {
+		if releaseTimer != nil {
+			releaseTimer()
+			releaseTimer = nil
+		}
+	}
+	cancelKeyTimer := func() {
+		if keyTimer != nil {
+			keyTimer()
+			keyTimer = nil
+		}
+	}
+	// The timers belong to this player's controls: cancel them when the
+	// player is replaced or the viewer closes, not only when they expire.
+	mgo.OnCleanup(func() {
+		cancelReleaseTimer()
+		cancelKeyTimer()
+	})
 
 	// The player's position moves the slider when the user is not scrubbing
 	// and no seek is in its protection window.
@@ -123,11 +142,16 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 	// slider; after release a short grace keeps it still until the seek lands.
 	onPress := func(down bool) {
 		if down {
+			cancelReleaseTimer()
 			guard.press()
 			return
 		}
 		gen := guard.release()
-		ctx.After(previewReleaseGrace, func() { guard.expire(gen) })
+		cancelReleaseTimer()
+		releaseTimer = ctx.After(previewReleaseGrace, func() {
+			releaseTimer = nil
+			guard.expire(gen)
+		})
 	}
 	// OnKey runs before the slider's own handler; returning false lets the
 	// slider apply its step, Home or End. The grace keeps stale positions from
@@ -142,7 +166,11 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 				return false
 			}
 			gen := guard.hold()
-			ctx.After(previewKeyGrace, func() { guard.expire(gen) })
+			cancelKeyTimer()
+			keyTimer = ctx.After(previewKeyGrace, func() {
+				keyTimer = nil
+				guard.expire(gen)
+			})
 		}
 		return false
 	}

@@ -51,8 +51,11 @@ pub fn validate_path_bytes(bytes: &[u8]) -> Option<&str> {
 pub fn is_root_user() -> bool {
     #[cfg(unix)]
     {
-        // SAFETY: geteuid has no preconditions and does not touch memory.
-        unsafe { libc::geteuid() == 0 }
+        // Reject both the real and effective root identities. Checking only
+        // geteuid() would let a setuid-root helper (or a process with
+        // euid != 0 but uid == 0) pass the non-root guard.
+        // SAFETY: getuid/geteuid have no preconditions and do not touch memory.
+        unsafe { libc::geteuid() == 0 || libc::getuid() == 0 }
     }
     #[cfg(not(unix))]
     {
@@ -170,12 +173,14 @@ impl OpenSource {
 
 #[cfg(unix)]
 fn identity_from_stat(st: &libc::stat) -> SourceIdentity {
-    let mtime_ns = (st.st_mtime as i64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(st.st_mtime_nsec as i64);
-    let ctime_ns = (st.st_ctime as i64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(st.st_ctime_nsec as i64);
+    fn timespec_to_ns(sec: i64, nsec: i64) -> i64 {
+        // Compute in i128 so extreme timestamps saturate cleanly instead of
+        // overflowing (or panicking in debug builds) after 2262.
+        let total = i128::from(sec) * 1_000_000_000i128 + i128::from(nsec);
+        total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+    let mtime_ns = timespec_to_ns(st.st_mtime as i64, st.st_mtime_nsec as i64);
+    let ctime_ns = timespec_to_ns(st.st_ctime as i64, st.st_ctime_nsec as i64);
     SourceIdentity {
         dev: st.st_dev as u64,
         ino: st.st_ino as u64,
@@ -186,27 +191,44 @@ fn identity_from_stat(st: &libc::stat) -> SourceIdentity {
 }
 
 #[cfg(unix)]
-fn fstat_fd(file: &std::fs::File) -> std::io::Result<SourceIdentity> {
+fn fstat_fd(file: &std::fs::File) -> Result<SourceIdentity, Status> {
     use std::os::fd::AsRawFd;
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fstat writes one stat structure to the supplied pointer.
-    let rc = unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
+    loop {
+        // SAFETY: fstat writes one stat structure to the supplied pointer.
+        let rc = unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(Status::IoError);
     }
     // SAFETY: rc == 0 means fstat initialized the structure.
     let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(Status::NotRegular);
+    }
     Ok(identity_from_stat(&st))
 }
 
 #[cfg(unix)]
 fn lstat_path(path: &std::ffi::CString) -> Result<SourceIdentity, Status> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: lstat writes one stat structure and reads the NUL-terminated path.
-    let rc = unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) };
-    if rc != 0 {
+    loop {
+        // SAFETY: lstat writes one stat structure and reads the NUL-terminated path.
+        let rc = unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) };
+        if rc == 0 {
+            break;
+        }
         let err = std::io::Error::last_os_error();
-        return Err(map_stat_errno(err.raw_os_error().unwrap_or(0)));
+        let errno = err.raw_os_error().unwrap_or(0);
+        if errno == libc::EINTR {
+            continue;
+        }
+        return Err(map_stat_errno(errno));
     }
     // SAFETY: rc == 0 means lstat initialized the structure.
     let st = unsafe { st.assume_init() };
@@ -322,24 +344,28 @@ pub fn open_source(
         use std::os::fd::FromRawFd;
         let cpath = std::ffi::CString::new(path.as_bytes()).map_err(|_| Status::InvalidRequest)?;
         let path_ident = lstat_path(&cpath)?;
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-        // SAFETY: cpath is a valid NUL-terminated string for the duration of
-        // the call. Opening does not write to the filesystem.
-        let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
-        if fd < 0 {
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | libc::O_NOCTTY;
+        let fd = loop {
+            // SAFETY: cpath is a valid NUL-terminated string for the duration of
+            // the call. Opening does not write to the filesystem.
+            let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+            if fd >= 0 {
+                break fd;
+            }
             let err = std::io::Error::last_os_error();
-            return Err(map_open_errno(err.raw_os_error().unwrap_or(0)));
-        }
+            let errno = err.raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR {
+                continue;
+            }
+            return Err(map_open_errno(errno));
+        };
         // SAFETY: fd is freshly returned and exclusively owned here.
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let opened_ident = fstat_fd(&file).map_err(|err| {
-            let e = err.raw_os_error().unwrap_or(0);
-            if e == libc::EINVAL || e == libc::EBADF {
-                Status::IoError
-            } else {
-                Status::IoError
-            }
-        })?;
+        let opened_ident = fstat_fd(&file)?;
         if opened_ident != path_ident {
             return Err(Status::SourceChanged);
         }

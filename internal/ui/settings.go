@@ -170,13 +170,6 @@ func (u *settingsUI) enable() {
 	u.confirming.Set(false)
 }
 
-func (u *settingsUI) disable() {
-	u.a.DisableThumbnails()
-	u.confirming.Set(false)
-	u.confirmClear.Set(false)
-	u.helperError.Set("")
-}
-
 func (u *settingsUI) clearCache() {
 	u.a.ClearThumbnailCache()
 	u.confirmClear.Set(false)
@@ -269,7 +262,7 @@ func (u *settingsUI) defaultSection(options *mgo.Memo[[]string], name func(strin
 			Disabled(func() bool { return len(u.a.Profiles.Get()) == 0 }).
 			Style(s.Width(s.Fill))
 		mgo.Show(func() bool { return len(u.a.Profiles.Get()) == 0 }, func() {
-			mgo.Text("还没有保存的连接。请先通过顶部“连接”创建并保存连接。").Style(
+			mgo.Text("还没有保存的连接。请先通过左侧栏底部的“连接”创建并保存连接。").Style(
 				s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45),
 			)
 		})
@@ -366,45 +359,56 @@ func (u *settingsUI) helperSection() {
 		})
 
 		mgo.Show(func() bool { return u.a.ThumbnailState.Get().Enabled }, func() {
-			mgo.DynamicOn(func() app.ThumbnailStatus { return u.a.ThumbnailState.Get() }, func(st app.ThumbnailStatus) {
-				u.statusPanel(st)
-			})
+			u.statusPanel()
 		})
 	})
 }
 
-func (u *settingsUI) statusPanel(st app.ThumbnailStatus) {
+// statusPanel shows the helper runtime state, remote version and cache. Each
+// changing value is a binding on its own; the panel's elements are made once
+// so a cache-count refresh never rebuilds the subtree or drops keyboard focus
+// from the refresh/clear buttons.
+func (u *settingsUI) statusPanel() {
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Padding(12, 14), s.Gap(8),
 		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(8),
 	).Children(func() {
-		statusColor := s.Palette.Warning
-		if st.Active {
-			statusColor = s.Palette.Success
+		statusColor := func() s.Color {
+			if u.a.ThumbnailState.Get().Active {
+				return s.Palette.Success
+			}
+			return s.Palette.Warning
 		}
 		mgo.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 			mgo.Text("运行状态").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			mgo.Spacer()
 			mgo.Box().Style(s.Width(8), s.Height(8), s.Radius(4), s.NoShrink(true), s.Background(statusColor)).AccessHidden(true)
-			mgo.Text(thumbnailRuntimeLabel(st)).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(statusColor))
+			mgo.Text(func() string { return thumbnailRuntimeLabel(u.a.ThumbnailState.Get()) }).
+				Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(statusColor))
 		})
 		mgo.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 			mgo.Text("远端应用版本").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			mgo.Spacer()
-			mgo.Text(thumbnailRemoteVersionText(st)).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+			mgo.Text(func() string { return thumbnailRemoteVersionText(u.a.ThumbnailState.Get()) }).
+				Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 		})
-		mgo.Text(st.Message).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
-		if st.Enabled && !st.Active && !st.Starting {
+		mgo.Text(func() string { return u.a.ThumbnailState.Get().Message }).
+			Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
+		mgo.Show(func() bool {
+			st := u.a.ThumbnailState.Get()
+			return st.Enabled && !st.Active && !st.Starting
+		}, func() {
 			mgo.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 				compactPrimaryButton("重试启用", u.enable).Style(s.Height(30), s.Padding(0, 12))
 				mgo.Text("主 SFTP 浏览不受影响。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
-		}
-		u.cachePanel(st)
+		})
+		u.cachePanel()
 	})
 }
 
-func (u *settingsUI) cachePanel(st app.ThumbnailStatus) {
+func (u *settingsUI) cachePanel() {
+	cacheDisabled := func() bool { return !u.a.ThumbnailState.Get().Active }
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Padding(10, 12), s.Gap(8),
 		s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(8),
@@ -412,22 +416,28 @@ func (u *settingsUI) cachePanel(st app.ThumbnailStatus) {
 		mgo.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			mgo.Text("服务端私有缓存").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			mgo.Spacer()
-			compactSecondaryButton("刷新用量", func() { u.a.RefreshThumbnailCache() }).Style(s.Height(26), s.Padding(0, 9))
-			compactSecondaryButton("清空缓存", func() { u.confirmClear.Set(true) }).Style(s.Height(26), s.Padding(0, 9))
+			compactSecondaryButton("刷新用量", func() { u.a.RefreshThumbnailCache() }).
+				Disabled(cacheDisabled).Style(s.Height(26), s.Padding(0, 9))
+			compactSecondaryButton("清空缓存", func() { u.confirmClear.Set(true) }).
+				Disabled(cacheDisabled).Style(s.Height(26), s.Padding(0, 9))
 		})
-		if !st.CacheKnown {
+		mgo.Show(func() bool { return !u.a.ThumbnailState.Get().CacheKnown }, func() {
 			mgo.Text("尚未获取缓存用量。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-		} else {
-			c := st.Cache
-			state := "可用"
-			if !c.Enabled || !c.Safe {
-				state = "不可用（仍可生成缩略图，但不落盘）"
-			}
-			mgo.Text(fmt.Sprintf("已用 %s / %s · %d 项 · %s", app.FormatSize(int64(c.UsedBytes), false), app.FormatSize(int64(c.MaxBytes), false), c.Entries, state)).
-				Style(s.FontSize(12.5), s.LineHeight(1.45))
-			mgo.Text(fmt.Sprintf("命中 %d · 未命中 %d · 淘汰 %d · 写入 %d · 错误 %d", c.Hits, c.Misses, c.Evictions, c.Writes, c.Errors)).
-				Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
-		}
+		})
+		mgo.Show(func() bool { return u.a.ThumbnailState.Get().CacheKnown }, func() {
+			mgo.Text(func() string {
+				c := u.a.ThumbnailState.Get().Cache
+				state := "可用"
+				if !c.Enabled || !c.Safe {
+					state = "不可用（仍可生成缩略图，但不落盘）"
+				}
+				return fmt.Sprintf("已用 %s / %s · %d 项 · %s", app.FormatSize(int64(c.UsedBytes), false), app.FormatSize(int64(c.MaxBytes), false), c.Entries, state)
+			}).Style(s.FontSize(12.5), s.LineHeight(1.45))
+			mgo.Text(func() string {
+				c := u.a.ThumbnailState.Get().Cache
+				return fmt.Sprintf("命中 %d · 未命中 %d · 淘汰 %d · 写入 %d · 错误 %d", c.Hits, c.Misses, c.Evictions, c.Writes, c.Errors)
+			}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
+		})
 		mgo.Show(u.confirmClear, func() {
 			mgo.Column().Style(
 				s.Width(s.Fill), s.Padding(10, 12), s.Gap(8),
@@ -435,7 +445,7 @@ func (u *settingsUI) cachePanel(st app.ThumbnailStatus) {
 			).Children(func() {
 				mgo.Text("确认清空此 helper 自己的缩略图缓存？不会删除用户文件、本次安装或其它目录。").Style(s.FontSize(12.5), s.LineHeight(1.5))
 				mgo.Row().Style(s.Gap(8)).Children(func() {
-					compactPrimaryButton("确认清空", u.clearCache)
+					compactPrimaryButton("确认清空", u.clearCache).Disabled(cacheDisabled)
 					compactSecondaryButton("取消", func() { u.confirmClear.Set(false) })
 				})
 			})

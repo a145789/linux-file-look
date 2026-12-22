@@ -22,6 +22,9 @@ func NormalizeRemotePath(raw string) (string, error) {
 	if trimmed == "" {
 		return "", errors.New("路径不能为空")
 	}
+	if strings.IndexByte(trimmed, 0) >= 0 {
+		return "", errors.New("路径不能包含 NUL 字符")
+	}
 	if !strings.HasPrefix(trimmed, "/") {
 		return "", errors.New("只支持以 / 开头的绝对路径")
 	}

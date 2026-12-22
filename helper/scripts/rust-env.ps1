@@ -79,6 +79,27 @@ function Initialize-HelperRustEnv {
     if ($LASTEXITCODE -ne 0 -or $actual -notmatch '^rustc 1\.98\.1\s') {
         throw "Exact Rust 1.98.1 is required, got: $actual"
     }
+    if ($RequireMuslTargets) {
+        # A caller-provided RUSTUP_TOOLCHAIN must pass the same target check as
+        # an auto-discovered toolchain; otherwise a host toolchain without the
+        # musl targets bypasses -RequireMuslTargets and fails late in cargo.
+        $sysroot = (& rustc --print sysroot 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $sysroot) {
+            throw 'rustc --print sysroot failed for the selected toolchain'
+        }
+        $sysroot = ([string]$sysroot).Trim()
+        $missingTargets = @()
+        foreach ($target in @('x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl')) {
+            $targetDir = Join-Path $sysroot (Join-Path 'lib\rustlib' $target)
+            if (-not (Test-Path -LiteralPath $targetDir)) {
+                $missingTargets += $target
+            }
+        }
+        if ($missingTargets.Count -gt 0) {
+            $toolchainName = if ($env:RUSTUP_TOOLCHAIN) { $env:RUSTUP_TOOLCHAIN } else { 'selected toolchain' }
+            throw ("Rust toolchain '{0}' is missing musl targets: {1} (install with rustup target add)." -f $toolchainName, ($missingTargets -join ', '))
+        }
+    }
     Push-Location $HelperDir
     try {
         & cargo --version | Out-Null

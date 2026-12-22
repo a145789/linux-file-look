@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -120,6 +121,13 @@ type fakeHelper struct {
 
 func newFakeHelper(t *testing.T, serve func(h *fakeHelper)) (*stdioSession, *fakeHelper, func()) {
 	t.Helper()
+	return newFakeHelperWithStdin(t, serve, nil)
+}
+
+// newFakeHelperWithStdin is newFakeHelper with an optional wrapper around the
+// client's stdin writer, used by regression tests that stall stdin.
+func newFakeHelperWithStdin(t *testing.T, serve func(h *fakeHelper), wrapStdin func(io.WriteCloser) io.WriteCloser) (*stdioSession, *fakeHelper, func()) {
+	t.Helper()
 	c2sR, c2sW := io.Pipe()
 	s2cR, s2cW := io.Pipe()
 	manifest := Manifest{Schema: 1, Version: "1.0.0", BuildID: "test-build", Protocol: 1}
@@ -143,9 +151,13 @@ func newFakeHelper(t *testing.T, serve func(h *fakeHelper)) (*stdioSession, *fak
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	s, err := newStdioSession(ctx, c2sW, s2cR, manifest, DefaultSettings(), hex.EncodeToString(sum[:]))
+	var stdin io.WriteCloser = c2sW
+	if wrapStdin != nil {
+		stdin = wrapStdin(c2sW)
+	}
+	s, err := newStdioSession(ctx, stdin, s2cR, manifest, DefaultSettings(), hex.EncodeToString(sum[:]))
 	if err != nil {
-		_ = c2sW.Close()
+		_ = stdin.Close()
 		_ = s2cW.Close()
 		t.Fatalf("newStdioSession: %v", err)
 	}
@@ -162,6 +174,47 @@ func newFakeHelper(t *testing.T, serve func(h *fakeHelper)) (*stdioSession, *fak
 		}
 	}
 	return s, h, cleanup
+}
+
+func TestThumbnailOversizedPathReturnsInvalidRequestWithoutClosingSession(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5a}, 32)
+	sum := sha256.Sum256(payload)
+	s, _, cleanup := newFakeHelper(t, func(h *fakeHelper) {
+		h.expect(t, FrameHello)
+		h.sendAck(t)
+		h.expect(t, FrameCredit)
+		req := h.expect(t, FrameThumbReq)
+		tr, err := DecodeThumbRequest(req.Payload)
+		if err != nil {
+			t.Errorf("DecodeThumbRequest: %v", err)
+			return
+		}
+		if len(tr.Path) != MaxPayloadSize-24 {
+			t.Errorf("path len = %d, want %d", len(tr.Path), MaxPayloadSize-24)
+		}
+		td := ThumbDataPayload{Status: StatusOK, Format: FormatPNG, Width: 1, Height: 1, TotalLen: uint32(len(payload)), SHA256: sum, Data: payload}
+		if err := WriteFrame(h.out, Frame{Type: FrameThumbData, RequestID: req.RequestID, Seq: 0, Payload: EncodeThumbData(td)}); err != nil {
+			t.Errorf("write thumb: %v", err)
+		}
+	})
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	tooLong := "/" + strings.Repeat("a", MaxPayloadSize-24) // 24+len == MaxPayloadSize+1
+	res, err := s.Thumbnail(ctx, Request{Path: tooLong, Size: 1})
+	if err != nil || res.Status != StatusInvalidRequest {
+		t.Fatalf("oversized path Thumbnail = %+v, %v; want invalid_request with nil error", res, err)
+	}
+	if s.isDone() {
+		t.Fatal("oversized path marked the session dead")
+	}
+
+	boundary := "/" + strings.Repeat("a", MaxPayloadSize-24-1) // 24+len == MaxPayloadSize
+	res, err = s.Thumbnail(ctx, Request{Path: boundary, Size: 1, ModTimeSecs: 1700000000})
+	if err != nil || res.Status != StatusOK || !bytes.Equal(res.Data, payload) {
+		t.Fatalf("boundary path Thumbnail = %+v, %v; want ok", res, err)
+	}
 }
 
 func (h *fakeHelper) sendAck(t *testing.T) {

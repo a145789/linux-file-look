@@ -111,7 +111,7 @@ func (a *App) openPreviewEntries(tab *BrowserTab, entries []remote.Entry) []*Vie
 // nil and a listener while their probe runs; a binary .ts probe resolves to a
 // video viewer.
 func (a *App) requestPreview(entry remote.Entry, ordinary bool, target string, owner *BrowserTab, batch *previewBatch) (*Viewer, *previewListener) {
-	if a.closed || a.Phase.Peek() != PhaseConnected || entry.Path == "" {
+	if a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil || entry.Path == "" {
 		return nil, nil
 	}
 	// An already-open viewer always wins: activation focuses it without
@@ -308,14 +308,35 @@ func (a *App) materializeVideoViewer(probe *previewProbe) *Viewer {
 // abandonPreviewListeners silently cancels listeners of a probe that ended
 // without a verdict (remote cancellation). Batches are canceled with no notice.
 func (a *App) abandonPreviewListeners(listeners []*previewListener) {
+	// Collect every affected batch and invalidate all shared probe gates
+	// before canceling any batch context. Canceling batches one by one can
+	// otherwise let a sibling wake after a slot is released while a probe it
+	// shares with the next batch still appears valid.
+	var batches []*previewBatch
+	seenBatches := make(map[*previewBatch]struct{})
+	for _, listener := range listeners {
+		if !listener.active {
+			continue
+		}
+		if listener.batch != nil && !listener.batch.finished {
+			if _, seen := seenBatches[listener.batch]; !seen {
+				seenBatches[listener.batch] = struct{}{}
+				batches = append(batches, listener.batch)
+			}
+		}
+		if listener.probe != nil {
+			listener.probe.gate.invalidate()
+		}
+	}
+	a.invalidateProbesForBatches(batches)
+	for _, batch := range batches {
+		a.cancelPreviewBatch(batch)
+	}
 	for _, listener := range listeners {
 		if !listener.active {
 			continue
 		}
 		listener.active = false
-		if listener.batch != nil && !listener.batch.finished {
-			a.cancelPreviewBatch(listener.batch)
-		}
 	}
 }
 

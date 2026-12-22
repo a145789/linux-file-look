@@ -1892,9 +1892,9 @@ func TestPreviewViewerLoadsTextFromFakeFSAndRetries(t *testing.T) {
 	}
 
 	// The file appears: 重试 reloads through the viewer and the app.
-	fs.mu.Lock()
-	fs.files[entry.Path] = []byte(body)
-	fs.mu.Unlock()
+	// Retry refreshes the file's metadata with Stat before reading, so the
+	// new file also has to appear in the directory listing.
+	fs.addFile(entry.Path, []byte(body))
 	if err := tt.Click("重试"); err != nil {
 		t.Fatalf("click 重试: %v", err)
 	}

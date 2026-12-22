@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"linux-file-look/internal/remote"
@@ -177,11 +178,25 @@ func (a *App) StartDownload(dest string) error {
 // dest. It is used by independent viewer windows, whose file is not
 // necessarily selected in a browser tab.
 func (a *App) StartDownloadEntry(entry remote.Entry, dest string) error {
+	return a.StartDownloadEntryForGen(a.gen, entry, dest)
+}
+
+// StartDownloadEntryForGen downloads entry only when gen still names the
+// current connection generation and that connection is active. It lets a
+// caller that awaited a native Save dialog discard its result after a
+// disconnect or reconnection instead of silently reading the same path from a
+// different host.
+func (a *App) StartDownloadEntryForGen(gen uint64, entry remote.Entry, dest string) error {
+	// A dialog result from an earlier connection generation is dropped
+	// silently: no banner, no file, and no read from a replacement session.
+	if gen != a.gen {
+		a.logf("stale download request ignored gen=%d current=%d", gen, a.gen)
+		return errors.New("连接已变更，请重新操作")
+	}
 	if a.closed {
 		return errors.New("应用正在退出")
 	}
 	if a.Phase.Peek() != PhaseConnected {
-		a.setBanner(BannerError, "当前未连接，无法下载。", ActionNone)
 		return errors.New("当前未连接")
 	}
 	if a.Download.Peek() != nil {
@@ -234,10 +249,16 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 		defer a.background.Done()
 		var remoteReader remote.Reader
 		localClosed := false
+		var readWG sync.WaitGroup
 
 		finish := func(finalErr error, written int64) {
 			if remoteReader != nil {
 				_ = remoteReader.Close()
+				// Closing the reader unblocks in-flight ReadAt calls. Wait for
+				// every child before releasing the app's background count so a
+				// later Shutdown cannot return while reads still touch the app or
+				// session.
+				readWG.Wait()
 			}
 			if !localClosed {
 				_ = localFile.Close()
@@ -344,7 +365,9 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 				probeSeq = seq
 			}
 			inflight++
+			readWG.Add(1)
 			go func() {
+				defer readWG.Done()
 				n, rerr := rr.ReadAt(buf[:readLen], off)
 				results <- readResult{seq: seq, off: off, requested: readLen, buf: buf, n: n, err: rerr}
 			}()

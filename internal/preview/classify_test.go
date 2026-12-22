@@ -157,3 +157,50 @@ func TestExtensionHelpersIgnoreLeadingDotOnlyName(t *testing.T) {
 		}
 	}
 }
+
+func TestExtOfTreatsBackslashAsOrdinaryFilenameCharacter(t *testing.T) {
+	tests := []struct {
+		name    string
+		ext     string
+		kind    Kind
+		image   bool
+		video   bool
+		known   bool
+		ambigTS bool
+	}{
+		{name: `foo\.exe`, ext: ".exe", kind: KindOther, known: true},
+		{name: `/home/u/foo\.exe`, ext: ".exe", kind: KindOther, known: true},
+		{name: `dir/file\.exe`, ext: ".exe", kind: KindOther, known: true},
+		{name: `a\b\c.ZIP`, ext: ".zip", kind: KindOther, known: true},
+		{name: `foo\.png`, ext: ".png", kind: KindImage, image: true},
+		{name: `/home/u/foo\.JPG`, ext: ".jpg", kind: KindImage, image: true},
+		{name: `foo\.ts`, ext: ".ts", kind: KindVideo, video: true, ambigTS: true},
+		{name: `dir\sub/photo.WebP`, ext: ".webp", kind: KindImage, image: true},
+		{name: `dir\.bashrc`, ext: ".bashrc", kind: KindText},
+		{name: `\.bashrc`, ext: ".bashrc", kind: KindText},
+		{name: `dir.png/README`, ext: "", kind: KindText},
+		{name: `/var/log/.hidden.md`, ext: ".md", kind: KindText},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("%q", tc.name), func(t *testing.T) {
+			if got := extOf(tc.name); got != tc.ext {
+				t.Fatalf("extOf(%q) = %q, want %q", tc.name, got, tc.ext)
+			}
+			if got := Classify(tc.name); got != tc.kind {
+				t.Fatalf("Classify(%q) = %v, want %v", tc.name, got, tc.kind)
+			}
+			if IsImageExt(tc.name) != tc.image {
+				t.Errorf("IsImageExt(%q) = %v, want %v", tc.name, !tc.image, tc.image)
+			}
+			if IsVideoExt(tc.name) != tc.video {
+				t.Errorf("IsVideoExt(%q) = %v, want %v", tc.name, !tc.video, tc.video)
+			}
+			if IsKnownBinary(tc.name) != tc.known {
+				t.Errorf("IsKnownBinary(%q) = %v, want %v", tc.name, !tc.known, tc.known)
+			}
+			if IsAmbiguousVideoExt(tc.name) != tc.ambigTS {
+				t.Errorf("IsAmbiguousVideoExt(%q) = %v, want %v", tc.name, !tc.ambigTS, tc.ambigTS)
+			}
+		})
+	}
+}

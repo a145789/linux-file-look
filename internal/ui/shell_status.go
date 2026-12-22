@@ -68,6 +68,18 @@ func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 						}
 						return ""
 					})
+					mgo.Show(func() bool {
+						u := a.Upload.Get()
+						return u != nil && u.Name != "" && u.Count > 1
+					}, func() {
+						mgo.Text(func() string {
+							u := a.Upload.Get()
+							if u == nil {
+								return ""
+							}
+							return fmt.Sprintf("%d/%d", u.Index, u.Count)
+						}).Style(s.NoShrink(true), s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
+					})
 					mgo.Text(func() string {
 						u := a.Upload.Get()
 						if u != nil && u.Name != "" {
@@ -200,7 +212,7 @@ func shellDownloadAmount(d *app.DownloadState) string {
 
 func shellByteAmount(written, total int64, unknown bool) string {
 	writtenText := app.FormatSize(written, false)
-	if unknown || total <= 0 {
+	if unknown || total < 0 {
 		return writtenText + " / 未知大小"
 	}
 	return writtenText + " / " + app.FormatSize(total, false)

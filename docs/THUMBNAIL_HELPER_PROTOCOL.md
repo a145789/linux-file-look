@@ -55,11 +55,11 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | `protocol` | u16 | must be `1` |
 | `max_credit` | u32 | must be `2097152` (2 MiB) |
 | `cache_max_bytes` | u64 | persistent cache budget |
-| `cache_ttl_secs` | u64 | persistent cache TTL |
+| `cache_ttl_secs` | u64 | persistent cache TTL in seconds; `0` disables the persistent cache completely (no reads, writes, or maintenance; `HelloAck` reports `cache_enabled=0`, `cache_safe=0` and existing cache files are left untouched) |
 | `source_max_bytes` | u64 | automatic thumbnail source byte limit |
 | `source_max_pixels` | u64 | automatic thumbnail source pixel limit |
 | `request_timeout_ms` | u32 | per-image processing budget |
-| `max_side` | u16 | output bounding box, 96–128 |
+| `max_side` | u16 | maximum output bounding box the client will request, 96–128 |
 | `jpeg_quality` | u8 | 1–100 |
 | `flags` | u8 | must be `0` |
 | `reserved` | u8 | must be `0` |
@@ -92,16 +92,20 @@ Payload is one u32 `bytes` (1..2097152). The helper tracks
 `outstanding_credit`: it starts at zero and increases by each `Credit`, and
 decreases by the full payload length of every `ThumbData` frame written. The
 helper never sends a `ThumbData` frame whose payload length exceeds available
-credit; it queues the frame instead. A credit grant that would make total
-unconsumed credit exceed 2 MiB is a fatal protocol error. The client grants an
-initial window after `HelloAck` and replenishes consumed payload bytes as
-frames arrive.
+credit. For a successful result it clips each chunk to the remaining credit
+(`min(remaining_data, 65468, outstanding_credit - 48)`), so even a small credit
+window such as 4 KiB streams contiguous non-empty chunks instead of waiting for
+a maximal frame; a frame is only emitted once its 48-byte header plus at least
+one data byte fit. Error frames need 48 bytes of credit. A credit grant that
+would make total unconsumed credit exceed 2 MiB is a fatal protocol error. The
+client grants an initial window after `HelloAck` and replenishes consumed
+payload bytes as frames arrive.
 
 ### `ThumbRequest` (client → helper)
 
 | Field | Type | Meaning |
 |---|---|---|
-| `max_side` | u16 | requested bounding box (96–128) |
+| `max_side` | u16 | requested bounding box (96–128 and no larger than `Hello.max_side`; otherwise `invalid_request`) |
 | `flags` | u16 | zero |
 | `source_size` | u64 | size observed in the directory listing |
 | `source_mtime_secs` | i64 | listing mtime in Unix seconds (floor) |
@@ -115,8 +119,10 @@ The path must start with `/`, contain no NUL, no empty component, no `.` or
 `path.Clean(path) == path`. Invalid requests receive `invalid_request` and
 never touch the filesystem.
 
-The helper opens the source read-only with `O_NOFOLLOW|O_CLOEXEC`, accepts
-only regular files, verifies the opened file's size and mtime seconds against
+The helper opens the source read-only with
+`O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK|O_NOCTTY`, accepts only regular files
+(re-checking `S_IFREG` on the opened descriptor), verifies the opened file's
+size and mtime seconds against
 the request, reads at most `source_max_bytes` (bounded read; never trusts the
 directory size alone), and verifies `dev/ino/size/mtime_ns/ctime_ns` before
 and after reading, plus the path's `lstat` identity before and after. Any
@@ -154,8 +160,9 @@ helper may interleave chunks of up to two active requests.
 
 `request_id` in the header identifies the request to cancel. The helper marks
 queued work canceled and suppresses any remaining frames for it. A running
-image decode checks cancellation between decode/resize/encode stages and
-discards its result if canceled. Unknown or already-finished ids are ignored.
+image decode polls cancellation/timeout while reading compressed input (via a
+checked reader), between decode/resize/encode stages, and discards its result
+if canceled. Unknown or already-finished ids are ignored.
 
 ### Cache commands
 
@@ -196,27 +203,52 @@ after finishing the current frame.
 `Cancel` uses the target request's id and `seq=0`. `CacheQuery`/`CacheClear`
 use a fresh non-zero id and `seq=0`, echoed by `CacheStats`/`CacheCleared`.
 On EOF of stdin the helper also exits cleanly. `Error` carries `code: u16` and
-UTF-8 message bytes; it is immediately followed by helper exit.
+UTF-8 message bytes; it is immediately followed by helper exit. On shutdown
+the helper cancels active workers and waits at most about 250 ms for them to
+finish before exiting; checked decode reads normally abort much sooner. Any
+non-argument exit (including protocol errors and non-zero codes) attempts the
+exact-inode self-cleanup of an installed `s-<hex>/lfl-thumb-helper`; argument
+errors exit `2` without touching the installed file.
 
 ## Image output and cache contract
 
 - First release has only the `list` profile: bounding box `max_side` (default
   128), aspect ratio preserved without cropping or stretching, at least one
   pixel on each side. JPEG and PNG decoding, GIF first frame, WebP and BMP are
-  supported. EXIF orientation from JPEG APP1 is applied before resizing.
+  supported. EXIF orientation is read only from JPEG APP1 segments; other
+  formats (including WebP EXIF/XMP chunks) have no orientation contract in v1
+  and their metadata chunks are never read. Orientation is applied after
+  resizing the owned pixel buffer to the small thumbnail box, not to the full
+  source image.
 - Transparent sources are encoded as RGBA PNG so alpha is preserved; opaque
   sources are encoded as JPEG. Encoded output must not exceed 131072 bytes.
 - Source size and declared pixel count are checked before full decode against
   the limits in `Hello` (defaults: 32 MiB, 32,000,000 pixels, 2 s processing
-  budget).
+  budget). Decoders receive strict `Limits` derived from `source_max_pixels`
+  (maximum width/height and allocation budget). PNG decoding ignores
+  `iCCP`/`tEXt`/`zTXt`/`iTXt` metadata chunks without inflating them and
+  strips 16-bit samples to 8-bit before allocation. GIF checks both the
+  logical screen and the first image descriptor dimensions against the pixel
+  budget before decoding. After decoding, a single owned RGBA/RGB buffer is
+  consumed in place; opaque RGBA sources are compacted to RGB without a second
+  full-size copy.
 - The persistent cache key is SHA-256 over a domain tag, spec/algorithm
   version, max side, JPEG quality, canonical path bytes, and source identity
   `(dev, ino, size, mtime_ns, ctime_ns)`. Cache entries live under
   `${XDG_CACHE_HOME:-$HOME/.cache}/linux-file-look/thumbs/v1/entries/`, are
-  owner-only (`0700` directories, `0600` files), and are written through a
+  owner-only (directories may carry an inherited setgid bit but must have no
+  group/other permission bits; files are `0600`), and are written through a
   same-directory temporary file plus atomic rename. Each file begins with a
   fixed little-endian header containing magic/version/spec/format/dimensions/
   total length/created time/source identity/key digest/payload digest and a
   header CRC32 covering the header and payload. Access time for LRU is the
-  file mtime, updated on a hit. Bad checksum, wrong version or unsafe entries
-  are treated as cache misses and removed.
+  file mtime, updated on a hit through the already-open validated descriptor
+  (`futimens`) without reopening the pathname. Bad checksum, wrong version or
+  unsafe entries (symlink, wrong owner/mode/type) are treated as cache misses
+  and removed; transient I/O errors (`EMFILE`, `ENFILE`, `ENOMEM`, `EIO`,
+  etc.) are misses that never delete a valid entry, and `EINTR` is retried.
+  Startup reconciliation scans the complete entries directory without an
+  8192-entry truncation; per-write stores do not rescan the directory, while
+  cross-process reconciliation and stale-temp cleanup run from the
+  low-frequency maintenance tick. `CacheClear` counts only entries actually
+  removed and keeps inventory/used-bytes for removals that fail.

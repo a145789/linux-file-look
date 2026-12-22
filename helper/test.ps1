@@ -18,9 +18,9 @@ $env:TMP = $workspaceTmp
 Push-Location $PSScriptRoot
 try {
     if (-not $CargoArgs -or $CargoArgs.Count -eq 0) {
-        & cargo test --offline
+        & cargo test --offline --locked
     } else {
-        & cargo test --offline @CargoArgs
+        & cargo test --offline --locked @CargoArgs
     }
     exit $LASTEXITCODE
 } finally {

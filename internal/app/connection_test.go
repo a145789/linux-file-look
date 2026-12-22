@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,12 +135,17 @@ func TestNewLoadsSavedConfigButDoesNotAutoConnect(t *testing.T) {
 }
 
 func TestNewClearsDanglingLastConnectionWhenNoProfilesExist(t *testing.T) {
-	env := newTestEnvWithRawConfig(t, nil, `{"schema_version":1,"last_connection_id":"ghost","connections":[]}`)
-	if got := env.app.LastConnectionID.Peek(); got != "" {
-		t.Fatalf("LastConnectionID = %q, want dangling id cleared", got)
-	}
-	if _, ok := env.app.InitialConnection(); ok {
-		t.Fatal("InitialConnection found the dangling id")
+	for _, raw := range []string{
+		`{"schema_version":1,"last_connection_id":"ghost","connections":[]}`,
+		`{"schema_version":1,"last_connection_id":"ghost","connections":[{"id":"real","name":"Real","host":"real.example","port":22,"username":"u","auth_method":"password"}]}`,
+	} {
+		env := newTestEnvWithRawConfig(t, nil, raw)
+		if got := env.app.LastConnectionID.Peek(); got != "" {
+			t.Fatalf("LastConnectionID = %q, want dangling id cleared (config %s)", got, raw)
+		}
+		if _, ok := env.app.InitialConnection(); ok {
+			t.Fatal("InitialConnection found the dangling id")
+		}
 	}
 }
 
@@ -934,7 +940,11 @@ func TestDeleteConnectionRejectedWhileConnecting(t *testing.T) {
 	if a.Phase.Peek() != PhaseDisconnected {
 		t.Fatalf("Phase after canceling connect = %v", a.Phase.Peek())
 	}
-	env.waitDrain("canceled connector callback", postedBefore+1)
+	a.background.Wait()
+	env.pumpUntil("canceled connector postings drained", func() bool { return env.sched.pendingCount() == 0 })
+	if got := env.sched.postedCount(); got != postedBefore {
+		t.Fatalf("canceled connector posted %d late callbacks, want 0", got-postedBefore)
+	}
 	if err := a.DeleteConnection("busy-conn"); err != nil {
 		t.Fatalf("DeleteConnection after disconnect: %v", err)
 	}
@@ -1067,7 +1077,7 @@ func TestDisconnectCancelsPendingHostKeyPrompt(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("prompt error = %v, want context.Canceled", err)
 	}
-	env.waitDrain("canceled prompt and connector callbacks", postedBefore+2)
+	env.waitDrain("canceled prompt callback", postedBefore+1)
 	if a.Phase.Peek() != PhaseDisconnected || a.Banner.Peek() != nil || a.PendingHostKey.Peek() != nil || a.RetryAvailable.Peek() {
 		t.Fatalf("late prompt callbacks changed state: phase=%v banner=%#v pending=%#v retry=%v", a.Phase.Peek(), a.Banner.Peek(), a.PendingHostKey.Peek(), a.RetryAvailable.Peek())
 	}
@@ -1098,9 +1108,15 @@ func TestStaleConnectorSuccessAfterDisconnectClosesReturnedSession(t *testing.T)
 		t.Fatalf("Phase after Disconnect while connecting = %v", a.Phase.Peek())
 	}
 	closeChannelOnce(release, &releaseOnce)
-	env.waitDrain("stale successful connector callback", postedBefore+1)
+	// The late result is closed in the background before any dispatch; a
+	// stopped UI queue (or shutdown) is never needed to release the session.
+	env.waitCloserCount(1)
 	if env.closer.count() != 1 {
 		t.Fatalf("late session closer close count = %d, want exactly 1", env.closer.count())
+	}
+	env.pumpUntil("stale connector postings drained", func() bool { return env.sched.pendingCount() == 0 })
+	if got := env.sched.postedCount(); got != postedBefore {
+		t.Fatalf("late canceled connector posted %d callbacks, want 0", got-postedBefore)
 	}
 	if a.Phase.Peek() != PhaseDisconnected || a.ActiveProfile.Peek() != nil || a.sessionFS != nil || a.sessionCloser != nil {
 		t.Fatalf("late connector success was installed after Disconnect: phase=%v active=%#v fs=%#v closer=%#v", a.Phase.Peek(), a.ActiveProfile.Peek(), a.sessionFS, a.sessionCloser)
@@ -1327,6 +1343,7 @@ func TestSingleConnectionLimitAndManualDisconnectClearsRetry(t *testing.T) {
 	if a.Phase.Peek() != PhaseDisconnected || a.ActiveProfile.Peek() != nil {
 		t.Fatalf("after Disconnect phase=%v active=%#v", a.Phase.Peek(), a.ActiveProfile.Peek())
 	}
+	env.waitCloserCount(1)
 	if a.HomePath.Peek() != "" || a.CurrentPath.Peek() != "" || len(a.Entries.Peek()) != 0 || a.NavPhase.Peek() != NavIdle || a.NavError.Peek() != "" {
 		t.Fatalf("directory state not cleared: home=%q current=%q entries=%d nav=%v err=%q", a.HomePath.Peek(), a.CurrentPath.Peek(), len(a.Entries.Peek()), a.NavPhase.Peek(), a.NavError.Peek())
 	}
@@ -1605,5 +1622,413 @@ func TestSaveTableLayoutPersistsAndUpdatesSignal(t *testing.T) {
 	env2 := newTestEnvWithRawConfig(t, nil, env.configRaw())
 	if got := env2.app.TableLayout.Peek(); !got.Equal(layout) {
 		t.Fatalf("reloaded TableLayout = %#v, want %#v", got, layout)
+	}
+}
+
+func TestSubmitConnectionTargetChangeResetsPasswordReuseAndThumbnailConsent(t *testing.T) {
+	raw := `{
+  "schema_version": 1,
+  "last_connection_id": "edit-target",
+  "connections": [
+    {"id":"edit-target","name":"Edit","host":"old.example","port":22,"username":"alice","auth_method":"password","remember_secret":true,"thumbnails_enabled":true,"thumbnails_build_id":"build-old"}
+  ]
+}`
+	env := newTestEnvWithRawConfig(t, nil, raw)
+	a := env.app
+	pwKey, _ := config.SecretKeys("edit-target")
+	env.secrets.put(pwKey, "old-secret")
+	base := ConnectionInput{
+		ID:             "edit-target",
+		Name:           "Edit",
+		Host:           "old.example",
+		Port:           22,
+		Username:       "alice",
+		AuthMethod:     config.AuthPassword,
+		Password:       "",
+		RememberSecret: true,
+	}
+
+	// Same target and non-root user keep both the saved password and helper
+	// consent.
+	env.submitOK(base)
+	env.waitConnected("same target reused saved password")
+	if got := env.connector.call(0).cfg.Password; got != "old-secret" {
+		t.Fatalf("same-target connector password = %q, want old-secret", got)
+	}
+	profile := a.Profiles.Peek()[0]
+	if !profile.ThumbnailsEnabled || profile.ThumbnailsBuildID != "build-old" {
+		t.Fatalf("same-target profile lost thumbnail consent: %+v", profile)
+	}
+	a.Disconnect()
+	env.waitCloserCount(1)
+
+	changes := []struct {
+		name string
+		in   ConnectionInput
+	}{
+		{"host", func() ConnectionInput {
+			in := base
+			in.Host = "new.example"
+			return in
+		}()},
+		{"port", func() ConnectionInput {
+			in := base
+			in.Port = 2222
+			return in
+		}()},
+		{"username", func() ConnectionInput {
+			in := base
+			in.Username = "bob"
+			return in
+		}()},
+	}
+	for _, tc := range changes {
+		_, err := a.SubmitConnection(tc.in)
+		if err == nil || !strings.Contains(err.Error(), "请输入密码") {
+			t.Fatalf("changed %s with blank password error = %v, want password required", tc.name, err)
+		}
+		if env.connector.callCount() != 1 {
+			t.Fatalf("changed %s dialed with blank password: calls=%d", tc.name, env.connector.callCount())
+		}
+		got := a.Profiles.Peek()[0]
+		if got.Host != "old.example" || got.Port != 22 || got.Username != "alice" || !got.ThumbnailsEnabled || got.ThumbnailsBuildID != "build-old" {
+			t.Fatalf("rejected %s change mutated saved profile: %+v", tc.name, got)
+		}
+	}
+
+	// Explicit new password for a changed target saves and connects, but the
+	// old helper authorization is not inherited.
+	changed := base
+	changed.Host = "new.example"
+	changed.Port = 2222
+	changed.Password = "new-secret"
+	env.submitOK(changed)
+	env.waitConnected("changed target connected with fresh password")
+	if got := env.connector.call(1).cfg; got.Host != "new.example" || got.Port != 2222 || got.Username != "alice" || got.Password != "new-secret" {
+		t.Fatalf("changed-target connector config = %+v", got)
+	}
+	got := a.Profiles.Peek()[0]
+	if got.Host != "new.example" || got.Port != 2222 || got.ThumbnailsEnabled || got.ThumbnailsBuildID != "" {
+		t.Fatalf("changed-target profile kept old state: %+v", got)
+	}
+	disk := env.savedConfig()
+	if len(disk.Connections) != 1 || disk.Connections[0].ThumbnailsEnabled || disk.Connections[0].ThumbnailsBuildID != "" {
+		t.Fatalf("persisted changed-target profile kept thumbnail consent: %+v", disk.Connections)
+	}
+	if value, ok := env.secrets.value(pwKey); !ok || value != "new-secret" {
+		t.Fatalf("saved password after target change = (%q,%v), want new-secret", value, ok)
+	}
+}
+
+func TestSubmitConnectionRootResetsThumbnailConsent(t *testing.T) {
+	raw := `{
+  "schema_version": 1,
+  "last_connection_id": "root-conn",
+  "connections": [
+    {"id":"root-conn","name":"Root","host":"root.example","port":22,"username":"root","auth_method":"password","remember_secret":true,"thumbnails_enabled":true,"thumbnails_build_id":"build-root"}
+  ]
+}`
+	env := newTestEnvWithRawConfig(t, nil, raw)
+	a := env.app
+	env.secrets.put("conn/root-conn/password", "root-secret")
+	in := ConnectionInput{
+		ID:             "root-conn",
+		Name:           "Root",
+		Host:           "root.example",
+		Port:           22,
+		Username:       "root",
+		AuthMethod:     config.AuthPassword,
+		Password:       "",
+		RememberSecret: true,
+	}
+	env.submitOK(in)
+	env.waitConnected("root target connected")
+	if got := env.connector.call(0).cfg.Password; got != "root-secret" {
+		t.Fatalf("same-target root password = %q, want reused secret", got)
+	}
+	got := a.Profiles.Peek()[0]
+	if got.ThumbnailsEnabled || got.ThumbnailsBuildID != "" {
+		t.Fatalf("root profile kept thumbnail consent: %+v", got)
+	}
+	disk := env.savedConfig()
+	if len(disk.Connections) != 1 || disk.Connections[0].ThumbnailsEnabled || disk.Connections[0].ThumbnailsBuildID != "" {
+		t.Fatalf("persisted root profile kept thumbnail consent: %+v", disk.Connections)
+	}
+}
+
+func setHostKeyPromptConnector(env *testEnv, fsys *fakeFS) {
+	env.connector.set(func(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
+		trusted, err := prompt(ctx, sftpfs.HostKeyInfo{
+			Host:        cfg.Host,
+			Port:        cfg.Port,
+			Algorithm:   "ssh-ed25519",
+			Fingerprint: "SHA256:window-owner",
+		})
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if !trusted {
+			return nil, nil, "", remote.Wrap(remote.KindHostKeyUnknown, "hostkey", errors.New("rejected"))
+		}
+		return fsys, env.closer, "", nil
+	})
+}
+
+func newTwoWindowConnectedEnv(t *testing.T) (*testEnv, *fakeFS, *BrowserWindow, *BrowserWindow) {
+	t.Helper()
+	home := "/home/tester"
+	fsys := newFakeFS(home)
+	fsys.setDir(home)
+	env := newTestEnv(t, fsys)
+	env.connectOK()
+	a := env.app
+	mainWin := a.BrowserWindows()[0]
+	peer := a.OpenDirectoryInNewWindow(home)
+	if peer == nil {
+		t.Fatal("OpenDirectoryInNewWindow returned nil")
+	}
+	env.waitTabReady("peer window ready for host-key ownership", peer.ActiveTabPeek(), home)
+	return env, fsys, mainWin, peer
+}
+
+func TestHostKeyPromptWindowOwnershipAndLegacySubmit(t *testing.T) {
+	env, fsys, mainWin, peer := newTwoWindowConnectedEnv(t)
+	a := env.app
+	a.Disconnect()
+	env.waitCloserCount(1)
+	setHostKeyPromptConnector(env, fsys)
+	in := defaultTestInput()
+	in.ID = "window-owned"
+	in.RememberSecret = false
+
+	if _, err := a.SubmitConnectionForWindow(peer.ID, in); err != nil {
+		t.Fatalf("SubmitConnectionForWindow: %v", err)
+	}
+	env.pumpUntil("host-key prompt from peer window", func() bool { return a.PendingHostKey.Peek() != nil })
+	if req := a.PendingHostKey.Peek(); req.WindowID != peer.ID {
+		t.Fatalf("HostKeyRequest.WindowID = %q, want peer window %q", req.WindowID, peer.ID)
+	}
+	a.AnswerHostKey(true)
+	env.waitConnected("connected from peer-window submit")
+	a.Disconnect()
+	env.waitCloserCount(2)
+
+	setHostKeyPromptConnector(env, fsys)
+	if _, err := a.SubmitConnection(in); err != nil {
+		t.Fatalf("legacy SubmitConnection: %v", err)
+	}
+	env.pumpUntil("host-key prompt from legacy submit", func() bool { return a.PendingHostKey.Peek() != nil })
+	if req := a.PendingHostKey.Peek(); req.WindowID != mainWin.ID {
+		t.Fatalf("legacy SubmitConnection WindowID = %q, want first window %q", req.WindowID, mainWin.ID)
+	}
+	a.AnswerHostKey(true)
+	env.waitConnected("connected from legacy submit")
+}
+
+func TestAutoConnectDefaultHostKeyPromptBelongsToFirstWindow(t *testing.T) {
+	raw := `{
+  "schema_version": 1,
+  "default_connection_id": "office",
+  "connections": [
+    {"id":"office","name":"Office","host":"office.example","port":22,"username":"alice","auth_method":"password","remember_secret":true}
+  ]
+}`
+	env := newTestEnvWithRawConfig(t, nil, raw)
+	a := env.app
+	env.secrets.put("conn/office/password", "saved-secret")
+	first := a.BrowserWindows()[0]
+	setHostKeyPromptConnector(env, env.fsys)
+	if err := a.AutoConnectDefault(); err != nil {
+		t.Fatalf("AutoConnectDefault: %v", err)
+	}
+	env.pumpUntil("auto-connect host-key prompt", func() bool { return a.PendingHostKey.Peek() != nil })
+	if req := a.PendingHostKey.Peek(); req.WindowID != first.ID {
+		t.Fatalf("auto-connect HostKeyRequest.WindowID = %q, want first window %q", req.WindowID, first.ID)
+	}
+	a.AnswerHostKey(true)
+	env.waitConnected("auto-connected through first window")
+}
+
+func TestReconnectAndBannerActionsUseTargetWindow(t *testing.T) {
+	t.Run("ReconnectForWindow", func(t *testing.T) {
+		env, fsys, _, peer := newTwoWindowConnectedEnv(t)
+		a := env.app
+		a.handleTransportError(a.gen, remote.Wrap(remote.KindDisconnected, "read", errors.New("lost")))
+		setHostKeyPromptConnector(env, fsys)
+		if err := a.ReconnectForWindow(peer.ID); err != nil {
+			t.Fatalf("ReconnectForWindow: %v", err)
+		}
+		env.pumpUntil("ReconnectForWindow host-key prompt", func() bool { return a.PendingHostKey.Peek() != nil })
+		if req := a.PendingHostKey.Peek(); req.WindowID != peer.ID {
+			t.Fatalf("ReconnectForWindow prompt WindowID = %q, want %q", req.WindowID, peer.ID)
+		}
+		a.AnswerHostKey(true)
+		env.waitConnected("reconnected through peer window")
+	})
+
+	t.Run("RunBannerActionForWindow ActionReconnect", func(t *testing.T) {
+		env, fsys, _, peer := newTwoWindowConnectedEnv(t)
+		a := env.app
+		a.handleTransportError(a.gen, remote.Wrap(remote.KindDisconnected, "read", errors.New("lost")))
+		if b := a.Banner.Peek(); b == nil || b.Action != ActionReconnect {
+			t.Fatalf("transport drop banner = %#v, want reconnect action", b)
+		}
+		setHostKeyPromptConnector(env, fsys)
+		a.RunBannerActionForWindow(peer.ID)
+		env.pumpUntil("banner reconnect host-key prompt", func() bool { return a.PendingHostKey.Peek() != nil })
+		if req := a.PendingHostKey.Peek(); req.WindowID != peer.ID {
+			t.Fatalf("ActionReconnect prompt WindowID = %q, want %q", req.WindowID, peer.ID)
+		}
+		a.AnswerHostKey(true)
+		env.waitConnected("reconnected through banner action")
+	})
+
+	t.Run("RunBannerActionForWindow ActionRetryConnect", func(t *testing.T) {
+		env, fsys, _, peer := newTwoWindowConnectedEnv(t)
+		a := env.app
+		a.Disconnect()
+		env.waitCloserCount(1)
+		env.connector.set(func(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
+			return nil, nil, "", remote.Wrap(remote.KindAuth, "dial", errors.New("bad auth"))
+		})
+		failIn := defaultTestInput()
+		failIn.ID = "retry-window"
+		failIn.Password = "pw"
+		failIn.RememberSecret = false
+		env.submitOK(failIn)
+		env.pumpUntil("retry-connect banner", func() bool {
+			b := a.Banner.Peek()
+			return a.Phase.Peek() == PhaseDisconnected && a.RetryAvailable.Peek() && b != nil && b.Action == ActionRetryConnect
+		})
+		setHostKeyPromptConnector(env, fsys)
+		a.RunBannerActionForWindow(peer.ID)
+		env.pumpUntil("banner retry host-key prompt", func() bool { return a.PendingHostKey.Peek() != nil })
+		if req := a.PendingHostKey.Peek(); req.WindowID != peer.ID {
+			t.Fatalf("ActionRetryConnect prompt WindowID = %q, want %q", req.WindowID, peer.ID)
+		}
+		a.AnswerHostKey(true)
+		env.waitConnected("retry-connect through banner action")
+	})
+
+	t.Run("legacy Reconnect and RunBannerAction default to first window", func(t *testing.T) {
+		env, fsys, mainWin, _ := newTwoWindowConnectedEnv(t)
+		a := env.app
+		a.handleTransportError(a.gen, remote.Wrap(remote.KindDisconnected, "read", errors.New("lost")))
+		setHostKeyPromptConnector(env, fsys)
+		if err := a.Reconnect(); err != nil {
+			t.Fatalf("legacy Reconnect: %v", err)
+		}
+		env.pumpUntil("legacy Reconnect host-key prompt", func() bool { return a.PendingHostKey.Peek() != nil })
+		if req := a.PendingHostKey.Peek(); req.WindowID != mainWin.ID {
+			t.Fatalf("legacy Reconnect prompt WindowID = %q, want first window %q", req.WindowID, mainWin.ID)
+		}
+		a.AnswerHostKey(true)
+		env.waitConnected("reconnected through legacy Reconnect")
+		a.handleTransportError(a.gen, remote.Wrap(remote.KindDisconnected, "read", errors.New("lost again")))
+		setHostKeyPromptConnector(env, fsys)
+		a.RunBannerAction()
+		env.pumpUntil("legacy RunBannerAction host-key prompt", func() bool { return a.PendingHostKey.Peek() != nil })
+		if req := a.PendingHostKey.Peek(); req.WindowID != mainWin.ID {
+			t.Fatalf("legacy RunBannerAction prompt WindowID = %q, want first window %q", req.WindowID, mainWin.ID)
+		}
+		a.AnswerHostKey(true)
+		env.waitConnected("reconnected through legacy RunBannerAction")
+	})
+}
+
+func TestHostKeyPromptContextCancelDoesNotWriteAfterShutdown(t *testing.T) {
+	env := newTestEnv(t, nil)
+	a := env.app
+	env.connector.set(func(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
+		_, err := prompt(ctx, sftpfs.HostKeyInfo{Host: cfg.Host, Port: cfg.Port, Algorithm: "ssh-ed25519", Fingerprint: "SHA256:shutdown"})
+		return nil, nil, "", err
+	})
+	env.submitOK(defaultTestInput())
+	env.pumpUntil("prompt before shutdown", func() bool { return a.PendingHostKey.Peek() != nil })
+	req := a.PendingHostKey.Peek()
+	postedBefore := env.sched.postedCount()
+	a.Shutdown()
+	env.waitQuiet("prompt context-cancel callback posted", func() bool {
+		return env.sched.postedCount() > postedBefore
+	})
+	for env.sched.runOne() {
+	}
+	if got := a.PendingHostKey.Peek(); got != req {
+		t.Fatalf("post-Shutdown prompt callback wrote signal: got %#v, want %#v", got, req)
+	}
+}
+
+func TestNonShutdownCloseIsAsyncAndShutdownWaitsForIt(t *testing.T) {
+	home := "/home/tester"
+	fsys := newFakeFS(home)
+	fsys.setDir(home)
+	env := newTestEnv(t, fsys)
+	a := env.app
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	release := func() { closeChannelOnce(releaseClose, &releaseOnce) }
+	defer release()
+	env.closer.onClose = func() {
+		enterOnce.Do(func() { close(closeEntered) })
+		<-releaseClose
+	}
+	env.connectOK()
+	streamAddr := a.stream.Addr()
+
+	disconnectDone := make(chan struct{})
+	go func() {
+		a.Disconnect()
+		close(disconnectDone)
+	}()
+	waitClosed(t, disconnectDone, "Disconnect must not block on socket Close")
+	waitClosed(t, closeEntered, "background session Close entered")
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		a.Shutdown()
+		close(shutdownDone)
+	}()
+	env.waitQuiet("stream listener closed before background wait", func() bool {
+		conn, err := net.DialTimeout("tcp", streamAddr, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return false
+		}
+		return true
+	})
+	select {
+	case <-shutdownDone:
+		t.Fatal("Shutdown returned while a tracked background session Close was still blocked")
+	default:
+	}
+	release()
+	waitClosed(t, shutdownDone, "Shutdown waited for background session Close")
+	if env.closer.count() != 1 {
+		t.Fatalf("session closer calls = %d, want 1", env.closer.count())
+	}
+}
+
+func TestShutdownClearsUploadStateWithoutWritingSignals(t *testing.T) {
+	env := newTestEnv(t, nil)
+	a := env.app
+	activeCanceled, queuedCanceled := false, false
+	active := &uploadBatch{id: 1, cancel: func() { activeCanceled = true }}
+	queued := &uploadBatch{id: 2, cancel: func() { queuedCanceled = true }}
+	a.uploadActive = active
+	a.uploadQueue = []*uploadBatch{queued}
+	uploadBefore := &UploadState{Name: "active.txt"}
+	promptBefore := &UploadPrompt{ID: 1, WindowID: "win-1"}
+	a.Upload.Set(uploadBefore)
+	a.UploadPrompt.Set(promptBefore)
+	a.Shutdown()
+	if !activeCanceled || !queuedCanceled {
+		t.Fatalf("Shutdown upload cancellation active=%v queued=%v, want both true", activeCanceled, queuedCanceled)
+	}
+	if a.uploadActive != nil || a.uploadQueue != nil {
+		t.Fatalf("Shutdown left upload fields active=%v queue=%v", a.uploadActive, a.uploadQueue)
+	}
+	if a.Upload.Peek() != uploadBefore || a.UploadPrompt.Peek() != promptBefore {
+		t.Fatalf("Shutdown wrote upload signals: upload=%#v prompt=%#v", a.Upload.Peek(), a.UploadPrompt.Peek())
 	}
 }

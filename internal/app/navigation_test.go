@@ -985,3 +985,92 @@ func TestTabEntriesShareReadOnlyListingWhenNothingFiltered(t *testing.T) {
 		t.Fatalf("tab entries after showing hidden = %v, want %v", got, entryPaths(before))
 	}
 }
+
+func TestClosedTabNavigationMethodsAreNoOps(t *testing.T) {
+	f := newBrowserFixture(t)
+	f.env.connectOK()
+	a := f.a
+	main := a.BrowserWindows()[0]
+	tab := main.ActiveTabPeek()
+	tab.NavigateTo(f.docs)
+	f.env.waitTabReady("closed-tab history docs", tab, f.docs)
+	tab.NavigateTo(f.sub)
+	f.env.waitTabReady("closed-tab history sub", tab, f.sub)
+	tab.Back()
+	f.env.waitTabReady("closed-tab history back to docs", tab, f.docs)
+	if len(tab.back) != 1 || len(tab.forward) != 1 || !tab.CanBack.Peek() || !tab.CanForward.Peek() {
+		t.Fatalf("history fixture back=%v forward=%v flags=%v/%v", tab.back, tab.forward, tab.CanBack.Peek(), tab.CanForward.Peek())
+	}
+
+	main.CloseTab(0)
+	if !tab.closed {
+		t.Fatal("CloseTab did not mark tab closed")
+	}
+	wantPath := tab.CurrentPath.Peek()
+	wantEntries := append([]remote.Entry(nil), tab.Entries.Peek()...)
+	wantBack := append([]string(nil), tab.back...)
+	wantForward := append([]string(nil), tab.forward...)
+	wantCanBack, wantCanForward := tab.CanBack.Peek(), tab.CanForward.Peek()
+	listCallsBefore := append([]string(nil), f.fsys.listCallSnapshot()...)
+	viewersBefore := len(a.Viewers())
+
+	if err := tab.OpenAddress(f.etc); err == nil {
+		t.Fatal("closed tab OpenAddress unexpectedly succeeded")
+	}
+	tab.Back()
+	tab.Forward()
+	tab.Up()
+	tab.Refresh()
+	tab.GoHome()
+	tab.GoRoot()
+	tab.NavigateTo(f.etc)
+	tab.OpenAddress(f.etc + "\x00bad")
+
+	if tab.CurrentPath.Peek() != wantPath || tab.NavPhase.Peek() != NavReady || tab.NavError.Peek() != "" {
+		t.Fatalf("closed tab navigation changed state: path=%q phase=%v err=%q", tab.CurrentPath.Peek(), tab.NavPhase.Peek(), tab.NavError.Peek())
+	}
+	if !reflect.DeepEqual(tab.back, wantBack) || !reflect.DeepEqual(tab.forward, wantForward) || tab.CanBack.Peek() != wantCanBack || tab.CanForward.Peek() != wantCanForward {
+		t.Fatalf("closed tab navigation changed history: back=%v forward=%v flags=%v/%v", tab.back, tab.forward, tab.CanBack.Peek(), tab.CanForward.Peek())
+	}
+	if !reflect.DeepEqual(tab.Entries.Peek(), wantEntries) {
+		t.Fatalf("closed tab navigation changed entries: %v", entryNames(tab.Entries.Peek()))
+	}
+	if got := f.fsys.listCallSnapshot(); !reflect.DeepEqual(got, listCallsBefore) {
+		t.Fatalf("closed tab navigation triggered List: %v -> %v", listCallsBefore, got)
+	}
+	if len(a.Viewers()) != viewersBefore || a.Download.Peek() != nil {
+		t.Fatalf("closed tab navigation opened work: viewers=%d download=%#v", len(a.Viewers()), a.Download.Peek())
+	}
+}
+
+func TestNavigationRejectsNULPaths(t *testing.T) {
+	f := newBrowserFixture(t)
+	f.env.connectOK()
+	a := f.a
+	tab := a.primaryTab()
+	wantPath := tab.CurrentPath.Peek()
+	wantEntries := append([]remote.Entry(nil), tab.Entries.Peek()...)
+	wantBack := append([]string(nil), tab.back...)
+	wantForward := append([]string(nil), tab.forward...)
+	listCallsBefore := append([]string(nil), f.fsys.listCallSnapshot()...)
+	const bad = "/home/alice/\x00bad"
+
+	if err := a.OpenAddress(bad); err == nil {
+		t.Fatal("App.OpenAddress with NUL unexpectedly succeeded")
+	}
+	if err := tab.OpenAddress(bad); err == nil {
+		t.Fatal("BrowserTab.OpenAddress with NUL unexpectedly succeeded")
+	}
+	tab.NavigateTo(bad)
+	tab.NavigateTo(bad + "/..")
+
+	if tab.CurrentPath.Peek() != wantPath || tab.NavPhase.Peek() != NavReady || tab.NavError.Peek() != "" {
+		t.Fatalf("NUL navigation changed state: path=%q phase=%v err=%q", tab.CurrentPath.Peek(), tab.NavPhase.Peek(), tab.NavError.Peek())
+	}
+	if !reflect.DeepEqual(tab.Entries.Peek(), wantEntries) || !reflect.DeepEqual(tab.back, wantBack) || !reflect.DeepEqual(tab.forward, wantForward) {
+		t.Fatalf("NUL navigation changed listing/history: entries=%v back=%v forward=%v", entryNames(tab.Entries.Peek()), tab.back, tab.forward)
+	}
+	if got := f.fsys.listCallSnapshot(); !reflect.DeepEqual(got, listCallsBefore) {
+		t.Fatalf("NUL navigation triggered List: %v -> %v", listCallsBefore, got)
+	}
+}

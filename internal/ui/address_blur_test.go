@@ -419,8 +419,10 @@ func TestAddressEditingEscapeAndEnter(t *testing.T) {
 		t.Errorf("cancelled draft still visible; texts: %q", tt.Texts())
 	}
 
-	// Clicking the address bar's own padding while editing resets the draft
-	// to the committed path and selects it, as Ctrl+L does.
+	// Clicking the address bar's outer padding while editing is a click
+	// outside the text field: it leaves editing without navigating and
+	// without silently resetting the editor back to the committed path.
+	// (The outer row no longer carries the click-to-edit handler.)
 	addressBlurStartWithShortcut(t, tt, "/home/u")
 	tt.Type("/tmp")
 	tt.Frame()
@@ -430,13 +432,17 @@ func TestAddressEditingEscapeAndEnter(t *testing.T) {
 	}
 	tt.ClickAt(mgo.Point{X: r.X + 2, Y: r.Y + r.H/2})
 	tt.Frame()
-	field, ok := tt.AccessByRole(mgo.RoleTextField, "远程路径")
-	if !ok || field.Value != "/home/u" || !tt.Focused("远程路径") {
-		t.Errorf("clicking the address bar while editing should reset the draft to the committed path: ok=%v value=%q focused=%v", ok, field.Value, tt.Focused("远程路径"))
+	if tt.HasExactText("远程路径") {
+		t.Errorf("clicking the address bar padding while editing should leave editing, not restart it; texts: %q", tt.Texts())
 	}
+	addressBlurWantHome(t, tt, tab)
+	// Ctrl+L starts again from the committed path, fully selected, so typing
+	// replaces it.
+	addressBlurStartWithShortcut(t, tt, "/home/u")
 	tt.Type("x")
 	tt.Frame()
-	if field, ok = tt.AccessByRole(mgo.RoleTextField, "远程路径"); !ok || field.Value != "x" {
+	field, ok := tt.AccessByRole(mgo.RoleTextField, "远程路径")
+	if !ok || field.Value != "x" {
 		t.Errorf("reloaded path should be fully selected so typing replaces it: ok=%v value=%q", ok, field.Value)
 	}
 

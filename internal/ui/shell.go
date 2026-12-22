@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	mygo "github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -50,7 +51,7 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 			mgr.attachBrowser(win, native)
 		}
 
-		connUI := newConnectionUI(a)
+		connUI := newConnectionUI(a, win.ID)
 		connUI.Dialogs()
 		settingsUI := newSettingsUI(a)
 		settingsUI.Dialogs()
@@ -62,6 +63,7 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 		mgo.OnCleanup(func() {
 			dragCtl.close()
 			uploadUI.close()
+			connUI.close()
 			mgr.browserClosed(win)
 		})
 		// Persist the table's column order and widths as the user changes
@@ -79,7 +81,19 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 			}
 			a.SaveTableLayout(layout)
 		}, mgo.TableLayout.Equal)
-		browserShortcuts(win, mgr)
+		browserShortcuts(a, win, mgr)
+		// The upload overlay belongs to the current connection and active
+		// tab; disconnect or switching tabs clears any hover state left over.
+		mgo.Watch(func() app.Phase { return a.Phase.Get() }, func(phase, prev app.Phase) {
+			if phase != prev && phase != app.PhaseConnected {
+				dropOver.Set(false)
+			}
+		})
+		mgo.Watch(func() *app.BrowserTab { return win.ActiveTab() }, func(tab, prev *app.BrowserTab) {
+			if tab != prev {
+				dropOver.Set(false)
+			}
+		})
 
 		if native != nil {
 			mgo.Watch(func() string { return browserWindowTitle(win) }, func(title, _ string) {
@@ -96,7 +110,7 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 		// to the active tab's currently displayed directory. The handlers sit
 		// on the window root so a drop anywhere in the content area counts.
 		root.OnDataDragOver(func(offer transfer.Offer, over bool) {
-			dropOver.Set(over && a.Phase.Peek() == app.PhaseConnected && win.ActiveTabPeek() != nil)
+			dropOver.Set(acceptsUploadDrag(a, win, offer.Files, over))
 		}).OnDataDrop(transfer.DropOptions{
 			Formats:    []transfer.Format{transfer.FileList},
 			Operations: transfer.Copy,
@@ -108,37 +122,64 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 			}
 			handleBrowserDrop(a, win, files)
 		}).OnFileDragOver(func(over bool) {
-			dropOver.Set(over && a.Phase.Peek() == app.PhaseConnected && win.ActiveTabPeek() != nil)
+			dropOver.Set(acceptsUploadDrag(a, win, nil, over))
 		}).OnFileDrop(func(files []string) {
 			dropOver.Set(false)
 			handleBrowserDrop(a, win, files)
 		})
 		root.Children(func() {
 			browserTabBar(a, win, mgr)
-			shellBanner(a)
-			mgo.DynamicOn(func() *app.BrowserTab {
-				return win.ActiveTab()
-			}, func(tab *app.BrowserTab) {
-				if tab == nil {
-					mgo.Box().Style(s.Width(s.Fill), s.Grow(1), s.Background(s.Palette.Surface))
-					return
-				}
-				mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-					shellToolbar(a, tab)
-					mgo.Row().Style(
-						s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch),
-					).Children(func() {
-						shellSidebar(a, tab, connUI, settingsUI)
-						mgo.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+			shellBanner(a, win.ID)
+			// The sidebar is made once per window, outside the active-tab
+			// branch, so switching tabs never rebuilds it (nor loses its
+			// scroll position). Toolbar, list pane and status bar follow the
+			// active tab; each binds the active tab on its own.
+			mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+				mgo.DynamicOn(func() *app.BrowserTab {
+					return win.ActiveTab()
+				}, func(tab *app.BrowserTab) {
+					if tab != nil {
+						shellToolbar(a, tab)
+					}
+				})
+				mgo.Row().Style(
+					s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch),
+				).Children(func() {
+					shellSidebar(a, win, connUI, settingsUI)
+					mgo.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+						mgo.DynamicOn(func() *app.BrowserTab {
+							return win.ActiveTab()
+						}, func(tab *app.BrowserTab) {
+							if tab == nil {
+								mgo.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Surface))
+								return
+							}
 							shellListPane(a, tab, connUI, dropOver, dragCtl)
 						})
 					})
-					shellStatusBar(a, tab)
+				})
+				mgo.DynamicOn(func() *app.BrowserTab {
+					return win.ActiveTab()
+				}, func(tab *app.BrowserTab) {
+					if tab != nil {
+						shellStatusBar(a, tab)
+					}
 				})
 			})
 		})
 	}
 }
+
+// saveDownloadDialog is the native Save dialog used by the download flow.
+// Tests replace it to exercise the async path without opening a native modal.
+var saveDownloadDialog = func(opts mygo.SaveDialogOptions) (string, error) {
+	return mygo.Dialog.Save(opts)
+}
+
+// downloadDialogOpen guards against stacking several native Save dialogs:
+// one download dialog runs at a time per process. It is UI-thread state,
+// reset before the posted callback returns on every exit path.
+var downloadDialogOpen atomic.Bool
 
 // startDownloadDialogForEntry asks for a local destination with the native
 // Save dialog and starts downloading entry to it.
@@ -147,19 +188,27 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 // goroutine; the result returns to the window that opened it through that
 // window's context.
 func startDownloadDialogForEntry(a *app.App, entry remote.Entry) {
+	if a == nil || !downloadDialogOpen.CompareAndSwap(false, true) {
+		return
+	}
 	ctx := mgo.Current()
 	win := mygo.CurrentWindow()
+	// Capture the connection generation before the modal dialog opens. The
+	// answer may arrive after a disconnect/reconnect to another host; the
+	// download must never silently read the same path from a different session.
+	gen := a.SessionGen()
 	defaultPath := entry.Name
 	if downloads, err := mygo.App.Path(mygo.PathDownloads); err == nil && downloads != "" {
 		defaultPath = filepath.Join(downloads, entry.Name)
 	}
 	go func() {
-		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+		path, err := saveDownloadDialog(mygo.SaveDialogOptions{
 			Parent:      win,
 			Title:       "下载到本地",
 			DefaultPath: defaultPath,
 		})
 		ctx.Post(func() {
+			downloadDialogOpen.Store(false)
 			if err != nil {
 				a.ShowError("无法打开保存对话框：" + err.Error())
 				return
@@ -167,9 +216,9 @@ func startDownloadDialogForEntry(a *app.App, entry remote.Entry) {
 			if path == "" {
 				return // canceled: nothing changes
 			}
-			// StartDownloadEntry re-checks the connection and running
-			// download; failures are reported through the app's banner.
-			_ = a.StartDownloadEntry(entry, path)
+			// StartDownloadEntryForGen drops a stale generation silently (no
+			// banner, no download); live failures still reach the app's banner.
+			_ = a.StartDownloadEntryForGen(gen, entry, path)
 		})
 	}()
 }
@@ -233,7 +282,7 @@ func sortedStringKeys(keys []string) []string {
 // shellBanner shows the app's current message as a Fluent-style info bar above
 // the content. It takes no room when the banner is nil, so it never covers
 // the controls below.
-func shellBanner(a *app.App) {
+func shellBanner(a *app.App, windowID string) {
 	mgo.DynamicOn(func() *app.Banner { return a.Banner.Get() }, func(b *app.Banner) {
 		if b == nil {
 			return
@@ -251,11 +300,11 @@ func shellBanner(a *app.App) {
 			switch b.Action {
 			case app.ActionReconnect:
 				mgo.PrimaryButton("重连").Tooltip("使用同一连接资料重新连接").
-					OnClick(a.RunBannerAction).
+					OnClick(func() { a.RunBannerActionForWindow(windowID) }).
 					Style(s.NoWrap(true), s.Shrink(0), s.Height(28), s.Padding(0, 12), s.Radius(6))
 			case app.ActionRetryConnect:
 				mgo.PrimaryButton("重试").Tooltip("使用刚才的连接资料重试").
-					OnClick(a.RunBannerAction).
+					OnClick(func() { a.RunBannerActionForWindow(windowID) }).
 					Style(s.NoWrap(true), s.Shrink(0), s.Height(28), s.Padding(0, 12), s.Radius(6))
 			}
 			mgo.Button("").Label("关闭").Tooltip("关闭此通知").

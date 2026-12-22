@@ -164,7 +164,11 @@ func connTestMount(
 		ctx := mgo.Current()
 		a.Attach(ctx.Post, ctx.After)
 		installNotices(a, "", true)
-		h.conn = newConnectionUI(a)
+		windowID := ""
+		if wins := a.BrowserWindows(); len(wins) > 0 {
+			windowID = wins[0].ID
+		}
+		h.conn = newConnectionUI(a, windowID)
 		h.conn.Dialogs()
 		mgo.OnCleanup(func() { a.Shutdown() })
 	}, 900, 560)
@@ -960,8 +964,11 @@ func TestConnectionDialogSelectSavedAndDelete(t *testing.T) {
 		t.Errorf("server-b should keep RememberSecret checked")
 	}
 
-	// Edit and connect: the profile is updated in place and reuses its secret.
+	// Edit and connect: the profile is updated in place. Because the target
+	// host changed, the old host's saved password is not reused; the user
+	// types the new target's password (app-side P1-7 rule).
 	h.replaceField("主机", "changed.example")
+	h.replaceField("密码", "pw-b-new")
 	h.tt.Click("连接")
 	if h.conn.Open.Peek() {
 		t.Fatalf("connect after editing should close the manager")
@@ -988,10 +995,10 @@ func TestConnectionDialogSelectSavedAndDelete(t *testing.T) {
 		}
 	}
 	h.waitFor("connector call", func() bool { return h.connector.calls() == 1 })
-	if got := h.connector.lastConfig(); got.Host != "changed.example" || got.Password != "pw-b" {
+	if got := h.connector.lastConfig(); got.Host != "changed.example" || got.Password != "pw-b-new" {
 		t.Errorf("connector config after edit = %+v", got)
 	}
-	if v, ok := secrets.value(pwB); !ok || v != "pw-b" {
+	if v, ok := secrets.value(pwB); !ok || v != "pw-b-new" {
 		t.Errorf("saved password for b changed: %q, %v", v, ok)
 	}
 	h.waitFor("phase disconnected", func() bool { return h.a.Phase.Peek() == app.PhaseDisconnected })

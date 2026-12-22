@@ -8,6 +8,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -45,11 +47,12 @@ type dragStageItem struct {
 }
 
 type dragStager struct {
-	mu    sync.Mutex
-	root  string
-	items map[string]*dragStageItem
-	sem   chan struct{}
-	next  uint64
+	mu     sync.Mutex
+	root   string
+	items  map[string]*dragStageItem
+	sem    chan struct{}
+	next   uint64
+	closed bool
 }
 
 func newDragStager() *dragStager {
@@ -63,6 +66,10 @@ func dragStageKey(e remote.Entry) string {
 	return fmt.Sprintf("%s\x00%d\x00%d", e.Path, e.Size, e.ModTime.UnixNano())
 }
 
+func dragStageKeyForGen(gen uint64, e remote.Entry) string {
+	return fmt.Sprintf("%d\x00%s\x00%d\x00%d", gen, e.Path, e.Size, e.ModTime.UnixNano())
+}
+
 // EnsureDragOut returns local staged copies of entries for a native drag to
 // other applications. When every entry is already staged it returns the files
 // immediately. Otherwise it starts bounded background copies and returns
@@ -72,6 +79,10 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 	if len(entries) == 0 {
 		return nil, nil, false
 	}
+	// The background workers and completion callback outlive this call;
+	// snapshot the caller's slice so later caller mutations cannot change the
+	// staged entries or their order.
+	entries = slices.Clone(entries)
 	for _, e := range entries {
 		if !isOrdinaryFile(e) {
 			return nil, errors.New("只能拖出普通文件"), false
@@ -89,6 +100,10 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errors.New("无法准备拖出文件"), false
+	}
 	if s.root == "" {
 		root, rootErr := os.MkdirTemp("", "linux-file-look-drag-")
 		if rootErr != nil {
@@ -101,7 +116,7 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 	var start []*dragStageItem
 	allDone := true
 	for i, e := range entries {
-		key := dragStageKey(e)
+		key := dragStageKeyForGen(gen, e)
 		it := s.items[key]
 		if it == nil {
 			s.next++
@@ -171,7 +186,7 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 				if onReady != nil {
 					canceled := ctx.Err()
 					a.dispatch(func() {
-						if !a.closed {
+						if !a.closed && gen == a.gen && a.Phase.Peek() == PhaseConnected {
 							onReady(nil, canceled)
 						}
 					})
@@ -202,7 +217,7 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 			return
 		}
 		a.dispatch(func() {
-			if a.closed {
+			if a.closed || gen != a.gen || a.Phase.Peek() != PhaseConnected {
 				return
 			}
 			if firstErr != nil {
@@ -219,17 +234,33 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 // private .part file that is renamed into place only after a complete read;
 // any failure or cancellation removes the partial file.
 func (a *App) stageDragFile(ctx context.Context, fs remote.FS, item *dragStageItem) error {
+	s := a.dragStage
+	if s == nil {
+		return errors.New("无法准备拖出文件")
+	}
 	select {
-	case a.dragStage.sem <- struct{}{}:
+	case s.sem <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	defer func() { <-a.dragStage.sem }()
+	defer func() { <-s.sem }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	dir := filepath.Dir(item.localPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	// Serialize directory creation with cleanupDragStaging's closed flag so a
+	// staged copy can never recreate the staging root after Shutdown removed it.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("应用正在退出")
+	}
+	mkdirErr := os.MkdirAll(dir, 0o700)
+	s.mu.Unlock()
+	if mkdirErr != nil {
+		return mkdirErr
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	part := item.localPath + ".part"
@@ -314,9 +345,17 @@ func (a *App) stageDragFile(ctx context.Context, fs remote.FS, item *dragStageIt
 		_ = os.Remove(part)
 		return err
 	}
-	if err := os.Rename(part, item.localPath); err != nil {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
 		_ = os.Remove(part)
-		return err
+		return errors.New("应用正在退出")
+	}
+	renameErr := os.Rename(part, item.localPath)
+	s.mu.Unlock()
+	if renameErr != nil {
+		_ = os.Remove(part)
+		return renameErr
 	}
 	a.logf("drag stage ready path=%q bytes=%d", item.entry.Path, written)
 	return nil
@@ -336,11 +375,73 @@ func (a *App) IsStagedDragPath(p string) bool {
 	if root == "" {
 		return false
 	}
-	rel, err := filepath.Rel(root, p)
-	if err != nil || rel == "." || filepath.IsAbs(rel) {
+	root = stagedComparablePath(root)
+	p = stagedComparablePath(p)
+	if root == "" || p == "" {
 		return false
 	}
+	rel, err := filepath.Rel(root, p)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// stagedComparablePath converts a local path to an absolute, symlink-resolved
+// form for containment checks. On Windows it also folds case; resolving the
+// longest existing ancestor expands 8.3 short components even when p itself is
+// not created yet.
+func stagedComparablePath(p string) string {
+	if strings.IndexByte(p, 0) >= 0 {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	p = filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	} else {
+		p = resolveExistingPathPrefix(p)
+	}
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return filepath.Clean(p)
+}
+
+func resolveExistingPathPrefix(p string) string {
+	dir := p
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return p
+		}
+		tail = append(tail, filepath.Base(dir))
+		dir = parent
+	}
+}
+
+// clearDragStageItems drops the in-memory cache index without touching copies
+// already delivered to Explorer. Those local files stay until Shutdown.
+func (a *App) clearDragStageItems() {
+	if a == nil || a.dragStage == nil {
+		return
+	}
+	s := a.dragStage
+	s.mu.Lock()
+	s.items = make(map[string]*dragStageItem)
+	s.mu.Unlock()
 }
 
 // cleanupDragStaging removes the session staging directory. Called on
@@ -351,6 +452,7 @@ func (a *App) cleanupDragStaging() {
 		return
 	}
 	s.mu.Lock()
+	s.closed = true
 	root := s.root
 	s.root = ""
 	s.items = make(map[string]*dragStageItem)
@@ -389,6 +491,7 @@ func stagedLocalName(name string) string {
 	if i := strings.IndexByte(stem, '.'); i >= 0 {
 		stem = stem[:i]
 	}
+	stem = strings.TrimRight(stem, " ")
 	if reservedWindowsNames[stem] {
 		out = "_" + out
 	}

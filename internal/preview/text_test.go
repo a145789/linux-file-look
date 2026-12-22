@@ -403,6 +403,72 @@ func TestReadTextKnownSizeBoundariesAndNoOverread(t *testing.T) {
 	})
 }
 
+func TestReadTextKnownSizeShrunkFileIsNotTruncated(t *testing.T) {
+	t.Run("shrunk below limit ends with normal EOF", func(t *testing.T) {
+		raw := append(bytes.Repeat([]byte{'s'}, TextSniffBytes), bytes.Repeat([]byte{'t'}, 64<<10)...)
+		if len(raw) >= TextLimit {
+			t.Fatalf("fixture length %d must stay below TextLimit", len(raw))
+		}
+		r := &trackingReaderAt{data: raw}
+		got, err := ReadText(r, int64(TextLimit*2))
+		if err != nil {
+			t.Fatalf("ReadText returned error: %v", err)
+		}
+		if got.Truncated {
+			t.Fatalf("Truncated = true for a file that shrank to %d bytes below TextLimit", len(raw))
+		}
+		if got.Binary || got.Empty || got.Text != string(raw) {
+			t.Fatalf("unexpected result: Binary=%v Empty=%v len=%d", got.Binary, got.Empty, len(got.Text))
+		}
+		if got.BytesRead != int64(len(raw)) || r.totalRead != int64(len(raw)) {
+			t.Fatalf("BytesRead=%d totalRead=%d, want %d", got.BytesRead, r.totalRead, len(raw))
+		}
+		if r.maxRequestedEnd != TextLimit {
+			t.Fatalf("maxRequestedEnd=%d, want %d (bounded by TextLimit)", r.maxRequestedEnd, TextLimit)
+		}
+	})
+
+	t.Run("shrunk to empty after size was reported", func(t *testing.T) {
+		r := &trackingReaderAt{data: nil}
+		got, err := ReadText(r, int64(TextLimit*2))
+		if err != nil {
+			t.Fatalf("ReadText returned error: %v", err)
+		}
+		if got != (TextResult{Empty: true}) {
+			t.Fatalf("ReadText = %+v, want Empty with Truncated=false", got)
+		}
+	})
+
+	t.Run("shrunk to exactly limit reads full limit and reports truncated", func(t *testing.T) {
+		// The source now has exactly TextLimit bytes; the full limit is read
+		// and the stale larger size says there is (or may be) more content.
+		raw := bytes.Repeat([]byte{'u'}, TextLimit)
+		r := &trackingReaderAt{data: raw}
+		got, err := ReadText(r, int64(TextLimit+1))
+		if err != nil {
+			t.Fatalf("ReadText returned error: %v", err)
+		}
+		if !got.Truncated || len(got.Text) != TextLimit || got.BytesRead != TextLimit {
+			t.Fatalf("Truncated=%v len=%d BytesRead=%d, want truncated full limit", got.Truncated, len(got.Text), got.BytesRead)
+		}
+	})
+
+	t.Run("text at limit with larger declared size stays truncated", func(t *testing.T) {
+		raw := bytes.Repeat([]byte{'v'}, TextLimit)
+		r := &trackingReaderAt{data: raw}
+		got, err := ReadText(r, int64(len(raw)+100))
+		if err != nil {
+			t.Fatalf("ReadText returned error: %v", err)
+		}
+		if !got.Truncated || got.Text != string(raw) || got.BytesRead != TextLimit {
+			t.Fatalf("Truncated=%v len=%d BytesRead=%d, want full limit marked truncated", got.Truncated, len(got.Text), got.BytesRead)
+		}
+		if r.maxRequestedEnd != TextLimit || r.totalRead != TextLimit {
+			t.Fatalf("read past limit: requestedEnd=%d total=%d", r.maxRequestedEnd, r.totalRead)
+		}
+	})
+}
+
 func TestReadTextUnknownSizeProbe(t *testing.T) {
 	t.Run("exactly limit has no next byte", func(t *testing.T) {
 		raw := bytes.Repeat([]byte{'f'}, TextLimit)

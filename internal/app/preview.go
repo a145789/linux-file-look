@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sort"
 	"sync/atomic"
@@ -72,7 +73,6 @@ type Viewer struct {
 	kind     preview.Kind
 	Preview  *ui.Signal[*PreviewModel]
 
-	gen    uint64
 	req    uint64
 	cancel context.CancelFunc
 	gate   *previewGate
@@ -249,7 +249,7 @@ func (v *Viewer) Retry() {
 		return
 	}
 	a.logf("viewer retry id=%s path=%q", v.ID, v.entry.Path)
-	v.reload(true)
+	v.reloadInternal(true, true)
 }
 
 // reload cancels any in-flight read, revokes the current video token and
@@ -257,6 +257,10 @@ func (v *Viewer) Retry() {
 // viewer is still in its initial idle state, callers get the loading state
 // before any window is opened.
 func (v *Viewer) reload(announce bool) {
+	v.reloadInternal(announce, false)
+}
+
+func (v *Viewer) reloadInternal(announce, refreshSize bool) {
 	a := v.app
 	if a.closed || v.closed {
 		return
@@ -293,18 +297,62 @@ func (v *Viewer) reload(announce bool) {
 	base := previewBase(entry, ordinary)
 	kind := v.kind
 
-	switch kind {
-	case preview.KindVideo:
-		v.startVideo(fs)
-		return
-
-	case preview.KindOther:
+	if kind == preview.KindOther {
 		m := base
 		m.Phase = PreviewUnsupported
 		m.Kind = PreviewOther
 		m.Message = "不支持预览此类型"
 		v.Preview.Set(&m)
 		a.logf("viewer unsupported id=%s path=%q", v.ID, entry.Path)
+		return
+	}
+	if refreshSize {
+		// Retry refreshes metadata off the UI thread before reading or
+		// activating the video stream, so a file that changed size can
+		// recover instead of failing forever against stale listing metadata.
+		m := base
+		m.Phase = PreviewLoading
+		m.Kind = previewKindOf(kind)
+		m.Message = "正在加载…"
+		v.Preview.Set(&m)
+		ctx, cancel := context.WithCancel(a.connCtx)
+		v.cancel = cancel
+		a.logf("viewer retry stat id=%s path=%q", v.ID, entry.Path)
+		a.background.Add(1)
+		go func() {
+			defer a.background.Done()
+			stat, err := fs.Stat(ctx, entry.Path)
+			cancel()
+			a.dispatch(func() {
+				if a.closed || v.closed || gen != a.gen || req != v.req || a.Phase.Peek() != PhaseConnected {
+					return
+				}
+				v.cancel = nil
+				if err != nil {
+					if errors.Is(err, context.Canceled) || remote.IsCanceled(err) {
+						return
+					}
+					if remote.IsDisconnect(err) || errors.Is(err, context.DeadlineExceeded) {
+						a.handleTransportError(gen, err)
+						return
+					}
+					m := base
+					m.Phase = PreviewError
+					m.Kind = previewKindOf(kind)
+					m.Message = previewReadMessage(err)
+					m.CanRetry = true
+					v.Preview.Set(&m)
+					a.logf("viewer retry stat failed id=%s path=%q err=%v", v.ID, entry.Path, err)
+					return
+				}
+				v.entry.Size = stat.Size
+				v.reload(true)
+			})
+		}()
+		return
+	}
+	if kind == preview.KindVideo {
+		v.startVideo(fs)
 		return
 	}
 
@@ -439,6 +487,9 @@ func (a *App) runPreviewTask(ctx context.Context, gate *previewGate, epoch uint6
 	}
 	defer release()
 
+	if kind == preview.KindImage && entry.Size > preview.ImageMaxBytes {
+		return nil, preview.ErrImageTooLarge
+	}
 	reader, err := fs.Open(ctx, entry.Path)
 	if err != nil {
 		return nil, err
@@ -514,6 +565,9 @@ func readAtFull(ctx context.Context, r io.ReaderAt, buf []byte) error {
 			chunk = chunk[:readAtFullChunk]
 		}
 		n, err := r.ReadAt(chunk, offset)
+		if n < 0 || n > len(chunk) {
+			return fmt.Errorf("preview: ReadAt returned invalid byte count %d for buffer length %d", n, len(chunk))
+		}
 		if n > 0 {
 			offset += int64(n)
 			buf = buf[n:]

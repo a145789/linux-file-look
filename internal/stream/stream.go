@@ -8,6 +8,10 @@
 // revoke every registered token. Every HTTP request opens its own independent
 // read-only remote handle and serves bytes from it with HTTP Range semantics,
 // without buffering the whole file or writing temporary copies to disk.
+//
+// Token secrecy rests on 192 bits of crypto/rand entropy per ID plus the
+// 127.0.0.1-only listener; token lookup through a Go map is not constant-time
+// (see sameToken).
 package stream
 
 import (
@@ -209,7 +213,12 @@ func (s *Service) Activate(fs remote.FS, remotePath string, size int64) (Token, 
 
 // Revoke cancels and forgets the active token whose ID matches tokenID. Other
 // active tokens are unaffected, and a non-matching or already-revoked ID is a
-// no-op. Matching uses a constant-time comparison.
+// no-op.
+//
+// The s.active map probe is not constant-time; the sameToken comparison only
+// double-checks the entry the map returned and is not a timing defense. What
+// keeps tokens safe is their 192-bit crypto/rand entropy together with the
+// 127.0.0.1 loopback-only listener, not a constant-time lookup.
 func (s *Service) Revoke(tokenID string) {
 	s.mu.Lock()
 	tok := s.active[tokenID]
@@ -275,6 +284,10 @@ func (s *Service) Close() error {
 	return s.closeErr
 }
 
+// sameToken compares two already-located token IDs in constant time. It does
+// not make the surrounding map lookup constant-time: Revoke and lookup find
+// the candidate through s.active first. Token security therefore depends on
+// ≥192-bit random IDs and the 127.0.0.1-only listener, not on this compare.
 func sameToken(a, b string) bool {
 	if len(a) != len(b) {
 		return false
@@ -292,6 +305,8 @@ func (s *Service) notifyError(tokenID string, err error) {
 }
 
 // lookup resolves a strict "/v/<token>" request path to its registered token.
+// The map probe is not constant-time (see sameToken): the unguessable 192-bit
+// random IDs on a loopback-only listener are the actual boundary here.
 func (s *Service) lookup(requestPath string) (*activeToken, bool) {
 	if !strings.HasPrefix(requestPath, routePrefix) {
 		return nil, false

@@ -1,6 +1,28 @@
+# Normalize source text to LF everywhere. Windows command wrappers stay CRLF,
+# and vendored crates / generated binaries keep their exact original bytes.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=lf
+
 # Vendored Rust crates carry cargo checksum hashes of their original LF files.
 # Keep them byte-for-byte unchanged on Windows checkouts so offline builds
 # can verify the vendor directory.
 helper/vendor/** -text
+
+# Embedded Linux helpers, artifacts and test fixtures are binary.
+internal/thumbhelper/assets/lfl-thumb-helper-linux-* binary
+*.exe binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.bmp binary
+*.svg binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+
 # helper/build.ps1 writes this manifest with LF line endings.
-internal/thumbhelper/assets/manifest.json -text
+internal/thumbhelper/assets/manifest.json text eol=lf

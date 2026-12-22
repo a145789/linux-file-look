@@ -52,6 +52,18 @@ const (
 	// connection is still allowed for this session, but the user will be
 	// prompted again next time.
 	HostKeyNotSavedWarning = "主机指纹未能保存，下次会再次询问"
+
+	// maxPrivateKeyBytes bounds how much of a local private-key file is read
+	// into memory during key authentication.
+	maxPrivateKeyBytes = 1 << 20
+)
+
+// SSH application-level keepalive settings. Tests may shorten these package
+// variables to exercise the loop deterministically.
+var (
+	sshKeepaliveInterval    = 30 * time.Second
+	sshKeepaliveTimeout     = 10 * time.Second
+	sshKeepaliveMaxFailures = 3
 )
 
 // Config describes one SFTP connection. Password and KeyPassphrase are
@@ -130,6 +142,9 @@ type Client struct {
 	closeOnce sync.Once
 	closeErr  error
 
+	keepaliveStop chan struct{}
+	keepaliveDone chan struct{}
+
 	warningMu sync.Mutex
 	warning   string
 
@@ -186,15 +201,18 @@ func (c *Client) setServerKey(key ssh.PublicKey) {
 	c.keyMu.Unlock()
 }
 
-// Close closes the SSH transport and the SFTP session. It is safe to call
-// multiple times and from multiple goroutines; subsequent calls return the
-// first result. Closing the transport also unblocks any in-flight SFTP call.
-func (c *Client) Close() error {
+// closeTransport closes the SSH transport and SFTP session once. The
+// keepalive goroutine calls it with waitKeepalive=false so it never waits on
+// itself; external Close calls wait for that goroutine to exit.
+func (c *Client) closeTransport(waitKeepalive bool) error {
 	if c == nil {
 		return nil
 	}
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
+		if c.keepaliveStop != nil {
+			close(c.keepaliveStop)
+		}
 		if c.ssh != nil {
 			c.closeErr = c.ssh.Close()
 		}
@@ -205,7 +223,17 @@ func (c *Client) Close() error {
 			_ = c.sftp.Close()
 		}
 	})
+	if waitKeepalive && c.keepaliveDone != nil {
+		<-c.keepaliveDone
+	}
 	return c.closeErr
+}
+
+// Close closes the SSH transport and the SFTP session. It is safe to call
+// multiple times and from multiple goroutines; subsequent calls return the
+// first result. Closing the transport also unblocks any in-flight SFTP call.
+func (c *Client) Close() error {
+	return c.closeTransport(true)
 }
 
 // Dial opens an SSH connection, authenticates, verifies the host key and
@@ -324,7 +352,86 @@ func Dial(ctx context.Context, cfg Config, prompt HostKeyPrompt) (*Client, error
 
 	client.ssh = sshClient
 	client.sftp = sftpClient
+	client.keepaliveStop = make(chan struct{})
+	client.keepaliveDone = make(chan struct{})
+	go runSSHKeepalive(
+		client.keepaliveStop,
+		client.keepaliveDone,
+		sshKeepaliveInterval,
+		sshKeepaliveTimeout,
+		sshKeepaliveMaxFailures,
+		func() (bool, error) {
+			ok, _, err := sshClient.SendRequest("keepalive@openssh.com", true, nil)
+			return ok, err
+		},
+		func() {
+			_ = client.closeTransport(false)
+		},
+	)
 	return client, nil
+}
+
+// runSSHKeepalive probes an otherwise idle SSH session at a low fixed rate.
+// A negative acknowledgement still proves the peer is responsive and resets
+// the failure count; transport errors or unanswered probes count toward the
+// consecutive-failure limit. Reaching the limit aborts the transport so
+// in-flight and future operations surface KindDisconnected. stop releases all
+// timers; a probe blocked in the transport is released by the caller's
+// transport close and writes to its buffered result channel.
+func runSSHKeepalive(
+	stop <-chan struct{},
+	done chan<- struct{},
+	interval, timeout time.Duration,
+	maxFailures int,
+	probe func() (bool, error),
+	abort func(),
+) {
+	defer close(done)
+	if interval <= 0 || timeout <= 0 || maxFailures <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	failures := 0
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+		result := make(chan error, 1)
+		go func() {
+			_, err := probe()
+			result <- err
+		}()
+		timer := time.NewTimer(timeout)
+		select {
+		case <-stop:
+			stopKeepaliveTimer(timer)
+			return
+		case err := <-result:
+			stopKeepaliveTimer(timer)
+			if err == nil {
+				failures = 0
+				continue
+			}
+		case <-timer.C:
+		}
+		failures++
+		if failures >= maxFailures {
+			abort()
+			return
+		}
+	}
+}
+
+func stopKeepaliveTimer(timer *time.Timer) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
 }
 
 func buildAuth(cfg Config) ([]ssh.AuthMethod, error) {
@@ -332,10 +439,11 @@ func buildAuth(cfg Config) ([]ssh.AuthMethod, error) {
 	case AuthPassword:
 		return []ssh.AuthMethod{ssh.Password(cfg.Password)}, nil
 	case AuthKey:
-		keyBytes, err := os.ReadFile(cfg.KeyPath)
+		keyBytes, err := readPrivateKeyFile(cfg.KeyPath)
 		if err != nil {
 			return nil, remote.Wrap(remote.KindKeyPassphrase, "read-key", fmt.Errorf("无法读取私钥文件: %w", err))
 		}
+		defer clear(keyBytes)
 		var signer ssh.Signer
 		if cfg.KeyPassphrase == "" {
 			signer, err = ssh.ParsePrivateKey(keyBytes)
@@ -349,6 +457,27 @@ func buildAuth(cfg Config) ([]ssh.AuthMethod, error) {
 	default:
 		return nil, remote.Wrap(remote.KindOther, "config", fmt.Errorf("不支持的认证方式: %q", cfg.AuthMethod))
 	}
+}
+
+// readPrivateKeyFile reads at most maxPrivateKeyBytes+1 bytes so a mistakenly
+// chosen huge file cannot exhaust memory. Oversized data and partial reads are
+// wiped before returning the error.
+func readPrivateKeyFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, readErr := io.ReadAll(io.LimitReader(f, maxPrivateKeyBytes+1))
+	if readErr != nil {
+		clear(data)
+		return nil, readErr
+	}
+	if len(data) > maxPrivateKeyBytes {
+		clear(data)
+		return nil, fmt.Errorf("私钥文件过大（上限 %d 字节）", maxPrivateKeyBytes)
+	}
+	return data, nil
 }
 
 // RealPath resolves p on the server and returns a cleaned absolute POSIX path.
@@ -408,7 +537,7 @@ func (c *Client) List(ctx context.Context, dir string) ([]remote.Entry, error) {
 	entries := make([]remote.Entry, 0, len(infos))
 	for _, fi := range infos {
 		name := fi.Name()
-		if name == "" || name == "." || name == ".." {
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
 			continue
 		}
 		entries = append(entries, entryFromInfo(path.Join(abs, name), name, fi))
@@ -684,7 +813,7 @@ func classifySessionError(op string, err error) error {
 		kind = remote.KindNotExist
 	case errors.Is(err, sftp.ErrSSHFxPermissionDenied), errors.Is(err, os.ErrPermission), errors.Is(err, fs.ErrPermission):
 		kind = remote.KindPermission
-	case isConnLost(err):
+	case isConnLost(err), isDisconnectedStatus(err):
 		kind = remote.KindDisconnected
 	case isTimeout(err):
 		kind = remote.KindTimeout
@@ -694,6 +823,15 @@ func classifySessionError(op string, err error) error {
 		kind = remote.KindOther
 	}
 	return remote.Wrap(kind, op, err)
+}
+
+func isDisconnectedStatus(err error) bool {
+	var status *sftp.StatusError
+	if !errors.As(err, &status) || status == nil {
+		return false
+	}
+	code := status.FxCode()
+	return code == sftp.ErrSSHFxConnectionLost || code == sftp.ErrSSHFxNoConnection
 }
 
 func isAuthFailure(err error) bool {

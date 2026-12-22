@@ -45,6 +45,10 @@ type previewController struct {
 // while the viewer root view is being made, as the Watches and the cleanup
 // belong to the component that is current there.
 func newPreviewController(v *app.Viewer) *previewController {
+	// Capture the viewer window this controller belongs to while its view is
+	// being built. A callback arriving after another window took focus must
+	// still leave full screen on this viewer's own window.
+	owner := mygo.CurrentWindow()
 	c := &previewController{
 		v:             v,
 		Fullscreen:    mgo.NewSignal(false),
@@ -52,10 +56,10 @@ func newPreviewController(v *app.Viewer) *previewController {
 		openURL:       mygovideo.OpenURL,
 		reportFailure: v.PlaybackFailed,
 		setFullScreen: func(on bool) {
-			// CurrentWindow is nil outside a live window (a Tester, or after
-			// the window is gone), where there is nothing to switch.
-			if w := mygo.CurrentWindow(); w != nil {
-				w.SetFullScreen(on)
+			// owner is nil outside a live window (a Tester, or after the
+			// window is gone), where there is nothing to switch.
+			if owner != nil && !owner.IsDestroyed() {
+				owner.SetFullScreen(on)
 			}
 		},
 	}

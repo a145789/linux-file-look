@@ -32,9 +32,10 @@ func quickAccessRowMenu(a *app.App, dir string) func(m *mgo.Menu) {
 // shellQuickAccessSection adds the Quick Access label, pinned directory rows
 // and trailing divider to the sidebar's scrolling pane. It renders nothing
 // while the displayed profile has no pins, so another profile's paths are
-// never listed. Each row navigates the active tab; rows are disabled whenever
-// the app is not connected.
-func shellQuickAccessSection(a *app.App, tab *app.BrowserTab) {
+// never listed. Each row navigates the window's active tab; rows are disabled
+// whenever the app is not connected. It follows the active tab through
+// bindings, so it is not rebuilt when another tab becomes active.
+func shellQuickAccessSection(a *app.App, win *app.BrowserWindow) {
 	mgo.Show(func() bool { return len(a.QuickAccessPaths.Get()) > 0 }, func() {
 		mgo.Text("快速访问").Style(
 			s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
@@ -43,10 +44,17 @@ func shellQuickAccessSection(a *app.App, tab *app.BrowserTab) {
 		mgo.For(a.QuickAccessPaths, func(p string) string { return p }, func(p string) {
 			dir := p
 			name := quickAccessLabel(dir)
-			current := func() bool { return tab.CurrentPath.Get() == dir }
+			current := func() bool {
+				tab := win.ActiveTab()
+				return tab != nil && tab.CurrentPath.Get() == dir
+			}
 			disabled := func() bool { return a.Phase.Get() != app.PhaseConnected }
 			mgo.Button("").Label(name).Tooltip(dir).Checked(current).Disabled(disabled).
-				OnClick(func() { tab.NavigateTo(dir) }).
+				OnClick(func() {
+					if tab := win.ActiveTabPeek(); tab != nil {
+						tab.NavigateTo(dir)
+					}
+				}).
 				ContextMenu(quickAccessRowMenu(a, dir)).
 				Style(styleNavRow, s.Dynamic(func() s.Attr {
 					if current() {

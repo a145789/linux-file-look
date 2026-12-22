@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -275,6 +276,7 @@ func TestClassifySessionError(t *testing.T) {
 		{"wrapped permission", fmt.Errorf("outer: %w", sftp.ErrSSHFxPermissionDenied), remote.KindPermission},
 		{"os permission", os.ErrPermission, remote.KindPermission},
 		{"sftp connection lost", sftp.ErrSSHFxConnectionLost, remote.KindDisconnected},
+		{"status connection lost", &sftp.StatusError{Code: uint32(sftp.ErrSSHFxConnectionLost)}, remote.KindDisconnected},
 		{"connection lost wrapping EOF", fmt.Errorf("%w: %w", sftp.ErrSSHFxConnectionLost, io.EOF), remote.KindDisconnected},
 		{"sftp no connection", sftp.ErrSSHFxNoConnection, remote.KindDisconnected},
 		{"net closed", net.ErrClosed, remote.KindDisconnected},
@@ -349,5 +351,114 @@ func TestIsNormalEOF(t *testing.T) {
 	}
 	if isNormalEOF(io.ErrUnexpectedEOF) {
 		t.Error("unexpected EOF must not be treated as normal EOF")
+	}
+}
+
+func TestReadPrivateKeyFileEnforcesOneMiBLimit(t *testing.T) {
+	dir := t.TempDir()
+	atLimit := filepath.Join(dir, "at-limit")
+	if err := os.WriteFile(atLimit, bytesOf('K', maxPrivateKeyBytes), 0o600); err != nil {
+		t.Fatalf("write at-limit key: %v", err)
+	}
+	data, err := readPrivateKeyFile(atLimit)
+	if err != nil || len(data) != maxPrivateKeyBytes {
+		t.Fatalf("read at limit = len %d err %v", len(data), err)
+	}
+	clear(data)
+
+	overLimit := filepath.Join(dir, "over-limit")
+	if err := os.WriteFile(overLimit, bytesOf('S', maxPrivateKeyBytes+1), 0o600); err != nil {
+		t.Fatalf("write oversized key: %v", err)
+	}
+	data, err = readPrivateKeyFile(overLimit)
+	if err == nil || data != nil {
+		t.Fatalf("oversized key returned len=%d err=%v", len(data), err)
+	}
+	if !strings.Contains(err.Error(), "过大") {
+		t.Errorf("oversized key error = %v, want readable size-limit message", err)
+	}
+}
+
+func bytesOf(b byte, n int) []byte {
+	data := make([]byte, n)
+	for i := range data {
+		data[i] = b
+	}
+	return data
+}
+
+func TestRunSSHKeepaliveResetsFailuresAndAborts(t *testing.T) {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	aborted := make(chan struct{})
+	outcomes := []error{
+		errors.New("fail-1"),
+		errors.New("fail-2"),
+		nil, // a negative acknowledgement still proves liveness
+		errors.New("fail-3"),
+		errors.New("fail-4"),
+		errors.New("fail-5"),
+	}
+	var calls atomic.Int32
+	probe := func() (bool, error) {
+		idx := int(calls.Add(1)) - 1
+		if idx >= len(outcomes) {
+			return false, errors.New("unexpected extra probe")
+		}
+		return false, outcomes[idx]
+	}
+	go runSSHKeepalive(stop, done, time.Millisecond, 200*time.Millisecond, 3, probe, func() {
+		close(aborted)
+	})
+	select {
+	case <-aborted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("keepalive did not abort after three consecutive failures")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("keepalive loop did not exit after abort")
+	}
+	if got := calls.Load(); got != 6 {
+		t.Fatalf("probe calls = %d, want 6 (failures reset by the liveness reply)", got)
+	}
+}
+
+func TestRunSSHKeepaliveTimeoutAndStopExitCleanly(t *testing.T) {
+	release := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	aborted := make(chan struct{})
+	probe := func() (bool, error) {
+		<-release
+		return true, nil
+	}
+	go runSSHKeepalive(stop, done, time.Millisecond, 2*time.Millisecond, 2, probe, func() {
+		close(aborted)
+	})
+	select {
+	case <-aborted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unanswered keepalive probes did not reach the failure limit")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("keepalive loop did not exit after timeout abort")
+	}
+
+	// Stopping an idle keeper must return immediately and release its ticker.
+	idleStop := make(chan struct{})
+	idleDone := make(chan struct{})
+	go runSSHKeepalive(idleStop, idleDone, time.Hour, time.Hour, 3, func() (bool, error) {
+		return true, nil
+	}, func() {})
+	close(idleStop)
+	select {
+	case <-idleDone:
+	case <-time.After(time.Second):
+		t.Fatal("idle keepalive loop did not stop promptly")
 	}
 }

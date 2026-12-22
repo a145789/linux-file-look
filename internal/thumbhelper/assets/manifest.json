@@ -3,17 +3,22 @@
   "version": "1.0.0",
   "build_id": "lfl-thumb-1.0.0-r1",
   "protocol": 1,
-  "capabilities": ["jpeg", "png", "cache", "cancel"],
+  "capabilities": [
+    "jpeg",
+    "png",
+    "cache",
+    "cancel"
+  ],
   "targets": {
     "amd64": {
       "file": "lfl-thumb-helper-linux-amd64",
-      "sha256": "04d29df29b5225f993d4d1d6a43faf4f6a566fbcd7bcf245d4b2de0d527c9bac",
-      "size": 1177200
+      "sha256": "505389a37ab970a6fcc73188608a6caa20c9ec6e3e75b6c4965fa29b37d0f79c",
+      "size": 1126656
     },
     "arm64": {
       "file": "lfl-thumb-helper-linux-arm64",
-      "sha256": "e14dc007e0011693ffb81cecf4457f65be38909d40d4825ddd288b9a87c41fb6",
-      "size": 994832
+      "sha256": "cc6bf92e29e98df29d1f7101c9697a602b218896e0bb4a579ee7a433ba762c9a",
+      "size": 1003168
     }
   }
 }

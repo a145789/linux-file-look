@@ -416,3 +416,51 @@ func TestViewerReloadInvalidatesOldGateBeforeCancel(t *testing.T) {
 	}
 	v.Close()
 }
+
+func TestAbandonPreviewListenersInvalidatesSharedProbesAndCancelsBatches(t *testing.T) {
+	a := &App{
+		previewRuntime: previewRuntime{
+			previewBatches: make(map[*previewBatch]struct{}),
+			previewPending: make(map[string]*previewProbe),
+		},
+	}
+	qCanceled := false
+	var qInvalidWhenCanceled bool
+	q := &previewProbe{entry: remote.Entry{Path: "/q"}, kind: preview.KindText}
+	q.cancel = func() {
+		qCanceled = true
+		qInvalidWhenCanceled = q.gate.invalid.Load()
+	}
+	p := &previewProbe{entry: remote.Entry{Path: "/p"}, kind: preview.KindText, done: true}
+	b1 := &previewBatch{}
+	b2 := &previewBatch{}
+	pL1 := &previewListener{probe: p, batch: b1, active: true}
+	pL2 := &previewListener{probe: p, batch: b2, active: true}
+	qL1 := &previewListener{probe: q, batch: b1, active: true}
+	qL2 := &previewListener{probe: q, batch: b2, active: true}
+	p.listeners = []*previewListener{pL1, pL2}
+	q.listeners = []*previewListener{qL1, qL2}
+	b1.listeners = []*previewListener{pL1, qL1}
+	b1.pending = 2
+	b2.listeners = []*previewListener{pL2, qL2}
+	b2.pending = 2
+	a.previewBatches[b1] = struct{}{}
+	a.previewBatches[b2] = struct{}{}
+	a.previewPending[q.entry.Path] = q
+
+	a.abandonPreviewListeners(p.listeners)
+	if !p.gate.invalid.Load() || !q.gate.invalid.Load() {
+		t.Fatalf("abandoned probes not invalidated: p=%v q=%v", p.gate.invalid.Load(), q.gate.invalid.Load())
+	}
+	if !qCanceled || !qInvalidWhenCanceled || !q.done {
+		t.Fatalf("shared probe cancel state canceled=%v invalidAtCancel=%v done=%v", qCanceled, qInvalidWhenCanceled, q.done)
+	}
+	if !b1.finished || !b2.finished || len(a.previewBatches) != 0 || len(a.previewPending) != 0 {
+		t.Fatalf("batches/probes left after abandon: finished=%v/%v batches=%d pending=%d", b1.finished, b2.finished, len(a.previewBatches), len(a.previewPending))
+	}
+	for _, l := range []*previewListener{pL1, pL2, qL1, qL2} {
+		if l.active {
+			t.Fatal("abandoned listener remains active")
+		}
+	}
+}

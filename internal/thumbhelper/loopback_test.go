@@ -56,7 +56,17 @@ type loopbackSSH struct {
 	rejectExec      bool
 	corruptReadback bool
 	helperDie       bool
-	wg              sync.WaitGroup
+	// helperStallClose makes the fake helper ignore Shutdown and block until
+	// the loopback fixture is torn down, so Close must terminate it and clean
+	// up through SFTP before closing SSH.
+	helperStallClose bool
+	// helperStallHandshake makes the fake helper answer Hello with a
+	// malformed frame and then stay alive ignoring EOF/channel close, so a
+	// failed handshake must not wait on process.Wait forever.
+	helperStallHandshake bool
+	release              chan struct{}
+	releaseOnce          sync.Once
+	wg                   sync.WaitGroup
 }
 
 var helperCommandRE = regexp.MustCompile(`^exec (/[A-Za-z0-9._/-]+/lfl-thumb-helper) --stdio$`)
@@ -95,7 +105,7 @@ func newLoopbackSSH(t *testing.T) *loopbackSSH {
 		t: t, root: root, ln: ln, port: ln.Addr().(*net.TCPAddr).Port, signer: signer,
 		user: "tester", pass: "pw", manifest: manifest, binData: bin, binSHA: sha256.Sum256(bin),
 		pngData: pngBuf.Bytes(), pngSHA: sha256.Sum256(pngBuf.Bytes()), arch: "x86_64",
-		conns: make(map[net.Conn]struct{}), modes: make(map[string]os.FileMode),
+		conns: make(map[net.Conn]struct{}), modes: make(map[string]os.FileMode), release: make(chan struct{}),
 	}
 	t.Cleanup(s.close)
 	s.wg.Add(1)
@@ -246,6 +256,8 @@ func (s *loopbackSSH) exitStatus(ch ssh.Channel, status uint32) {
 func (s *loopbackSSH) serveHelper(ch ssh.Channel, binPath string) {
 	s.mu.Lock()
 	die := s.helperDie
+	stallClose := s.helperStallClose
+	stallHandshake := s.helperStallHandshake
 	s.mu.Unlock()
 	if die {
 		s.exitStatus(ch, 1)
@@ -254,6 +266,13 @@ func (s *loopbackSSH) serveHelper(ch ssh.Channel, binPath string) {
 	hello, err := ReadFrame(ch)
 	if err != nil || hello.Type != FrameHello {
 		s.exitStatus(ch, 2)
+		return
+	}
+	if stallHandshake {
+		// A bad-magic header is rejected immediately; afterwards the helper
+		// wedges like a hung process that never answers EOF or channel close.
+		_, _ = ch.Write(make([]byte, HeaderSize))
+		<-s.release
 		return
 	}
 	ack := HelloAckPayload{
@@ -299,6 +318,11 @@ func (s *loopbackSSH) serveHelper(ch ssh.Channel, binPath string) {
 		case FrameCacheClear:
 			_ = WriteFrame(ch, Frame{Type: FrameCacheCleared, RequestID: f.RequestID, Payload: EncodeCacheCleared(ClearResult{RemovedBytes: 123, RemovedEntries: 1})})
 		case FrameShutdown:
+			if stallClose {
+				// Ignore Shutdown and EOF until the fixture is torn down.
+				<-s.release
+				return
+			}
 			s.exitStatus(ch, 0)
 			return
 		default:
@@ -351,6 +375,7 @@ func (s *loopbackSSH) close() {
 		_ = c.Close()
 	}
 	s.mu.Unlock()
+	s.releaseOnce.Do(func() { close(s.release) })
 	s.wg.Wait()
 }
 
@@ -724,6 +749,114 @@ func TestLoopbackSessionTransportErrorIsFatal(t *testing.T) {
 		t.Fatalf("Thumbnail after server close err = %v, want fatal", err)
 	}
 	_ = sess.Close()
+}
+
+func TestLoopbackCloseCleansRemoteInstallWhenHelperIgnoresShutdown(t *testing.T) {
+	srv := newLoopbackSSH(t)
+	srv.mu.Lock()
+	srv.helperStallClose = true
+	srv.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sess, err := srv.provider().Start(ctx, srv.cfg())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	runtimeDir := filepath.Join(srv.root, ".cache", "linux-file-look", "runtime")
+	entries, err := os.ReadDir(runtimeDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("runtime entries = %v, err=%v", entries, err)
+	}
+	ownDir := entries[0].Name()
+	sibling := "s-" + strings.Repeat("b", 32)
+	siblingPhys := filepath.Join(runtimeDir, sibling)
+	if err := os.Mkdir(siblingPhys, 0o700); err != nil {
+		t.Fatalf("create sibling: %v", err)
+	}
+	srv.setMode(loopHome+"/.cache/linux-file-look/runtime/"+sibling, 0o700)
+
+	start := time.Now()
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("Close took %s, want bounded", elapsed)
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, ownDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stalled helper's session dir still exists after Close: %v", err)
+	}
+	if _, err := os.Stat(siblingPhys); err != nil {
+		t.Fatalf("sibling session dir was removed: %v", err)
+	}
+	if _, err := os.Stat(runtimeDir); err != nil {
+		t.Fatalf("shared runtime root should remain: %v", err)
+	}
+}
+
+func TestLoopbackHandshakeFailureDoesNotWaitForever(t *testing.T) {
+	srv := newLoopbackSSH(t)
+	srv.mu.Lock()
+	srv.helperStallHandshake = true
+	srv.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := srv.provider().Start(ctx, srv.cfg())
+	if err == nil {
+		t.Fatal("Start succeeded with a malformed hello_ack")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("failed handshake took %s, want bounded process.Wait", elapsed)
+	}
+	runtimeDir := filepath.Join(srv.root, ".cache", "linux-file-look", "runtime")
+	entries, readErr := os.ReadDir(runtimeDir)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		t.Fatalf("read runtime dir: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed handshake left session directories: %v", entries)
+	}
+}
+
+func TestWaitProcessExitIsBounded(t *testing.T) {
+	never := make(chan struct{})
+	start := time.Now()
+	if waitProcessExit(never, 20*time.Millisecond) {
+		t.Fatal("waitProcessExit reported an open channel as done")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("waitProcessExit waited %s, want bounded", elapsed)
+	}
+	closed := make(chan struct{})
+	close(closed)
+	if !waitProcessExit(closed, time.Second) {
+		t.Fatal("waitProcessExit missed a closed channel")
+	}
+}
+
+func TestBuildCompanionAuthPrivateKeySizeLimit(t *testing.T) {
+	dir := t.TempDir()
+	oversized := filepath.Join(dir, "oversized.key")
+	if err := os.WriteFile(oversized, bytes.Repeat([]byte("A"), (1<<20)+1), 0o600); err != nil {
+		t.Fatalf("write oversized key: %v", err)
+	}
+	if _, err := buildCompanionAuth(ConnectConfig{AuthMethod: "key", KeyPath: oversized}); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized key err = %v, want size limit error", err)
+	}
+	exact := filepath.Join(dir, "exact.key")
+	if err := os.WriteFile(exact, bytes.Repeat([]byte("B"), 1<<20), 0o600); err != nil {
+		t.Fatalf("write exact-limit key: %v", err)
+	}
+	if _, err := buildCompanionAuth(ConnectConfig{AuthMethod: "key", KeyPath: exact}); err == nil || strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("exact-limit key err = %v, want parse error without size rejection", err)
+	}
+	small := filepath.Join(dir, "small.key")
+	if err := os.WriteFile(small, []byte("not a private key"), 0o600); err != nil {
+		t.Fatalf("write small key: %v", err)
+	}
+	if _, err := buildCompanionAuth(ConnectConfig{AuthMethod: "key", KeyPath: small}); err == nil || !strings.Contains(err.Error(), "cannot parse private key") {
+		t.Fatalf("small invalid key err = %v, want parse error", err)
+	}
 }
 
 func TestTargetArchMapping(t *testing.T) {

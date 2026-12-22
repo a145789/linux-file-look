@@ -1466,3 +1466,60 @@ func TestLegacyAppWrappersStayOnLegacyTab(t *testing.T) {
 		t.Fatalf("rebound legacy navigation path: legacy=%q tB=%q, want %q", a.CurrentPath.Peek(), tB.CurrentPath.Peek(), f.sub)
 	}
 }
+
+func TestRemoveBrowserWindowRejectsItsPendingUploadPrompt(t *testing.T) {
+	f := newBrowserFixture(t)
+	f.env.connectOK()
+	a := f.a
+	main := a.BrowserWindows()[0]
+	peer := a.OpenDirectoryInNewWindow(f.etc)
+	if peer == nil {
+		t.Fatal("OpenDirectoryInNewWindow returned nil")
+	}
+	f.env.waitTabReady("peer ready before upload prompt rejection", peer.ActiveTabPeek(), f.etc)
+
+	answer := make(chan bool, 1)
+	prompt := &UploadPrompt{
+		ID:       9,
+		WindowID: peer.ID,
+		Dir:      f.etc,
+		Files:    1,
+		answer:   answer,
+	}
+	a.UploadPrompt.Set(prompt)
+	a.RemoveBrowserWindow(peer)
+	select {
+	case got := <-answer:
+		if got {
+			t.Fatal("RemoveBrowserWindow answered overwrite=true for pending UploadPrompt")
+		}
+	default:
+		t.Fatal("RemoveBrowserWindow did not reject the closing window's UploadPrompt")
+	}
+	if a.UploadPrompt.Peek() != nil {
+		t.Fatalf("UploadPrompt remains pending after window removal: %#v", a.UploadPrompt.Peek())
+	}
+	if got := a.BrowserWindows(); len(got) != 1 || got[0] != main {
+		t.Fatalf("BrowserWindows after removing prompt window = %v, want main only", got)
+	}
+	if a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
+		t.Fatalf("removing peer disturbed shared session: phase=%v fs=%v", a.Phase.Peek(), a.sessionFS)
+	}
+}
+
+func TestOpenDirectoryInNewWindowRejectsNULPath(t *testing.T) {
+	f := newBrowserFixture(t)
+	f.env.connectOK()
+	a := f.a
+	before := a.BrowserWindows()
+	if got := a.OpenDirectoryInNewWindow(f.etc + "\x00evil"); got != nil {
+		t.Fatalf("OpenDirectoryInNewWindow(NUL path) = %v, want nil", got)
+	}
+	after := a.BrowserWindows()
+	if len(after) != len(before) || after[0] != before[0] {
+		t.Fatalf("NUL path changed browser windows: before=%v after=%v", before, after)
+	}
+	if got := f.fsys.listCount(f.etc); got != 0 {
+		t.Fatalf("NUL path triggered List(%q): %d calls", f.etc, got)
+	}
+}

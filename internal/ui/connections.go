@@ -40,11 +40,21 @@ const (
 // app's config or secret store directly. Only SubmitConnection and
 // DeleteConnection persist anything.
 type connectionUI struct {
-	a   *app.App
-	ctx *mgo.Context
+	a        *app.App
+	ctx      *mgo.Context
+	windowID string
 
 	// Open shows the connection manager dialog.
 	Open *mgo.Signal[bool]
+
+	// pendingProfile is a saved connection asked for by the sidebar (or a
+	// caller of openProfile). The Open watch loads it once instead of
+	// resetting to the last-used profile.
+	pendingProfile *config.Connection
+	// draftSeq increments whenever the draft is replaced. Async dialogs
+	// capture it so a late result cannot overwrite a newer draft.
+	draftSeq    uint64
+	browsingKey bool
 
 	// Connection form draft. Sensitive values live only in these signals
 	// while the dialog is open and are cleared when it closes.
@@ -75,10 +85,11 @@ type connectionUI struct {
 // newConnectionUI creates the connection dialog state. It must be called
 // inside the root view: it reads the window's context and registers the watch
 // that resets the draft each time the manager opens.
-func newConnectionUI(a *app.App) *connectionUI {
+func newConnectionUI(a *app.App, windowID string) *connectionUI {
 	c := &connectionUI{
 		a:               a,
 		ctx:             mgo.Current(),
+		windowID:        windowID,
 		Open:            mgo.NewSignal(false),
 		editingID:       mgo.NewSignal(""),
 		name:            mgo.NewSignal(""),
@@ -102,9 +113,16 @@ func newConnectionUI(a *app.App) *connectionUI {
 	mgo.Watch(c.Open.Get, func(open, prev bool) {
 		switch {
 		case open && !prev:
-			// Always start from the last used saved connection, or from a
-			// blank draft. Never auto-connect.
-			c.resetToInitial()
+			// A saved connection picked from the sidebar opens with its own
+			// draft; otherwise start from the last used saved connection, or
+			// from a blank draft. Never auto-connect.
+			pending := c.pendingProfile
+			c.pendingProfile = nil
+			if pending != nil {
+				c.loadProfile(*pending)
+			} else {
+				c.resetToInitial()
+			}
 		case !open && prev:
 			// Closing by Escape, a click outside, Cancel, or a successful
 			// submit discards typed secrets and transient feedback.
@@ -114,16 +132,85 @@ func newConnectionUI(a *app.App) *connectionUI {
 	return c
 }
 
+// openProfile opens the connection manager on a saved connection's draft. It
+// is the sidebar's entry point; the dialog's own list keeps calling
+// loadProfile directly. While a connection is active the request is refused
+// with the same hint the dialog shows, never silently.
+func (c *connectionUI) openProfile(profile config.Connection) {
+	if c == nil {
+		return
+	}
+	if c.a.Phase.Peek() != app.PhaseDisconnected {
+		c.formError.Set(connNeedDisconnectMsg)
+		return
+	}
+	if c.Open.Peek() {
+		c.pendingProfile = nil
+		c.loadProfile(profile)
+		return
+	}
+	pending := profile
+	c.pendingProfile = &pending
+	c.Open.Set(true)
+}
+
+// reconnect retries the last connection from this window so any host-key
+// confirmation belongs to it.
+func (c *connectionUI) reconnect() error {
+	if c == nil {
+		return nil
+	}
+	return c.a.ReconnectForWindow(c.windowID)
+}
+
+// answerHostKey answers only the pending request this window is showing. A
+// request that was already cleared or replaced is never answered by a stale
+// dialog.
+func (c *connectionUI) answerHostKey(trusted bool) {
+	req := c.hostReq.Peek()
+	if req == nil || req.WindowID != c.windowID || c.a.PendingHostKey.Peek() != req {
+		c.hostOpen.Set(false)
+		c.hostReq.Set(nil)
+		return
+	}
+	c.a.AnswerHostKey(trusted)
+	c.hostReq.Set(nil)
+	c.hostOpen.Set(false)
+}
+
+// close releases this window's pending dialogs when the browser window goes
+// away. Only a host-key request that belongs to this window and is still
+// pending is declined; another window's request is left untouched.
+func (c *connectionUI) close() {
+	if c == nil {
+		return
+	}
+	c.browsingKey = false
+	c.draftSeq++
+	c.pendingProfile = nil
+	if req := c.hostReq.Peek(); req != nil && req.WindowID == c.windowID && c.a.PendingHostKey.Peek() == req {
+		c.a.AnswerHostKey(false)
+	}
+	c.hostReq.Set(nil)
+	c.hostOpen.Set(false)
+	if c.Open.Peek() {
+		c.Open.Set(false)
+	}
+}
+
 // Dialogs registers the connection manager dialog and the first-use host-key
 // confirmation dialog. It must be called once from the root view.
 func (c *connectionUI) Dialogs() {
 	mgo.Watch(func() *app.HostKeyRequest { return c.a.PendingHostKey.Get() }, func(req, prev *app.HostKeyRequest) {
-		if req != nil {
+		if req != nil && req.WindowID == c.windowID {
 			c.hostReq.Set(req)
 			c.hostOpen.Set(true)
 			return
 		}
 		c.hostOpen.Set(false)
+		if req == nil {
+			c.hostReq.Set(nil)
+		}
 	})
 	mgo.Watch(c.hostOpen.Get, func(open, prev bool) {
 		if open || !prev {
@@ -131,10 +218,12 @@ func (c *connectionUI) Dialogs() {
 		}
 		// The dialog closed by Escape or a click outside: MyGo sets
 		// hostOpen to false without touching a.PendingHostKey. Reject the
-		// request so the dial goroutine never waits forever.
-		if req := c.hostReq.Peek(); req != nil && c.a.PendingHostKey.Peek() == req {
+		// request so the dial goroutine never waits forever—but only when the
+		// pending request is this window's own.
+		if req := c.hostReq.Peek(); req != nil && req.WindowID == c.windowID && c.a.PendingHostKey.Peek() == req {
 			c.a.AnswerHostKey(false)
 		}
+		c.hostReq.Set(nil)
 	})
 	mgo.Dialog(c.Open, c.connectionDialog)
 	mgo.Dialog(c.hostOpen, c.hostKeyDialog)
@@ -152,6 +241,7 @@ func (c *connectionUI) resetToInitial() {
 
 // loadEmpty resets every draft field to a new-connection default.
 func (c *connectionUI) loadEmpty() {
+	c.draftSeq++
 	c.editingID.Set("")
 	c.name.Set("")
 	c.host.Set("")
@@ -173,6 +263,7 @@ func (c *connectionUI) loadEmpty() {
 // loadProfile fills the draft from a saved profile. Secret inputs are always
 // cleared; placeholders report whether a saved credential can be reused.
 func (c *connectionUI) loadProfile(profile config.Connection) {
+	c.draftSeq++
 	c.editingID.Set(profile.ID)
 	c.name.Set(profile.Name)
 	c.host.Set(profile.Host)
@@ -244,7 +335,7 @@ func (c *connectionUI) submit() {
 		StartPath:      c.startPath.Peek(),
 		RememberSecret: c.remember.Peek(),
 	}
-	_, err = c.a.SubmitConnection(input)
+	_, err = c.a.SubmitConnectionForWindow(c.windowID, input)
 	if err != nil {
 		// Keep the dialog open with the draft intact so the user can fix it.
 		c.formError.Set(err.Error())
@@ -301,18 +392,32 @@ func (c *connectionUI) deleteConfirmMessage() string {
 	return fmt.Sprintf("删除连接“%s”及其已保存凭据？", name)
 }
 
+// openKeyFileDialog is the native file picker used by browseKeyFile. Tests
+// replace it to drive the async path deterministically.
+var openKeyFileDialog = func(opts mygo.OpenDialogOptions) ([]string, error) {
+	return mygo.Dialog.Open(opts)
+}
+
 // browseKeyFile opens the system file picker off the UI thread and posts the
 // chosen path back to the main thread. Canceling leaves the field unchanged.
+// Only one picker is open at a time, and a result for a draft that was
+// replaced while the picker was open is dropped.
 func (c *connectionUI) browseKeyFile() {
+	if c == nil || c.browsingKey {
+		return
+	}
+	c.browsingKey = true
+	seq := c.draftSeq
 	ctx := c.ctx
 	win := mygo.CurrentWindow()
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		paths, err := openKeyFileDialog(mygo.OpenDialogOptions{
 			Parent: win,
 			Title:  "选择私钥文件",
 		})
 		ctx.Post(func() {
-			if !c.Open.Peek() {
+			c.browsingKey = false
+			if !c.Open.Peek() || seq != c.draftSeq {
 				return
 			}
 			if err != nil {
@@ -549,7 +654,7 @@ func (c *connectionUI) formFields() {
 func (c *connectionUI) formFooter() {
 	mgo.Column().Style(
 		s.Width(s.Fill), s.NoShrink(true), s.Padding(11, 18, 13, 18), s.Gap(8),
-		s.Background(s.Palette.Surface), s.BorderWidth(0, 1, 0, 0), s.BorderColor(colDivider),
+		s.Background(s.Palette.Surface), s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider),
 	).Children(func() {
 		mgo.Show(func() bool { return c.formError.Get() != "" }, func() {
 			mgo.Row().Role(mgo.RoleAlert).Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Start)).Children(func() {
@@ -678,13 +783,11 @@ func (c *connectionUI) hostKeyDialog(panel mgo.Element) {
 				s.Background(colCardBg), s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider),
 			).Children(func() {
 				compactSecondaryButton("取消", func() {
-					c.a.AnswerHostKey(false)
-					c.hostOpen.Set(false)
+					c.answerHostKey(false)
 				}).Style(s.Padding(0, 16))
 				mgo.Button("").Label("信任并连接").Tooltip("记录此主机密钥并继续连接").
 					OnClick(func() {
-						c.a.AnswerHostKey(true)
-						c.hostOpen.Set(false)
+						c.answerHostKey(true)
 					}).Style(styleCompactPrimary, s.Padding(0, 16), s.Gap(6), s.Align(s.Center), s.Justify(s.Center)).
 					Children(func() {
 						mgo.Icon(icoShield).Style(s.FontSize(15), s.NoShrink(true))
