@@ -145,9 +145,9 @@ func parseByteSpans(s string, size int64) ([]byteSpan, error) {
 	if numRanges > maxResponseRanges {
 		return nil, nil // ServeContent ignores headers with too many ranges
 	}
-	var spans []byteSpan
+	spans := make([]byteSpan, 0, numRanges)
 	noOverlap := false
-	for _, ra := range strings.Split(value, ",") {
+	for ra := range strings.SplitSeq(value, ",") {
 		ra = trimASCIISpace(ra)
 		if ra == "" {
 			continue
@@ -303,9 +303,12 @@ func (p *prefetchReader) release() {
 	}
 }
 
-func (p *prefetchReader) ensureBuf() {
-	if p.buf == nil && p.chunkSize > 0 {
-		p.buf = make([]byte, p.chunkSize)
+func (p *prefetchReader) ensureBuf(need int) {
+	if need <= 0 {
+		return
+	}
+	if len(p.buf) < need {
+		p.buf = make([]byte, need)
 	}
 }
 
@@ -340,16 +343,15 @@ func (p *prefetchReader) windowEnd(pos int64) int64 {
 // io.EOF as the normal end of data and keeps any other error (including a
 // classified remote error wrapping io.EOF) in pending for Read to return.
 func (p *prefetchReader) fill() {
-	p.ensureBuf()
 	p.bufStart = p.pos
 	p.bufLen = 0
 	p.eof = false
 	p.pending = nil
-	if len(p.buf) == 0 {
+	if p.chunkSize <= 0 {
 		p.eof = p.pos >= p.size
 		return
 	}
-	limit := int64(len(p.buf))
+	limit := int64(p.chunkSize)
 	if !p.initialDone && int64(p.initial) < limit {
 		// The first fill after construction or Seek is deliberately smaller
 		// so the first bytes do not wait for a whole chunk on a slow link.
@@ -370,7 +372,7 @@ func (p *prefetchReader) fill() {
 			return
 		}
 		// A zero-length window boundary must never turn into a premature EOF.
-		limit = int64(len(p.buf))
+		limit = int64(p.chunkSize)
 		if rem := p.size - p.pos; limit > rem {
 			limit = rem
 		}
@@ -379,6 +381,7 @@ func (p *prefetchReader) fill() {
 			return
 		}
 	}
+	p.ensureBuf(int(limit))
 	n, err := p.src.ReadAt(p.buf[:limit], p.pos)
 	if n < 0 {
 		n = 0

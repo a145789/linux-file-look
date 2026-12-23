@@ -653,7 +653,7 @@ func TestPrefetchBudgetLimitsConcurrentReaders(t *testing.T) {
 	const size = 5 << 20
 	budget := newPrefetchBudget(3 << 20)
 
-	r1 := newPrefetchReader(&scriptedReaderAt{data: makePatternData(1)}, size, nil, budget)
+	r1 := newPrefetchReader(&scriptedReaderAt{data: makePatternData(size)}, size, nil, budget)
 	defer r1.release()
 	if r1.chunkSize != 2<<20 || r1.reserved != 2<<20 {
 		t.Fatalf("r1 chunk=%d reserved=%d, want 2 MiB/2 MiB", r1.chunkSize, r1.reserved)
@@ -683,7 +683,8 @@ func TestPrefetchBudgetLimitsConcurrentReaders(t *testing.T) {
 		t.Fatalf("tiny fallback changed budget: %d", budget.used.Load())
 	}
 
-	// Buffers are allocated lazily and sized to the chosen chunk.
+	// Buffers are allocated lazily and sized to the initial fill first, then
+	// grown to the chosen chunk only when continuation reads cross it.
 	if r1.buf != nil || r3.buf != nil {
 		t.Fatal("prefetch buffer allocated before first Read")
 	}
@@ -693,8 +694,14 @@ func TestPrefetchBudgetLimitsConcurrentReaders(t *testing.T) {
 	if _, err := r3.Read(make([]byte, 1)); err != nil {
 		t.Fatal(err)
 	}
-	if len(r1.buf) != 2<<20 || len(r3.buf) != streamPrefetchFallback {
-		t.Fatalf("buffer sizes r1=%d r3=%d, want %d/%d", len(r1.buf), len(r3.buf), 2<<20, streamPrefetchFallback)
+	if len(r1.buf) != streamPrefetchInitial || len(r3.buf) != streamPrefetchFallback {
+		t.Fatalf("initial buffer sizes r1=%d r3=%d, want %d/%d", len(r1.buf), len(r3.buf), streamPrefetchInitial, streamPrefetchFallback)
+	}
+	if _, err := io.ReadFull(r1, make([]byte, streamPrefetchInitial)); err != nil {
+		t.Fatal(err)
+	}
+	if len(r1.buf) != 2<<20 {
+		t.Fatalf("continuation buffer size r1=%d, want %d", len(r1.buf), 2<<20)
 	}
 
 	// Releasing returns the reservation once; a later reader can use it.

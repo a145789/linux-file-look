@@ -26,19 +26,26 @@ func LooksBinary(sample []byte) bool {
 	if bytes.IndexByte(sample, 0) >= 0 {
 		return true
 	}
+	if utf8.Valid(sample) {
+		return false
+	}
 
+	limit := len(sample)
 	invalid := 0
 	for rest := sample; len(rest) > 0; {
 		r, size := utf8.DecodeRune(rest)
 		if r == utf8.RuneError && size == 1 {
 			invalid++
+			// 严格大于 10% 才判为二进制，避免恰好 10% 的边界样本被误伤。
+			if invalid*10 > limit {
+				return true
+			}
 			rest = rest[1:]
 			continue
 		}
 		rest = rest[size:]
 	}
-	// 严格大于 10% 才判为二进制，避免恰好 10% 的边界样本被误伤。
-	return invalid*10 > len(sample)
+	return false
 }
 
 // TextResult 是文本前缀读取的结果。

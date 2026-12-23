@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"sync"
 
@@ -227,16 +226,5 @@ func isNormalEOF(err error) bool {
 	if !errors.Is(err, io.EOF) {
 		return false
 	}
-	if errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
-		errors.Is(err, sftp.ErrSSHFxNoConnection) ||
-		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, os.ErrClosed) ||
-		errors.Is(err, io.ErrUnexpectedEOF) {
-		return false
-	}
-	return !containsAny(err.Error(),
-		"connection lost", "connection closed", "broken pipe", "connection reset",
-		"forcibly closed", "use of closed network connection", "wsarecv", "wsasend",
-		"ssh: disconnect", "channel closed", "session not started", "unexpected eof",
-	)
+	return !isTransportLoss(err)
 }

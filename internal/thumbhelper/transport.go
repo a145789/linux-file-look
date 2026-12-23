@@ -12,7 +12,6 @@ import (
 	"net"
 	"os"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,11 +21,25 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-var (
-	safeRemotePath = regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`)
-	safeSessionDir = regexp.MustCompile(`^s-[0-9a-f]{32}$`)
-	safeArch       = regexp.MustCompile(`^[a-z0-9_]+$`)
-)
+func isSafeRemotePathByte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == '.' || c == '_' || c == '/' || c == '-'
+}
+
+func isSafeArch(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
 
 const (
 	// maxPrivateKeyFileBytes bounds how much of a configured private key file
@@ -104,46 +117,18 @@ func (p *EmbeddedProvider) Start(ctx context.Context, cfg ConnectConfig) (Sessio
 		}
 	}()
 
-	home, err := sf.RealPath(".")
+	install, err := deployHelper(sf, binary, target)
 	if err != nil {
-		return nil, fmt.Errorf("resolve remote home: %w", err)
-	}
-	home = path.Clean(home)
-	if !validSafeRemotePath(home) {
-		return nil, fmt.Errorf("remote home path contains unsupported characters")
-	}
-	if err := ensureManagedDirs(sf, home); err != nil {
+		if install.sessionDir != "" {
+			install.cleanup()
+		}
 		return nil, err
 	}
-	sessionName, err := randomSessionName()
-	if err != nil {
-		return nil, err
-	}
-	sessionDir := path.Join(home, ".cache/linux-file-look/runtime", sessionName)
-	binaryPath := path.Join(sessionDir, "lfl-thumb-helper")
-	install := installRecord{sf: sf, binaryPath: binaryPath, sessionDir: sessionDir}
-
-	if err := sf.Mkdir(sessionDir); err != nil {
-		return nil, fmt.Errorf("create private helper session directory: %w", err)
-	}
-	installed := true
 	defer func() {
-		if !setupOK && installed {
+		if !setupOK {
 			install.cleanup()
 		}
 	}()
-	if err := sf.Chmod(sessionDir, 0o700); err != nil {
-		return nil, fmt.Errorf("secure helper session directory: %w", err)
-	}
-	if err := verifyPrivateDir(sf, sessionDir); err != nil {
-		return nil, err
-	}
-	if err := uploadExclusive(sf, binaryPath, binary, 0o700); err != nil {
-		return nil, err
-	}
-	if err := verifyReadback(sf, binaryPath, binary, target); err != nil {
-		return nil, err
-	}
 
 	process, err := sshClient.NewSession()
 	if err != nil {
@@ -169,7 +154,7 @@ func (p *EmbeddedProvider) Start(ctx context.Context, cfg ConnectConfig) (Sessio
 
 	// binaryPath is limited to [A-Za-z0-9._/-] and the arguments are fixed;
 	// no remote path from the user's listing or any user input is included.
-	command := "exec " + binaryPath + " --stdio"
+	command := "exec " + install.binaryPath + " --stdio"
 	if err := process.Start(command); err != nil {
 		_ = process.Close()
 		return nil, fmt.Errorf("start helper: %w", err)
@@ -191,14 +176,16 @@ func (p *EmbeddedProvider) Start(ctx context.Context, cfg ConnectConfig) (Sessio
 	}
 
 	if !stopSetupWatch() {
+		ctxErr := startCtx.Err()
+		if ctxErr == nil {
+			ctxErr = context.Canceled
+		}
+		proto.fail(ctxErr)
 		_ = stdin.Close()
 		_ = process.Close()
 		waitDone := startProcessWait(process)
 		waitProcessExit(waitDone, handshakeExitWait)
-		if ctxErr := startCtx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return nil, context.Canceled
+		return nil, ctxErr
 	}
 	setupOK = true
 	sftpOwned = false
@@ -211,6 +198,43 @@ func (p *EmbeddedProvider) Start(ctx context.Context, cfg ConnectConfig) (Sessio
 		stderrTail: stderrTail,
 		install:    install,
 	}, nil
+}
+
+func deployHelper(sf *sftp.Client, binary []byte, target ManifestTarget) (installRecord, error) {
+	home, err := sf.RealPath(".")
+	if err != nil {
+		return installRecord{}, fmt.Errorf("resolve remote home: %w", err)
+	}
+	home = path.Clean(home)
+	if !validSafeRemotePath(home) {
+		return installRecord{}, fmt.Errorf("remote home path contains unsupported characters")
+	}
+	if err := ensureManagedDirs(sf, home); err != nil {
+		return installRecord{}, err
+	}
+	sessionName, err := randomSessionName()
+	if err != nil {
+		return installRecord{}, err
+	}
+	sessionDir := path.Join(home, ".cache/linux-file-look/runtime", sessionName)
+	binaryPath := path.Join(sessionDir, "lfl-thumb-helper")
+	if err := sf.Mkdir(sessionDir); err != nil {
+		return installRecord{}, fmt.Errorf("create private helper session directory: %w", err)
+	}
+	install := installRecord{sf: sf, binaryPath: binaryPath, sessionDir: sessionDir}
+	if err := sf.Chmod(sessionDir, 0o700); err != nil {
+		return install, fmt.Errorf("secure helper session directory: %w", err)
+	}
+	if err := verifyPrivateDir(sf, sessionDir); err != nil {
+		return install, err
+	}
+	if err := uploadExclusive(sf, binaryPath, binary, 0o700); err != nil {
+		return install, err
+	}
+	if err := verifyReadback(sf, binaryPath, binary, target); err != nil {
+		return install, err
+	}
+	return install, nil
 }
 
 type installRecord struct {
@@ -412,7 +436,9 @@ func buildCompanionAuth(cfg ConnectConfig) ([]ssh.AuthMethod, error) {
 		if cfg.KeyPassphrase == "" {
 			signer, err = ssh.ParsePrivateKey(keyBytes)
 		} else {
-			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(cfg.KeyPassphrase))
+			pass := []byte(cfg.KeyPassphrase)
+			defer clear(pass)
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, pass)
 		}
 		if err != nil {
 			return nil, errors.New("thumbnail helper: cannot parse private key")
@@ -423,21 +449,42 @@ func buildCompanionAuth(cfg ConnectConfig) ([]ssh.AuthMethod, error) {
 	}
 }
 
-// readPrivateKeyFile reads at most maxPrivateKeyFileBytes from name. Oversized
-// files are rejected without loading them into memory.
+// readPrivateKeyFile reads at most maxPrivateKeyFileBytes from name using a
+// single bounded buffer for regular files so private key material is not left
+// in discarded growth slices. Oversized files are rejected without loading them
+// into memory.
 func readPrivateKeyFile(name string) ([]byte, error) {
 	f, err := os.Open(name)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() {
+		if info.Size() > maxPrivateKeyFileBytes {
+			return nil, fmt.Errorf("private key file exceeds %d bytes", maxPrivateKeyFileBytes)
+		}
+		if info.Size() >= 0 {
+			capSize := int(info.Size()) + 1
+			buf := make([]byte, capSize)
+			n, readErr := io.ReadFull(f, buf)
+			if readErr == nil {
+				clear(buf)
+				return nil, fmt.Errorf("private key file exceeds %d bytes", maxPrivateKeyFileBytes)
+			}
+			if readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+				clear(buf)
+				return nil, readErr
+			}
+			return buf[:n], nil
+		}
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxPrivateKeyFileBytes+1))
 	if err != nil {
-		clear(data)
+		clear(data[:cap(data)])
 		return nil, err
 	}
 	if len(data) > maxPrivateKeyFileBytes {
-		clear(data)
+		clear(data[:cap(data)])
 		return nil, fmt.Errorf("private key file exceeds %d bytes", maxPrivateKeyFileBytes)
 	}
 	return data, nil
@@ -457,7 +504,7 @@ func probeArchitecture(ctx context.Context, client *ssh.Client) (string, error) 
 			continue
 		}
 		machine := strings.TrimSpace(string(out))
-		if !safeArch.MatchString(machine) {
+		if !isSafeArch(machine) {
 			return "", fmt.Errorf("unrecognized remote architecture %q", machine)
 		}
 		arch, ok := TargetArch(machine)
@@ -518,29 +565,44 @@ type tailBuffer struct {
 func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.b = append(t.b, p...)
-	if len(t.b) > t.max {
-		t.b = append([]byte(nil), t.b[len(t.b)-t.max:]...)
+	if t.max <= 0 {
+		return len(p), nil
 	}
+	if len(p) >= t.max {
+		if cap(t.b) < t.max {
+			t.b = make([]byte, t.max)
+		} else {
+			t.b = t.b[:t.max]
+		}
+		copy(t.b, p[len(p)-t.max:])
+		return len(p), nil
+	}
+	if total := len(t.b) + len(p); total > t.max {
+		keep := t.max - len(p)
+		copy(t.b, t.b[len(t.b)-keep:])
+		t.b = append(t.b[:keep], p...)
+		return len(p), nil
+	}
+	t.b = append(t.b, p...)
 	return len(p), nil
 }
 
 func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return string(append([]byte(nil), t.b...))
+	return string(t.b)
 }
 
 func validSafeRemotePath(p string) bool {
-	if !safeRemotePath.MatchString(p) || p == "/" || strings.Contains(p, "//") || strings.HasSuffix(p, "/") {
+	if p == "/" || !ValidCanonicalPath(p) {
 		return false
 	}
-	for _, part := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
-		if part == "" || part == "." || part == ".." {
+	for i := 0; i < len(p); i++ {
+		if !isSafeRemotePathByte(p[i]) {
 			return false
 		}
 	}
-	return path.Clean(p) == p
+	return true
 }
 
 func randomSessionName() (string, error) {
@@ -616,9 +678,12 @@ func uploadExclusive(sf *sftp.Client, p string, data []byte, mode os.FileMode) e
 	if err != nil {
 		return fmt.Errorf("create helper executable exclusively: %w", err)
 	}
+	closed := false
 	ok := false
 	defer func() {
-		_ = f.Close()
+		if !closed {
+			_ = f.Close()
+		}
 		if !ok {
 			_ = sf.Remove(p)
 		}
@@ -629,6 +694,7 @@ func uploadExclusive(sf *sftp.Client, p string, data []byte, mode os.FileMode) e
 	if _, err := f.Write(data); err != nil {
 		return fmt.Errorf("upload helper executable: %w", err)
 	}
+	closed = true
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close uploaded helper: %w", err)
 	}

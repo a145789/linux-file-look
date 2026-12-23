@@ -33,6 +33,30 @@ func (c *Client) MkdirAll(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
+	if abs == "/" {
+		return nil
+	}
+	// Fast path: most targets already exist or only lack their final segment.
+	// Use Lstat so a symlink at the upload target is never merged as a dir.
+	if entry, statErr := c.Lstat(ctx, abs); statErr == nil {
+		if entry.IsDir && !entry.IsSymlink {
+			return nil
+		}
+		return remote.Wrap(remote.KindOther, op, fmt.Errorf("%s 已存在且不是目录", abs))
+	} else {
+		switch remote.KindOf(statErr) {
+		case remote.KindNotExist:
+			if _, mkErr := callWithContext(ctx, c, op, func() (struct{}, error) {
+				return struct{}{}, c.sftp.Mkdir(abs)
+			}, nil); mkErr == nil {
+				return nil
+			} else if isFatalDirErr(mkErr) {
+				return mkErr
+			}
+		case remote.KindCanceled, remote.KindTimeout, remote.KindDisconnected, remote.KindPermission:
+			return statErr
+		}
+	}
 	prefixes := pathPrefixes(abs)
 	for i, prefix := range prefixes {
 		if err := c.ensureDir(ctx, prefix, i == len(prefixes)-1); err != nil {
@@ -40,6 +64,15 @@ func (c *Client) MkdirAll(ctx context.Context, dir string) error {
 		}
 	}
 	return nil
+}
+
+func isFatalDirErr(err error) bool {
+	switch remote.KindOf(err) {
+	case remote.KindCanceled, remote.KindTimeout, remote.KindDisconnected, remote.KindPermission:
+		return true
+	default:
+		return false
+	}
 }
 
 // pathPrefixes returns every directory from the root down to abs, skipping
@@ -178,11 +211,7 @@ func (c *Client) Lstat(ctx context.Context, p string) (remote.Entry, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return remote.Entry{}, ctxError(op, ctxErr, nil)
 	}
-	name := path.Base(abs)
-	if abs == "/" {
-		name = "/"
-	}
-	return entryFromInfo(abs, name, fi), nil
+	return entryFromInfo(abs, path.Base(abs), fi), nil
 }
 
 // Rename renames oldPath to newPath. It prefers the POSIX rename extension

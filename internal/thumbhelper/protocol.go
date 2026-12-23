@@ -8,10 +8,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"path"
 	"strings"
 )
 
@@ -201,13 +201,25 @@ func ReadFrame(r io.Reader) (Frame, error) {
 // WriteFrame encodes and writes one complete frame. The caller must serialize
 // concurrent writers (Client does so with a mutex).
 func WriteFrame(w io.Writer, f Frame) error {
+	var scratch []byte
+	return writeFrameWithBuf(w, &scratch, f)
+}
+
+func writeFrameWithBuf(w io.Writer, scratch *[]byte, f Frame) error {
 	if f.Flags != 0 {
 		return protoErr("refusing to write non-zero flags")
 	}
 	if len(f.Payload) > MaxPayloadSize {
 		return protoErr("refusing to write oversized payload %d", len(f.Payload))
 	}
-	buf := make([]byte, HeaderSize+len(f.Payload))
+	total := HeaderSize + len(f.Payload)
+	buf := *scratch
+	if cap(buf) < total {
+		buf = make([]byte, total)
+		*scratch = buf
+	} else {
+		buf = buf[:total]
+	}
 	copy(buf[:4], frameMagic[:])
 	buf[4] = ProtocolVersion
 	buf[5] = byte(f.Type)
@@ -515,21 +527,18 @@ func ValidCanonicalPath(p string) bool {
 	if p == "" || p[0] != '/' || strings.IndexByte(p, 0) >= 0 {
 		return false
 	}
-	if p != "/" && strings.HasSuffix(p, "/") {
-		return false
-	}
-	if strings.Contains(p, "//") {
-		return false
-	}
 	if p == "/" {
 		return true
 	}
-	for _, part := range strings.Split(p[1:], "/") {
+	if strings.HasSuffix(p, "/") {
+		return false
+	}
+	for part := range strings.SplitSeq(p[1:], "/") {
 		if part == "" || part == "." || part == ".." {
 			return false
 		}
 	}
-	return path.Clean(p) == p
+	return true
 }
 
 // ThumbDataPayload is one result metadata/chunk frame.
@@ -1339,5 +1348,5 @@ func DecodeError(b []byte) (ErrorPayload, error) {
 // SHA256Hex is a small helper for manifests and tests.
 func SHA256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
-	return fmt.Sprintf("%x", sum[:])
+	return hex.EncodeToString(sum[:])
 }

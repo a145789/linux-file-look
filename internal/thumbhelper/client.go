@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -48,10 +49,11 @@ type stdioSession struct {
 	stdin         io.WriteCloser
 	stdout        io.Reader
 
-	// writeMu guards writeQueue only; it is never held while writing to
+	// writeMu guards writeQueue/writeHead only; it is never held while writing to
 	// stdin, so a stalled helper cannot block callers or the read loop.
 	writeMu    sync.Mutex
 	writeQueue []queuedFrame
+	writeHead  int
 	writeWake  chan struct{}
 	writerDone chan struct{}
 
@@ -120,7 +122,7 @@ func newStdioSession(ctx context.Context, stdin io.WriteCloser, stdout io.Reader
 	if ack.Capabilities&RequiredCapabilities != RequiredCapabilities {
 		return nil, fmt.Errorf("helper capabilities %#x lack required %#x", ack.Capabilities, RequiredCapabilities)
 	}
-	gotSum := fmt.Sprintf("%x", ack.BinarySHA256[:])
+	gotSum := hex.EncodeToString(ack.BinarySHA256[:])
 	if gotSum != expectedSHA {
 		return nil, fmt.Errorf("helper executable digest %s does not match manifest %s", gotSum, expectedSHA)
 	}
@@ -189,9 +191,18 @@ func (s *stdioSession) enqueueFrame(f Frame, sent chan error) error {
 // it, and it exits once the session is done so no goroutine is leaked.
 func (s *stdioSession) writerLoop() {
 	defer close(s.writerDone)
+	defer func() {
+		s.writeMu.Lock()
+		s.writeQueue = nil
+		s.writeHead = 0
+		s.writeMu.Unlock()
+	}()
+	var writeBuf []byte
 	for {
 		s.writeMu.Lock()
-		if len(s.writeQueue) == 0 {
+		if s.writeHead >= len(s.writeQueue) {
+			s.writeQueue = nil
+			s.writeHead = 0
 			s.writeMu.Unlock()
 			select {
 			case <-s.writeWake:
@@ -200,11 +211,17 @@ func (s *stdioSession) writerLoop() {
 				return
 			}
 		}
-		q := s.writeQueue[0]
-		s.writeQueue[0] = queuedFrame{}
-		s.writeQueue = s.writeQueue[1:]
-		if len(s.writeQueue) == 0 {
+		q := s.writeQueue[s.writeHead]
+		s.writeQueue[s.writeHead] = queuedFrame{}
+		s.writeHead++
+		if s.writeHead >= len(s.writeQueue) {
 			s.writeQueue = nil
+			s.writeHead = 0
+		} else if s.writeHead >= 32 {
+			n := copy(s.writeQueue, s.writeQueue[s.writeHead:])
+			clear(s.writeQueue[n:])
+			s.writeQueue = s.writeQueue[:n]
+			s.writeHead = 0
 		}
 		s.writeMu.Unlock()
 		if s.isDone() {
@@ -213,7 +230,10 @@ func (s *stdioSession) writerLoop() {
 			}
 			return
 		}
-		err := WriteFrame(s.stdin, q.frame)
+		err := writeFrameWithBuf(s.stdin, &writeBuf, q.frame)
+		if cap(writeBuf) > 4096 {
+			writeBuf = nil
+		}
 		if q.sent != nil {
 			q.sent <- err
 		}
@@ -355,11 +375,14 @@ func (s *stdioSession) readLoop() {
 			s.mu.Lock()
 			pc := s.pending[f.RequestID]
 			s.mu.Unlock()
-			if pc == nil || pc.kind != FrameThumbData {
+			if pc == nil {
 				// Late chunks of a request canceled by scrolling are expected
-				// and silently dropped. Cache/other responses cannot arrive
-				// under a ThumbData frame type.
+				// and silently dropped.
 				continue
+			}
+			if pc.kind != FrameThumbData {
+				s.fail(protoErr("unexpected THUMB_DATA for request expecting %s", pc.kind))
+				return
 			}
 			if !s.deliver(pc, callEvent{frame: f, thumb: tp}) {
 				return
@@ -612,7 +635,19 @@ func (s *stdioSession) Thumbnail(ctx context.Context, req Request) (Result, erro
 					s.fail(err)
 					return Result{}, s.fatal()
 				}
-				data = make([]byte, int(tp.TotalLen))
+				if uint64(len(tp.Data)) > uint64(tp.TotalLen) {
+					err := protoErr("thumb_data chunk overruns allocated result")
+					s.fail(err)
+					return Result{}, s.fatal()
+				}
+				if uint32(len(tp.Data)) == tp.TotalLen {
+					// Common single-chunk thumbnail: reuse the frame payload
+					// slice directly instead of copying into a fresh buffer.
+					data = tp.Data
+				} else {
+					data = make([]byte, int(tp.TotalLen))
+					copy(data, tp.Data)
+				}
 				totalLen = tp.TotalLen
 				meta = Result{
 					Status:   StatusOK,
@@ -632,13 +667,13 @@ func (s *stdioSession) Thumbnail(ctx context.Context, req Request) (Result, erro
 					s.fail(err)
 					return Result{}, s.fatal()
 				}
+				if uint64(tp.Offset)+uint64(len(tp.Data)) > uint64(len(data)) {
+					err := protoErr("thumb_data chunk overruns allocated result")
+					s.fail(err)
+					return Result{}, s.fatal()
+				}
+				copy(data[tp.Offset:], tp.Data)
 			}
-			if uint64(tp.Offset)+uint64(len(tp.Data)) > uint64(len(data)) {
-				err := protoErr("thumb_data chunk overruns allocated result")
-				s.fail(err)
-				return Result{}, s.fatal()
-			}
-			copy(data[tp.Offset:], tp.Data)
 			received += uint32(len(tp.Data))
 			nextSeq++
 			if received == totalLen {
@@ -1038,62 +1073,50 @@ func (s *stdioSession) VideoProbe(ctx context.Context, req VideoProbeRequest) (V
 	}
 }
 
-// CacheStats asks the helper for cache usage and counters.
-func (s *stdioSession) CacheStats(ctx context.Context) (CacheStats, error) {
+func (s *stdioSession) roundTrip(ctx context.Context, reqType, respType FrameType) (callEvent, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	id, pc, ok := s.registerNew(FrameCacheStats, 1)
+	id, pc, ok := s.registerNew(respType, 1)
 	if !ok {
-		return CacheStats{}, s.fatal()
+		return callEvent{}, s.fatal()
 	}
 	defer s.unregister(id, pc)
-	if err := s.writeFrame(Frame{Type: FrameCacheQuery, RequestID: id}); err != nil {
+	if err := s.writeFrame(Frame{Type: reqType, RequestID: id}); err != nil {
 		s.fail(err)
-		return CacheStats{}, s.fatal()
+		return callEvent{}, s.fatal()
 	}
 	select {
 	case <-ctx.Done():
 		s.sendCancel(id)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			s.fail(ctx.Err())
-			return CacheStats{}, &FatalError{Err: ctx.Err()}
+			return callEvent{}, &FatalError{Err: ctx.Err()}
 		}
-		return CacheStats{}, context.Canceled
+		return callEvent{}, context.Canceled
 	case <-s.done:
-		return CacheStats{}, s.fatal()
+		return callEvent{}, s.fatal()
 	case ev := <-pc.ch:
-		return ev.stats, nil
+		return ev, nil
 	}
+}
+
+// CacheStats asks the helper for cache usage and counters.
+func (s *stdioSession) CacheStats(ctx context.Context) (CacheStats, error) {
+	ev, err := s.roundTrip(ctx, FrameCacheQuery, FrameCacheStats)
+	if err != nil {
+		return CacheStats{}, err
+	}
+	return ev.stats, nil
 }
 
 // ClearCache asks the helper to remove only its own cache entries.
 func (s *stdioSession) ClearCache(ctx context.Context) (ClearResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
+	ev, err := s.roundTrip(ctx, FrameCacheClear, FrameCacheCleared)
+	if err != nil {
+		return ClearResult{}, err
 	}
-	id, pc, ok := s.registerNew(FrameCacheCleared, 1)
-	if !ok {
-		return ClearResult{}, s.fatal()
-	}
-	defer s.unregister(id, pc)
-	if err := s.writeFrame(Frame{Type: FrameCacheClear, RequestID: id}); err != nil {
-		s.fail(err)
-		return ClearResult{}, s.fatal()
-	}
-	select {
-	case <-ctx.Done():
-		s.sendCancel(id)
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			s.fail(ctx.Err())
-			return ClearResult{}, &FatalError{Err: ctx.Err()}
-		}
-		return ClearResult{}, context.Canceled
-	case <-s.done:
-		return ClearResult{}, s.fatal()
-	case ev := <-pc.ch:
-		return ev.clear, nil
-	}
+	return ev.clear, nil
 }
 
 // shutdown sends the fixed Shutdown frame best-effort and wakes all pending

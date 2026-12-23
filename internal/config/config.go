@@ -161,7 +161,7 @@ func CanonicalQuickAccessPath(raw string) (string, bool) {
 func normalizeQuickAccess(in map[string][]string) map[string][]string {
 	out := make(map[string][]string, len(in))
 	for profileID, paths := range in {
-		if strings.TrimSpace(profileID) == "" {
+		if strings.TrimSpace(profileID) == "" || len(paths) == 0 {
 			continue
 		}
 		cleaned := make([]string, 0, len(paths))

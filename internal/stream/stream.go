@@ -175,11 +175,11 @@ func (s *Service) Activate(fs remote.FS, remotePath string, size int64) (Token, 
 	}
 
 	for {
-		raw := make([]byte, tokenRandomBytes)
-		if _, err := rand.Read(raw); err != nil {
+		var raw [tokenRandomBytes]byte
+		if _, err := rand.Read(raw[:]); err != nil {
 			return Token{}, fmt.Errorf("stream: generate token: %w", err)
 		}
-		id := base64.RawURLEncoding.EncodeToString(raw)
+		id := base64.RawURLEncoding.EncodeToString(raw[:])
 
 		s.mu.Lock()
 		if s.closed {
@@ -233,15 +233,25 @@ func (s *Service) Revoke(tokenID string) {
 	}
 }
 
+// drainActiveLocked removes and returns every active token. The caller holds
+// s.mu and cancels the returned tokens after releasing it.
+func (s *Service) drainActiveLocked() []*activeToken {
+	if len(s.active) == 0 {
+		return nil
+	}
+	old := make([]*activeToken, 0, len(s.active))
+	for _, tok := range s.active {
+		old = append(old, tok)
+	}
+	clear(s.active)
+	return old
+}
+
 // RevokeAll cancels and forgets every active token. It is safe to call
 // repeatedly and concurrently with Activate.
 func (s *Service) RevokeAll() {
 	s.mu.Lock()
-	old := make([]*activeToken, 0, len(s.active))
-	for id, tok := range s.active {
-		old = append(old, tok)
-		delete(s.active, id)
-	}
+	old := s.drainActiveLocked()
 	s.mu.Unlock()
 	for _, tok := range old {
 		tok.cancel()
@@ -255,11 +265,7 @@ func (s *Service) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
-		old := make([]*activeToken, 0, len(s.active))
-		for id, tok := range s.active {
-			old = append(old, tok)
-			delete(s.active, id)
-		}
+		old := s.drainActiveLocked()
 		s.mu.Unlock()
 		for _, tok := range old {
 			tok.cancel()

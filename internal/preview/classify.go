@@ -231,13 +231,48 @@ func extOf(name string) string {
 	return strings.ToLower(name[dot:])
 }
 
+// maxKnownExtLen bounds all keys in the classification extension maps
+// (currently ".safetensors" at 12 bytes).
+const maxKnownExtLen = 12
+
+// extLowerASCII extracts the final POSIX extension and lowercases ASCII bytes
+// into buf without allocating. It mirrors extOf: only '/' separates path
+// segments (backslashes stay ordinary Linux filename characters), and a single
+// leading dot (such as ".bashrc") has no extension. Returns false when there is
+// no extension, it exceeds maxKnownExtLen, or it contains non-ASCII bytes.
+func extLowerASCII(name string, buf *[16]byte) ([]byte, bool) {
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		name = name[i+1:]
+	}
+	dot := strings.LastIndexByte(name, '.')
+	if dot <= 0 {
+		return nil, false
+	}
+	ext := name[dot:]
+	if len(ext) > maxKnownExtLen {
+		return nil, false
+	}
+	for i := 0; i < len(ext); i++ {
+		c := ext[i]
+		if c >= 0x80 {
+			return nil, false
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	return buf[:len(ext)], true
+}
+
 func hasExt(name string, exts map[string]struct{}) bool {
-	ext := extOf(name)
-	if ext == "" {
+	var buf [16]byte
+	ext, ok := extLowerASCII(name, &buf)
+	if !ok {
 		return false
 	}
-	_, ok := exts[ext]
-	return ok
+	_, found := exts[string(ext)]
+	return found
 }
 
 // IsImageExt 报告文件名是否以受支持的图片扩展名结尾（不区分大小写）。
@@ -272,13 +307,19 @@ func IsKnownBinary(name string) bool {
 // 优先判为 KindOther；无扩展名和只有前导点的隐藏文件返回 KindText，交给
 // ReadText 做内容嗅探。
 func Classify(name string) Kind {
-	if IsKnownBinary(name) {
+	var buf [16]byte
+	ext, ok := extLowerASCII(name, &buf)
+	if !ok {
+		return KindText
+	}
+	key := string(ext)
+	if _, found := knownBinaryExts[key]; found {
 		return KindOther
 	}
-	if IsImageExt(name) {
+	if _, found := imageExts[key]; found {
 		return KindImage
 	}
-	if IsVideoExt(name) {
+	if _, found := videoExts[key]; found {
 		return KindVideo
 	}
 	return KindText

@@ -397,20 +397,35 @@ func (p *EmbeddedProvider) validateManifest() error {
 			return fmt.Errorf("embedded thumbnail manifest lacks capability %q", want)
 		}
 	}
+	buf := make([]byte, 32<<10)
 	for _, arch := range []string{"amd64", "arm64"} {
 		t, ok := m.Targets[arch]
 		if !ok {
 			return fmt.Errorf("embedded thumbnail manifest lacks %s target", arch)
 		}
-		data, err := embeddedAssets.ReadFile("assets/" + t.File)
+		f, err := embeddedAssets.Open("assets/" + t.File)
 		if err != nil {
 			return fmt.Errorf("read embedded helper for %s: %w", arch, err)
 		}
-		if int64(len(data)) != t.Size || t.Size <= 0 {
-			return fmt.Errorf("embedded helper for %s has size %d, manifest says %d", arch, len(data), t.Size)
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return fmt.Errorf("stat embedded helper for %s: %w", arch, err)
 		}
-		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != t.SHA256 {
+		if info.Size() != t.Size || t.Size <= 0 {
+			_ = f.Close()
+			return fmt.Errorf("embedded helper for %s has size %d, manifest says %d", arch, info.Size(), t.Size)
+		}
+		h := sha256.New()
+		n, err := io.CopyBuffer(h, f, buf)
+		_ = f.Close()
+		if err != nil {
+			return fmt.Errorf("hash embedded helper for %s: %w", arch, err)
+		}
+		if n != t.Size {
+			return fmt.Errorf("embedded helper for %s has size %d, manifest says %d", arch, n, t.Size)
+		}
+		if hex.EncodeToString(h.Sum(nil)) != t.SHA256 {
 			return fmt.Errorf("embedded helper for %s digest does not match manifest", arch)
 		}
 	}

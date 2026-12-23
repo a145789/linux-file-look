@@ -33,9 +33,6 @@ func (c *Client) OpenShell(ctx context.Context, dir string) (remote.ShellConn, e
 	if err := c.precheck(ctx, op); err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, ctxError(op, err, nil)
-	}
 	if !path.IsAbs(dir) || strings.ContainsRune(dir, 0) {
 		return nil, remote.Wrap(remote.KindOther, op, errors.New("Shell 目录必须是绝对 POSIX 路径"))
 	}

@@ -591,6 +591,8 @@ func (f loopFS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 
 // --- Tests -----------------------------------------------------------------
 
+var safeSessionDir = regexp.MustCompile(`^s-[0-9a-f]{32}$`)
+
 func TestLoopbackStartThumbnailCacheAndCleanup(t *testing.T) {
 	srv := newLoopbackSSH(t)
 	p := srv.provider()

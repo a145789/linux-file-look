@@ -9,6 +9,7 @@
 package sftpfs
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,7 +18,7 @@ import (
 	"net"
 	"os"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -238,6 +239,31 @@ func (c *Client) Close() error {
 	return c.closeTransport(true)
 }
 
+func validateAndNormalizeDialConfig(cfg Config) (host string, port int, timeout time.Duration, err error) {
+	host = normalizeHost(cfg.Host)
+	if host == "" {
+		return "", 0, 0, remote.Wrap(remote.KindOther, "config", errors.New("主机不能为空"))
+	}
+	port = cfg.Port
+	if port == 0 {
+		port = DefaultPort
+	}
+	if port < 1 || port > 65535 {
+		return "", 0, 0, remote.Wrap(remote.KindOther, "config", fmt.Errorf("端口无效: %d", cfg.Port))
+	}
+	if cfg.Username == "" {
+		return "", 0, 0, remote.Wrap(remote.KindOther, "config", errors.New("用户名不能为空"))
+	}
+	if cfg.KnownHostsPath == "" {
+		return "", 0, 0, remote.Wrap(remote.KindOther, "config", errors.New("known_hosts 路径不能为空"))
+	}
+	timeout = cfg.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	return host, port, timeout, nil
+}
+
 // Dial opens an SSH connection, authenticates, verifies the host key and
 // starts an SFTP session. It never disables host key verification and never
 // checks credentials other than those in cfg.
@@ -247,26 +273,9 @@ func Dial(ctx context.Context, cfg Config, prompt HostKeyPrompt) (*Client, error
 		return nil, ctxError("dial", err, nil)
 	}
 
-	host := normalizeHost(cfg.Host)
-	if host == "" {
-		return nil, remote.Wrap(remote.KindOther, "config", errors.New("主机不能为空"))
-	}
-	port := cfg.Port
-	if port == 0 {
-		port = DefaultPort
-	}
-	if port < 1 || port > 65535 {
-		return nil, remote.Wrap(remote.KindOther, "config", fmt.Errorf("端口无效: %d", cfg.Port))
-	}
-	if cfg.Username == "" {
-		return nil, remote.Wrap(remote.KindOther, "config", errors.New("用户名不能为空"))
-	}
-	if cfg.KnownHostsPath == "" {
-		return nil, remote.Wrap(remote.KindOther, "config", errors.New("known_hosts 路径不能为空"))
-	}
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = DefaultTimeout
+	host, port, timeout, err := validateAndNormalizeDialConfig(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	auth, err := buildAuth(cfg)
@@ -394,6 +403,9 @@ func runSSHKeepalive(
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	stopKeepaliveTimer(timer)
+	defer stopKeepaliveTimer(timer)
 	failures := 0
 	for {
 		select {
@@ -406,7 +418,7 @@ func runSSHKeepalive(
 			_, err := probe()
 			result <- err
 		}()
-		timer := time.NewTimer(timeout)
+		timer.Reset(timeout)
 		select {
 		case <-stop:
 			stopKeepaliveTimer(timer)
@@ -450,7 +462,9 @@ func buildAuth(cfg Config) ([]ssh.AuthMethod, error) {
 		if cfg.KeyPassphrase == "" {
 			signer, err = ssh.ParsePrivateKey(keyBytes)
 		} else {
-			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(cfg.KeyPassphrase))
+			pass := []byte(cfg.KeyPassphrase)
+			defer clear(pass)
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, pass)
 		}
 		if err != nil {
 			return nil, remote.Wrap(remote.KindKeyPassphrase, "parse-key", err)
@@ -461,22 +475,41 @@ func buildAuth(cfg Config) ([]ssh.AuthMethod, error) {
 	}
 }
 
-// readPrivateKeyFile reads at most maxPrivateKeyBytes+1 bytes so a mistakenly
-// chosen huge file cannot exhaust memory. Oversized data and partial reads are
-// wiped before returning the error.
+// readPrivateKeyFile reads at most maxPrivateKeyBytes+1 bytes using a single
+// bounded buffer for regular files so private key material is not left in
+// discarded growth slices. Oversized data and partial reads are wiped before
+// returning the error.
 func readPrivateKeyFile(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() {
+		if info.Size() > maxPrivateKeyBytes {
+			return nil, fmt.Errorf("私钥文件过大（上限 %d 字节）", maxPrivateKeyBytes)
+		}
+		if info.Size() >= 0 {
+			buf := make([]byte, int(info.Size())+1)
+			n, readErr := io.ReadFull(f, buf)
+			if readErr == nil {
+				clear(buf)
+				return nil, fmt.Errorf("私钥文件过大（上限 %d 字节）", maxPrivateKeyBytes)
+			}
+			if readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+				clear(buf)
+				return nil, readErr
+			}
+			return buf[:n], nil
+		}
+	}
 	data, readErr := io.ReadAll(io.LimitReader(f, maxPrivateKeyBytes+1))
 	if readErr != nil {
-		clear(data)
+		clear(data[:cap(data)])
 		return nil, readErr
 	}
 	if len(data) > maxPrivateKeyBytes {
-		clear(data)
+		clear(data[:cap(data)])
 		return nil, fmt.Errorf("私钥文件过大（上限 %d 字节）", maxPrivateKeyBytes)
 	}
 	return data, nil
@@ -536,15 +569,21 @@ func (c *Client) List(ctx context.Context, dir string) ([]remote.Entry, error) {
 		return nil, ctxError(op, ctxErr, nil)
 	}
 
+	prefix := abs
+	if prefix != "/" {
+		prefix += "/"
+	}
 	entries := make([]remote.Entry, 0, len(infos))
 	for _, fi := range infos {
 		name := fi.Name()
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		if name == "" || name == "." || name == ".." || strings.IndexByte(name, '/') >= 0 || strings.IndexByte(name, 0) >= 0 {
 			continue
 		}
-		entries = append(entries, entryFromInfo(path.Join(abs, name), name, fi))
+		entries = append(entries, entryFromInfo(prefix+name, name, fi))
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	slices.SortFunc(entries, func(a, b remote.Entry) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
 	return entries, nil
 }
 
@@ -871,19 +910,13 @@ func isRefused(err error) bool {
 	return strings.Contains(msg, "refused")
 }
 
-// isConnLost recognizes transport loss and closed-connection errors from
-// pkg/sftp, net, os and the SSH layer. Plain io.EOF is intentionally treated
-// as connection loss here; Reader.ReadAt handles its own normal-EOF case
-// before calling classifySessionError.
-func isConnLost(err error) bool {
-	if err == nil {
-		return false
-	}
+// isTransportLoss recognizes transport loss and closed-connection errors from
+// pkg/sftp, net, os and the SSH layer, excluding bare io.EOF.
+func isTransportLoss(err error) bool {
 	if errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
 		errors.Is(err, sftp.ErrSSHFxNoConnection) ||
 		errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, os.ErrClosed) ||
-		errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
@@ -892,6 +925,17 @@ func isConnLost(err error) bool {
 		"forcibly closed", "use of closed network connection", "wsarecv", "wsasend",
 		"ssh: disconnect", "channel closed", "session not started", "unexpected eof",
 	)
+}
+
+// isConnLost recognizes transport loss and closed-connection errors from
+// pkg/sftp, net, os and the SSH layer. Plain io.EOF is intentionally treated
+// as connection loss here; Reader.ReadAt handles its own normal-EOF case
+// before calling classifySessionError.
+func isConnLost(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, io.EOF) || isTransportLoss(err)
 }
 
 func containsAny(text string, tokens ...string) bool {

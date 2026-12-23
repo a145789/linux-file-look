@@ -131,7 +131,11 @@ func makeHostKeyCallback(p hostKeyCallbackParams) ssh.HostKeyCallback {
 		}
 
 		if p.state != nil && p.state.raw != nil {
-			_ = p.state.raw.SetDeadline(time.Now().Add(p.timeout))
+			deadline := time.Now().Add(p.timeout)
+			if ctxDeadline, ok := p.ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+				deadline = ctxDeadline
+			}
+			_ = p.state.raw.SetDeadline(deadline)
 		}
 		if ctxErr := p.ctx.Err(); ctxErr != nil {
 			return &hostKeyError{kind: contextKind(ctxErr), err: ctxErr}

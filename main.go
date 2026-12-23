@@ -115,6 +115,7 @@ func start() {
 	})
 	if err != nil {
 		logger.Printf("initialize app: %v", err)
+		closeAppLog()
 		log.Fatalf("initialize app: %v", err)
 	}
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
@@ -218,6 +219,23 @@ func (w *appLogWriter) rotateLocked() error {
 	return nil
 }
 
+// reopenLocked opens the log file after an earlier transient rotation failure
+// left w.file nil so logging can resume automatically.
+func (w *appLogWriter) reopenLocked() error {
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	w.file = f
+	w.size = info.Size()
+	return nil
+}
+
 // Write appends p as one entry, rotating first when it would exceed the size
 // limit. Entries larger than the whole limit keep only their newest tail.
 func (w *appLogWriter) Write(p []byte) (int, error) {
@@ -227,7 +245,9 @@ func (w *appLogWriter) Write(p []byte) (int, error) {
 		return 0, errAppLogClosed
 	}
 	if w.file == nil {
-		return 0, errAppLogUnavailable
+		if err := w.reopenLocked(); err != nil {
+			return 0, errAppLogUnavailable
+		}
 	}
 	if len(p) == 0 {
 		return 0, nil

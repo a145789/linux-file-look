@@ -172,9 +172,11 @@ func DownscaleImage(img image.Image, maxSide int) image.Image {
 		targetWidth = max(1, int(int64(width)*int64(maxSide)/int64(height)))
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, targetWidth, targetHeight))
-	xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, bounds, xdraw.Over, nil)
+	xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, bounds, xdraw.Src, nil)
 	return dst
 }
+
+var exifHeaderBytes = []byte("Exif\x00\x00")
 
 // jpegEXIFOrientation 解析 JPEG 的 APP1 Exif 段，返回 IFD0 中 Orientation
 // 标签（0x0112）的值 1..8。缺少 EXIF、不是 JPEG、或段/TIFF 结构畸形、越界、
@@ -185,7 +187,6 @@ func jpegEXIFOrientation(data []byte) int {
 		markerEOI  = 0xD9
 		markerSOS  = 0xDA
 		markerAPP1 = 0xE1
-		exifHeader = "Exif\x00\x00"
 	)
 	if len(data) < 4 || data[0] != 0xFF || data[1] != markerSOI {
 		return 1
@@ -219,8 +220,8 @@ func jpegEXIFOrientation(data []byte) int {
 			return 1
 		}
 		payload := data[i+2 : i+segmentLen]
-		if marker == markerAPP1 && bytes.HasPrefix(payload, []byte(exifHeader)) {
-			if orientation := tiffOrientation(payload[len(exifHeader):]); orientation >= 1 && orientation <= 8 {
+		if marker == markerAPP1 && bytes.HasPrefix(payload, exifHeaderBytes) {
+			if orientation := tiffOrientation(payload[len(exifHeaderBytes):]); orientation >= 1 && orientation <= 8 {
 				return orientation
 			}
 		}
@@ -273,6 +274,29 @@ func tiffOrientation(tiff []byte) int {
 	return 0
 }
 
+// orientRowStartStep returns the source coordinate at destination pixel (0, y)
+// and the per-pixel source step for destination row y under EXIF orientation.
+func orientRowStartStep(w, h, orientation, y int) (sx, sy, dsx, dsy int) {
+	switch orientation {
+	case 2: // 水平翻转
+		return w - 1, y, -1, 0
+	case 3: // 旋转 180°
+		return w - 1, h - 1 - y, -1, 0
+	case 4: // 垂直翻转
+		return 0, h - 1 - y, 1, 0
+	case 5: // 主对角线转置
+		return y, 0, 0, 1
+	case 6: // 顺时针旋转 90°
+		return y, h - 1, 0, -1
+	case 7: // 副对角线转置（transverse）
+		return w - 1 - y, h - 1, 0, -1
+	case 8: // 逆时针旋转 90°
+		return w - 1 - y, 0, 0, 1
+	default:
+		return 0, y, 1, 0
+	}
+}
+
 // orientImage 按 EXIF Orientation（2..8）旋转/翻转已解码的图片，返回零原点、
 // 紧致尺寸的预乘 RGBA 图片。方向 5..8 交换宽高。它只改变像素布局，不改变
 // 解码资源上限、格式或首帧语义。
@@ -284,48 +308,69 @@ func orientImage(src image.Image, orientation int) *image.RGBA {
 		dstW, dstH = h, w
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-	for y := 0; y < dstH; y++ {
-		for x := 0; x < dstW; x++ {
-			var sx, sy int
-			switch orientation {
-			case 2: // 水平翻转
-				sx, sy = w-1-x, y
-			case 3: // 旋转 180°
-				sx, sy = w-1-x, h-1-y
-			case 4: // 垂直翻转
-				sx, sy = x, h-1-y
-			case 5: // 主对角线转置
-				sx, sy = y, x
-			case 6: // 顺时针旋转 90°
-				sx, sy = y, h-1-x
-			case 7: // 副对角线转置（transverse）
-				sx, sy = w-1-y, h-1-x
-			case 8: // 逆时针旋转 90°
-				sx, sy = w-1-y, x
-			default:
-				sx, sy = x, y
+	minX, minY := bounds.Min.X, bounds.Min.Y
+
+	// Hoist both the source type switch and orientation geometry outside the
+	// inner pixel loop to avoid per-pixel interface checks, redundant chroma
+	// offset switches, and color.Color boxing.
+	switch s := src.(type) {
+	case *image.YCbCr:
+		for y := 0; y < dstH; y++ {
+			sx, sy, dsx, dsy := orientRowStartStep(w, h, orientation, y)
+			rx, ry := minX+sx, minY+sy
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+dstW*4]
+			di := 0
+			for x := 0; x < dstW; x++ {
+				ci := s.COffset(rx, ry)
+				r, g, b := color.YCbCrToRGB(s.Y[s.YOffset(rx, ry)], s.Cb[ci], s.Cr[ci])
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = r, g, b, 0xFF
+				rx += dsx
+				ry += dsy
+				di += 4
 			}
-			rx, ry := bounds.Min.X+sx, bounds.Min.Y+sy
-			// JPEG decodes to YCbCr (color) or Gray, so convert those straight
-			// from their planes; other image types go through the generic path.
-			var r, g, b, a uint8
-			switch s := src.(type) {
-			case *image.YCbCr:
-				r, g, b = color.YCbCrToRGB(
-					s.Y[s.YOffset(rx, ry)],
-					s.Cb[s.COffset(rx, ry)],
-					s.Cr[s.COffset(rx, ry)],
-				)
-				a = 0xFF
-			case *image.Gray:
+		}
+	case *image.Gray:
+		for y := 0; y < dstH; y++ {
+			sx, sy, dsx, dsy := orientRowStartStep(w, h, orientation, y)
+			rx, ry := minX+sx, minY+sy
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+dstW*4]
+			di := 0
+			for x := 0; x < dstW; x++ {
 				v := s.Pix[s.PixOffset(rx, ry)]
-				r, g, b, a = v, v, v, 0xFF
-			default:
-				c := color.RGBAModel.Convert(src.At(rx, ry)).(color.RGBA)
-				r, g, b, a = c.R, c.G, c.B, c.A
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = v, v, v, 0xFF
+				rx += dsx
+				ry += dsy
+				di += 4
 			}
-			i := dst.PixOffset(x, y)
-			dst.Pix[i], dst.Pix[i+1], dst.Pix[i+2], dst.Pix[i+3] = r, g, b, a
+		}
+	case *image.CMYK:
+		for y := 0; y < dstH; y++ {
+			sx, sy, dsx, dsy := orientRowStartStep(w, h, orientation, y)
+			rx, ry := minX+sx, minY+sy
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+dstW*4]
+			di := 0
+			for x := 0; x < dstW; x++ {
+				si := s.PixOffset(rx, ry)
+				r, g, b := color.CMYKToRGB(s.Pix[si], s.Pix[si+1], s.Pix[si+2], s.Pix[si+3])
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = r, g, b, 0xFF
+				rx += dsx
+				ry += dsy
+				di += 4
+			}
+		}
+	default:
+		for y := 0; y < dstH; y++ {
+			sx, sy, dsx, dsy := orientRowStartStep(w, h, orientation, y)
+			rx, ry := minX+sx, minY+sy
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+dstW*4]
+			di := 0
+			for x := 0; x < dstW; x++ {
+				r16, g16, b16, a16 := src.At(rx, ry).RGBA()
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = uint8(r16>>8), uint8(g16>>8), uint8(b16>>8), uint8(a16>>8)
+				rx += dsx
+				ry += dsy
+				di += 4
+			}
 		}
 	}
 	return dst
