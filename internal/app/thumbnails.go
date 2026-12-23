@@ -90,7 +90,6 @@ type thumbVisibleRow struct {
 type thumbJob struct {
 	key     thumbCacheKey
 	req     thumbhelper.Request
-	ctx     context.Context
 	cancel  context.CancelFunc
 	running bool
 	retired bool
@@ -284,16 +283,36 @@ func (a *App) reconcileThumbnailJobs() {
 	if a == nil || !a.thumbActive {
 		return
 	}
-	wanted := make(map[thumbCacheKey]struct{})
-	for _, row := range a.wantedThumbnailRows() {
-		wanted[thumbnailKey(row.entry)] = struct{}{}
-	}
-	for key, job := range a.thumbJobs {
-		if _, ok := wanted[key]; !ok {
+	if len(a.thumbJobs) > 0 && a.thumbSession != nil && a.Phase.Peek() == PhaseConnected {
+		for key, job := range a.thumbJobs {
+			if !a.isThumbKeyWanted(key) {
+				a.retireThumbJob(job)
+			}
+		}
+	} else {
+		for _, job := range a.thumbJobs {
 			a.retireThumbJob(job)
 		}
 	}
 	a.scheduleThumbnails()
+}
+
+func (a *App) isThumbKeyWanted(key thumbCacheKey) bool {
+	if _, done := a.thumbCache[key]; done {
+		return false
+	}
+	if _, failed := a.thumbFailed[key]; failed {
+		return false
+	}
+	for _, row := range a.thumbVisible {
+		if row.tab == nil || row.tab.closed || !IsThumbnailEntry(row.entry) {
+			continue
+		}
+		if thumbnailKey(row.entry) == key {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) retireThumbJob(job *thumbJob) {
@@ -313,19 +332,33 @@ func (a *App) scheduleThumbnails() {
 	if a == nil || a.closed || !a.thumbActive || a.thumbSession == nil || a.Phase.Peek() != PhaseConnected {
 		return
 	}
-	if a.thumbRunning >= thumbnailConcurrency {
-		return
-	}
-	rows := a.wantedThumbnailRows()
-	for _, row := range rows {
-		if a.thumbRunning >= thumbnailConcurrency {
+	for a.thumbRunning < thumbnailConcurrency {
+		var bestRow *thumbVisibleRow
+		var bestKey thumbCacheKey
+		for _, row := range a.thumbVisible {
+			if row.tab == nil || row.tab.closed || !IsThumbnailEntry(row.entry) {
+				continue
+			}
+			if bestRow != nil && row.order >= bestRow.order {
+				continue
+			}
+			key := thumbnailKey(row.entry)
+			if _, exists := a.thumbJobs[key]; exists {
+				continue
+			}
+			if _, done := a.thumbCache[key]; done {
+				continue
+			}
+			if _, failed := a.thumbFailed[key]; failed {
+				continue
+			}
+			bestRow = row
+			bestKey = key
+		}
+		if bestRow == nil {
 			return
 		}
-		key := thumbnailKey(row.entry)
-		if _, exists := a.thumbJobs[key]; exists {
-			continue
-		}
-		a.startThumbJob(key, row.entry)
+		a.startThumbJob(bestKey, bestRow.entry)
 	}
 }
 
@@ -339,8 +372,7 @@ func (a *App) startThumbJob(key thumbCacheKey, entry remote.Entry) {
 	ctx, cancel := context.WithTimeout(a.connCtx, a.thumbSettings.Timeout+thumbnailGrace)
 	job := &thumbJob{
 		key:    key,
-		req:    thumbhelper.Request{Path: entry.Path, Size: uint64(max64(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix()},
-		ctx:    ctx,
+		req:    thumbhelper.Request{Path: entry.Path, Size: uint64(max(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix()},
 		cancel: cancel,
 	}
 	a.thumbJobs[key] = job
@@ -349,6 +381,7 @@ func (a *App) startThumbJob(key thumbCacheKey, entry remote.Entry) {
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
+		defer cancel()
 		res, err := sess.Thumbnail(ctx, job.req)
 		var bmp *ui.Bitmap
 		var width, height int
@@ -360,13 +393,6 @@ func (a *App) startThumbJob(key thumbCacheKey, entry remote.Entry) {
 			a.finishThumbJob(gen, epoch, job, res, err, bmp, width, height, decodeErr)
 		})
 	}()
-}
-
-func max64(v, floor int64) int64 {
-	if v < floor {
-		return floor
-	}
-	return v
 }
 
 // decodeThumbnail runs off the UI thread and only accepts the tiny JPEG/PNG
@@ -507,7 +533,7 @@ func (a *App) storeThumbnail(key thumbCacheKey, bmp *ui.Bitmap, width, height in
 const thumbnailFailureCacheLimit = 512
 
 func (a *App) markThumbFailed(key thumbCacheKey) {
-	if len(a.thumbFailed) >= thumbnailFailureCacheLimit {
+	if _, exists := a.thumbFailed[key]; !exists && len(a.thumbFailed) >= thumbnailFailureCacheLimit {
 		var oldestKey thumbCacheKey
 		oldest := ^uint64(0)
 		for k, seq := range a.thumbFailed {
@@ -542,8 +568,12 @@ func (a *App) evictThumbnailCache() {
 }
 
 func (a *App) clearThumbnailClientCache() {
-	a.thumbCache = make(map[thumbCacheKey]*thumbCached)
-	a.thumbFailed = make(map[thumbCacheKey]uint64)
+	if len(a.thumbCache) > 0 || a.thumbCache == nil {
+		a.thumbCache = make(map[thumbCacheKey]*thumbCached)
+	}
+	if len(a.thumbFailed) > 0 || a.thumbFailed == nil {
+		a.thumbFailed = make(map[thumbCacheKey]uint64)
+	}
 	a.thumbCacheBytes = 0
 }
 
@@ -555,9 +585,9 @@ func (a *App) invalidateThumbnailDirectory(dir string) {
 		return
 	}
 	changed := false
-	for k := range a.thumbCache {
+	for k, c := range a.thumbCache {
 		if path.Dir(k.path) == dir {
-			a.thumbCacheBytes -= a.thumbCache[k].bytes
+			a.thumbCacheBytes -= c.bytes
 			delete(a.thumbCache, k)
 			changed = true
 		}
@@ -676,7 +706,9 @@ func (a *App) startThumbnailHelper(gen uint64) {
 					if a.closed {
 						_ = cbSess.Close()
 					} else {
+						a.background.Add(1)
 						go func() {
+							defer a.background.Done()
 							_ = cbSess.Close()
 						}()
 					}
@@ -750,6 +782,16 @@ func (a *App) handleThumbnailFatal(epoch uint64, err error) {
 // jobs, clears client thumbnails and closes the companion session off the UI
 // thread. It never touches the main SFTP session.
 func (a *App) stopThumbnailRuntime(clearViews bool, keepEnabled bool) {
+	a.stopThumbnailRuntimeMode(clearViews, keepEnabled, true)
+}
+
+// shutdownThumbnailRuntime is the signal-free shutdown variant: it cancels
+// helper work, closes the companion session and drops all client bitmaps.
+func (a *App) shutdownThumbnailRuntime() {
+	a.stopThumbnailRuntimeMode(true, false, false)
+}
+
+func (a *App) stopThumbnailRuntimeMode(clearViews, keepEnabled, writeSignals bool) {
 	if a == nil {
 		return
 	}
@@ -759,15 +801,17 @@ func (a *App) stopThumbnailRuntime(clearViews bool, keepEnabled bool) {
 	for _, job := range a.thumbJobs {
 		a.retireThumbJob(job)
 	}
-	a.thumbJobs = make(map[thumbCacheKey]*thumbJob)
+	if len(a.thumbJobs) > 0 || a.thumbJobs == nil {
+		a.thumbJobs = make(map[thumbCacheKey]*thumbJob)
+	}
 	a.thumbRunning = 0
 	sess := a.thumbSession
 	a.thumbSession = nil
 	a.clearThumbnailClientCache()
-	if clearViews {
+	if clearViews && (len(a.thumbVisible) > 0 || a.thumbVisible == nil) {
 		a.thumbVisible = make(map[uint64]*thumbVisibleRow)
 	}
-	if a.ThumbnailRevision != nil {
+	if writeSignals && a.ThumbnailRevision != nil {
 		a.bumpThumbnailRevision()
 	}
 	if sess != nil {
@@ -777,7 +821,7 @@ func (a *App) stopThumbnailRuntime(clearViews bool, keepEnabled bool) {
 			_ = sess.Close()
 		}()
 	}
-	if a.ThumbnailState != nil {
+	if writeSignals && a.ThumbnailState != nil {
 		a.setThumbStatus(func(st *ThumbnailStatus) {
 			st.Active = false
 			st.Starting = false
@@ -792,31 +836,25 @@ func (a *App) stopThumbnailRuntime(clearViews bool, keepEnabled bool) {
 	}
 }
 
-// shutdownThumbnailRuntime is the signal-free shutdown variant: it cancels
-// helper work, closes the companion session and drops all client bitmaps.
-func (a *App) shutdownThumbnailRuntime() {
-	if a == nil {
-		return
+func (a *App) setProfileThumbnails(profileID string, enabled bool, buildID string) bool {
+	idx := profileIndex(a.cfg.Connections, profileID)
+	if idx < 0 {
+		return false
 	}
-	a.thumbEpoch++
-	a.thumbStarting = false
-	a.thumbActive = false
-	for _, job := range a.thumbJobs {
-		a.retireThumbJob(job)
+	next := a.cfg
+	next.Connections = append([]config.Connection(nil), a.cfg.Connections...)
+	next.Connections[idx].ThumbnailsEnabled = enabled
+	next.Connections[idx].ThumbnailsBuildID = buildID
+	a.cfg = next
+	a.publishProfiles()
+	if err := a.persistConfig(); err != nil {
+		a.logf("save thumbnail preference: %v", err)
+		a.Notify(NoticeWarning, "无法保存缩略图设置："+err.Error(), "")
 	}
-	a.thumbJobs = make(map[thumbCacheKey]*thumbJob)
-	a.thumbRunning = 0
-	sess := a.thumbSession
-	a.thumbSession = nil
-	a.clearThumbnailClientCache()
-	a.thumbVisible = make(map[uint64]*thumbVisibleRow)
-	if sess != nil {
-		a.background.Add(1)
-		go func() {
-			defer a.background.Done()
-			_ = sess.Close()
-		}()
-	}
+	updated := next.Connections[idx]
+	a.activeProfile = &updated
+	a.ActiveProfile.Set(&updated)
+	return true
 }
 
 // EnableThumbnails records the user's explicit consent for the current
@@ -831,31 +869,11 @@ func (a *App) EnableThumbnails() error {
 	if strings.EqualFold(strings.TrimSpace(a.activeProfile.Username), "root") {
 		return errors.New("缩略图助手不支持 root 账号，请使用普通用户")
 	}
-	profile := *a.activeProfile
+	profileID := a.activeProfile.ID
 	buildID := a.thumbProvider.BuildID()
-	idx := -1
-	for i := range a.cfg.Connections {
-		if a.cfg.Connections[i].ID == profile.ID {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
+	if !a.setProfileThumbnails(profileID, true, buildID) {
 		return errors.New("当前连接资料不存在")
 	}
-	next := a.cfg
-	next.Connections = append([]config.Connection(nil), a.cfg.Connections...)
-	next.Connections[idx].ThumbnailsEnabled = true
-	next.Connections[idx].ThumbnailsBuildID = buildID
-	a.cfg = next
-	a.publishProfiles()
-	if err := a.persistConfig(); err != nil {
-		a.logf("save thumbnail preference: %v", err)
-		a.Notify(NoticeWarning, "无法保存缩略图设置："+err.Error(), "")
-	}
-	updated := next.Connections[idx]
-	a.activeProfile = &updated
-	a.ActiveProfile.Set(&updated)
 	a.setThumbStatus(func(st *ThumbnailStatus) {
 		st.Enabled = true
 		st.Supported = true
@@ -877,29 +895,7 @@ func (a *App) DisableThumbnails() {
 		return
 	}
 	if a.activeProfile != nil {
-		id := a.activeProfile.ID
-		idx := -1
-		for i := range a.cfg.Connections {
-			if a.cfg.Connections[i].ID == id {
-				idx = i
-				break
-			}
-		}
-		if idx >= 0 {
-			next := a.cfg
-			next.Connections = append([]config.Connection(nil), a.cfg.Connections...)
-			next.Connections[idx].ThumbnailsEnabled = false
-			next.Connections[idx].ThumbnailsBuildID = ""
-			a.cfg = next
-			a.publishProfiles()
-			if err := a.persistConfig(); err != nil {
-				a.logf("save thumbnail preference: %v", err)
-				a.Notify(NoticeWarning, "无法保存缩略图设置："+err.Error(), "")
-			}
-			updated := next.Connections[idx]
-			a.activeProfile = &updated
-			a.ActiveProfile.Set(&updated)
-		}
+		a.setProfileThumbnails(a.activeProfile.ID, false, "")
 	}
 	a.stopThumbnailRuntime(false, false)
 	a.setThumbStatus(func(st *ThumbnailStatus) {

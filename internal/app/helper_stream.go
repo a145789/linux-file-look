@@ -193,7 +193,7 @@ func (r *helperRangeReader) ReadAt(p []byte, off int64) (int, error) {
 	}
 	st, err := provider.OpenStream(r.ctx, thumbhelper.StreamReadRequest{
 		Path:        r.owner.entry.Path,
-		Size:        uint64(max64(r.owner.entry.Size, 0)),
+		Size:        uint64(max(r.owner.entry.Size, 0)),
 		ModTimeSecs: r.owner.entry.ModTime.Unix(),
 		Offset:      uint64(off),
 		Length:      uint64(len(p)),

@@ -2,9 +2,10 @@ package app
 
 import (
 	"errors"
-	"fmt"
 	"path"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,20 +83,24 @@ type Breadcrumb struct {
 // Breadcrumbs splits an absolute remote path into the root and each segment.
 func Breadcrumbs(p string) []Breadcrumb {
 	cleaned := path.Clean("/" + strings.TrimSpace(p))
-	out := []Breadcrumb{{Label: "/", Path: "/"}}
 	if cleaned == "/" {
-		return out
+		return []Breadcrumb{{Label: "/", Path: "/"}}
 	}
-	current := ""
-	for _, part := range strings.Split(strings.TrimPrefix(cleaned, "/"), "/") {
-		if part == "" {
-			continue
+	out := make([]Breadcrumb, 1, 1+strings.Count(cleaned, "/"))
+	out[0] = Breadcrumb{Label: "/", Path: "/"}
+	start := 1
+	for i := 1; i <= len(cleaned); i++ {
+		if i == len(cleaned) || cleaned[i] == '/' {
+			if i > start {
+				out = append(out, Breadcrumb{Label: cleaned[start:i], Path: cleaned[:i]})
+			}
+			start = i + 1
 		}
-		current += "/" + part
-		out = append(out, Breadcrumb{Label: part, Path: current})
 	}
 	return out
 }
+
+var sizeUnits = [3]string{"KB", "MB", "GB"}
 
 // FormatSize renders a base-1024 size. Directories and unknown sizes use a
 // dash and are never computed recursively.
@@ -104,24 +109,29 @@ func FormatSize(size int64, isDir bool) string {
 		return "—"
 	}
 	const unit = 1024
+	var buf [32]byte
 	if size < unit {
-		return fmt.Sprintf("%d B", size)
+		b := strconv.AppendInt(buf[:0], size, 10)
+		b = append(b, ' ', 'B')
+		return string(b)
 	}
 	value := float64(size) / unit
-	units := []string{"KB", "MB", "GB"}
 	idx := 0
-	for value >= unit && idx < len(units)-1 {
+	for value >= unit && idx < len(sizeUnits)-1 {
 		value /= unit
 		idx++
 	}
+	prec := 2
 	switch {
 	case value >= 100:
-		return fmt.Sprintf("%.0f %s", value, units[idx])
+		prec = 0
 	case value >= 10:
-		return fmt.Sprintf("%.1f %s", value, units[idx])
-	default:
-		return fmt.Sprintf("%.2f %s", value, units[idx])
+		prec = 1
 	}
+	b := strconv.AppendFloat(buf[:0], value, 'f', prec, 64)
+	b = append(b, ' ')
+	b = append(b, sizeUnits[idx]...)
+	return string(b)
 }
 
 // FormatModified renders a modification time in local time.
@@ -140,18 +150,49 @@ func EntryTypeLabel(entry remote.Entry) string {
 	if entry.IsSymlink {
 		return "符号链接"
 	}
-	name := entry.Name
+	ext := entryTypeExt(entry.Name)
+	if ext == "" {
+		return "文件"
+	}
+	return strings.ToUpper(ext)
+}
+
+// entryTypeExt returns the extension (without the dot) that names a regular
+// entry's type, or "" when the type is the generic "文件". The result is a
+// substring of name and does not allocate.
+func entryTypeExt(name string) string {
 	if strings.HasPrefix(name, ".") {
-		name = strings.TrimPrefix(name, ".")
+		name = name[1:]
 		if !strings.Contains(name, ".") {
-			return "文件"
+			return ""
 		}
 	}
 	ext := path.Ext(name)
-	if ext == "" || ext == "." {
+	if len(ext) <= 1 {
+		return ""
+	}
+	return ext[1:]
+}
+
+// typeLabelCache memoizes EntryTypeLabel per raw extension for one sort, so
+// a large directory upper-cases each distinct extension once instead of once
+// per entry.
+type typeLabelCache map[string]string
+
+func (c typeLabelCache) label(entry remote.Entry) string {
+	if entry.IsDir || entry.IsSymlink {
+		return EntryTypeLabel(entry)
+	}
+	ext := entryTypeExt(entry.Name)
+	if ext == "" {
 		return "文件"
 	}
-	return strings.ToUpper(strings.TrimPrefix(ext, "."))
+	if l, ok := c[ext]; ok {
+		return l
+	}
+	l := strings.ToUpper(ext)
+	c[ext] = l
+	return l
 }
 
 // FilterHidden removes dotfiles unless showHidden is true. It never modifies
@@ -222,81 +263,121 @@ func compareFoldedASCII(a, b string) int {
 	}
 }
 
-func compareEntries(a, b remote.Entry, column string) int {
-	switch column {
-	case "modified":
-		if c := a.ModTime.Compare(b.ModTime); c != 0 {
-			return c
-		}
-		return compareNames(a.Name, b.Name)
-	case "size":
-		if a.Size < b.Size {
-			return -1
-		}
-		if a.Size > b.Size {
-			return 1
-		}
-		return compareNames(a.Name, b.Name)
-	default: // "name" and any unknown column ID
-		return compareNames(a.Name, b.Name)
-	}
-}
-
 // SortEntries returns a sorted copy. Directories always precede non-directories
 // regardless of the requested direction.
+//
+// It stably partitions directories and files into a compact index permutation
+// and gathers the result once, so comparisons read entries in place without
+// checking IsDir or column strings repeatedly, and sorting moves 4-byte indices
+// instead of whole entries.
 func SortEntries(entries []remote.Entry, order ui.SortOrder) []remote.Entry {
-	if order.Column == "type" {
-		return sortEntriesByType(entries, order.Descending)
-	}
-	out := make([]remote.Entry, len(entries))
-	copy(out, entries)
-	column := order.Column
-	if column == "" {
-		column = "name"
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.IsDir != b.IsDir {
-			return a.IsDir
-		}
-		c := compareEntries(a, b, column)
-		if c == 0 {
-			return false
-		}
-		if order.Descending {
-			c = -c
-		}
-		return c < 0
-	})
-	return out
-}
-
-// sortEntriesByType computes each type label once per entry, then sorts
-// indices so the labels stay paired with their entries without copying either
-// into an intermediate entry wrapper.
-func sortEntriesByType(entries []remote.Entry, descending bool) []remote.Entry {
 	n := len(entries)
-	indices := make([]int, n)
-	labels := make([]string, n)
-	for i, entry := range entries {
-		indices[i] = i
-		labels[i] = EntryTypeLabel(entry)
+	if n == 0 {
+		return []remote.Entry{}
 	}
-	sort.SliceStable(indices, func(i, j int) bool {
-		left, right := indices[i], indices[j]
-		a, b := entries[left], entries[right]
-		if a.IsDir != b.IsDir {
-			return a.IsDir
+	if n == 1 {
+		return []remote.Entry{entries[0]}
+	}
+	dirCount := 0
+	for i := range entries {
+		if entries[i].IsDir {
+			dirCount++
 		}
-		c := compareNames(labels[left], labels[right])
-		if c == 0 {
-			c = compareNames(a.Name, b.Name)
+	}
+	indices := make([]int32, n)
+	di, fi := 0, dirCount
+	for i := range entries {
+		if entries[i].IsDir {
+			indices[di] = int32(i)
+			di++
+		} else {
+			indices[fi] = int32(i)
+			fi++
 		}
+	}
+	dirs := indices[:dirCount]
+	files := indices[dirCount:]
+	descending := order.Descending
+	orient := func(c int) int {
 		if descending {
-			c = -c
+			return -c
 		}
-		return c < 0
-	})
+		return c
+	}
+
+	switch order.Column {
+	case "modified":
+		cmpModified := func(i, j int32) int {
+			a, b := &entries[i], &entries[j]
+			if c := a.ModTime.Compare(b.ModTime); c != 0 {
+				return orient(c)
+			}
+			return orient(compareNames(a.Name, b.Name))
+		}
+		if len(dirs) > 1 {
+			slices.SortStableFunc(dirs, cmpModified)
+		}
+		if len(files) > 1 {
+			slices.SortStableFunc(files, cmpModified)
+		}
+	case "size":
+		cmpSize := func(i, j int32) int {
+			a, b := &entries[i], &entries[j]
+			if a.Size < b.Size {
+				return orient(-1)
+			}
+			if a.Size > b.Size {
+				return orient(1)
+			}
+			return orient(compareNames(a.Name, b.Name))
+		}
+		if len(dirs) > 1 {
+			slices.SortStableFunc(dirs, cmpSize)
+		}
+		if len(files) > 1 {
+			slices.SortStableFunc(files, cmpSize)
+		}
+	case "type":
+		cmpName := func(i, j int32) int {
+			return orient(compareNames(entries[i].Name, entries[j].Name))
+		}
+		if len(dirs) > 1 {
+			slices.SortStableFunc(dirs, cmpName)
+		}
+		if len(files) > 1 {
+			// Directories all share the "文件夹" type label, so only files
+			// need cached type labels computed.
+			labels := make([]string, len(files))
+			filePos := make([]int32, len(files))
+			cache := typeLabelCache{}
+			for k, src := range files {
+				labels[k] = cache.label(entries[src])
+				filePos[k] = int32(k)
+			}
+			slices.SortStableFunc(filePos, func(a, b int32) int {
+				if c := compareNames(labels[a], labels[b]); c != 0 {
+					return orient(c)
+				}
+				return orient(compareNames(entries[files[a]].Name, entries[files[b]].Name))
+			})
+			reordered := make([]int32, len(files))
+			for k, pos := range filePos {
+				reordered[k] = files[pos]
+			}
+			copy(files, reordered)
+		}
+	default: // "name" and any unknown column ID
+		cmpName := func(i, j int32) int {
+			return orient(compareNames(entries[i].Name, entries[j].Name))
+		}
+		if len(dirs) > 1 {
+			slices.SortStableFunc(dirs, cmpName)
+		}
+		if len(files) > 1 {
+			slices.SortStableFunc(files, cmpName)
+		}
+	}
+
 	out := make([]remote.Entry, n)
 	for i, src := range indices {
 		out[i] = entries[src]

@@ -29,17 +29,7 @@ type BrowserWindow struct {
 	Active *ui.Signal[int]
 }
 
-func equalTabLists(a, b []*BrowserTab) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
+// equalTabLists replaced with slices.Equal.
 
 // BrowserViewMode selects how a tab lays out its current directory listing.
 // List is the detailed table; LargeIcons is the thumbnail-first grid.
@@ -110,7 +100,7 @@ func newBrowserWindow(a *App) *BrowserWindow {
 		ID:     a.makeID("win"),
 		Active: ui.NewSignal(0),
 	}
-	w.Tabs = ui.NewSignalFunc([]*BrowserTab{}, equalTabLists)
+	w.Tabs = ui.NewSignalFunc([]*BrowserTab{}, slices.Equal)
 	return w
 }
 
@@ -305,33 +295,38 @@ func (w *BrowserWindow) MoveTab(from, to int) {
 	w.Tabs.Set(ui.MoveItems(tabs, []int{from}, to))
 }
 
+func adjustActiveAfterRemove(active, removedIdx, newLen int) int {
+	if removedIdx < active {
+		active--
+	} else if removedIdx == active && active >= newLen {
+		active = newLen - 1
+	}
+	if active < 0 {
+		return 0
+	}
+	return active
+}
+
 // CloseTab removes the tab at index and cancels its work. Closing a window's
 // last tab leaves it transiently empty; the UI layer applies the same rule to
 // every browser window and closes an empty window. The compatibility tab is
 // rebound to another live tab, if one remains.
 func (w *BrowserWindow) CloseTab(i int) {
-	tabs := append([]*BrowserTab(nil), w.Tabs.Peek()...)
-	if i < 0 || i >= len(tabs) {
+	cur := w.Tabs.Peek()
+	if i < 0 || i >= len(cur) {
 		return
 	}
+	tabs := slices.Clone(cur)
 	t := tabs[i]
 	t.close()
-	tabs = append(tabs[:i], tabs[i+1:]...)
-	active := w.Active.Peek()
+	tabs = slices.Delete(tabs, i, i+1)
 	if len(tabs) == 0 {
 		w.Tabs.Set(tabs)
 		w.Active.Set(0)
 		w.app.rebindLegacyTabIfClosed(t, nil)
 		return
 	}
-	if i < active {
-		active--
-	} else if i == active && active >= len(tabs) {
-		active = len(tabs) - 1
-	}
-	if active < 0 {
-		active = 0
-	}
+	active := adjustActiveAfterRemove(w.Active.Peek(), i, len(tabs))
 	w.Tabs.Set(tabs)
 	w.Active.Set(active)
 	w.app.rebindLegacyTabIfClosed(t, tabs[0])
@@ -404,28 +399,14 @@ func (w *BrowserWindow) DetachTab(t *BrowserTab) *BrowserWindow {
 	if t == nil {
 		return nil
 	}
-	tabs := append([]*BrowserTab(nil), w.Tabs.Peek()...)
-	idx := -1
-	for i, cand := range tabs {
-		if cand == t {
-			idx = i
-			break
-		}
-	}
+	cur := w.Tabs.Peek()
+	idx := slices.Index(cur, t)
 	if idx < 0 {
 		return nil
 	}
+	tabs := slices.Delete(slices.Clone(cur), idx, idx+1)
 	a := w.app
-	tabs = append(tabs[:idx], tabs[idx+1:]...)
-	active := w.Active.Peek()
-	if idx < active {
-		active--
-	} else if idx == active && active >= len(tabs) {
-		active = len(tabs) - 1
-	}
-	if active < 0 {
-		active = 0
-	}
+	active := adjustActiveAfterRemove(w.Active.Peek(), idx, len(tabs))
 	w.Tabs.Set(tabs)
 	w.Active.Set(active)
 
@@ -459,13 +440,15 @@ func (a *App) RemoveBrowserWindow(w *BrowserWindow) {
 			a.AnswerUploadPrompt(false)
 		}
 	}
-	removed := false
-	for i, cand := range a.windows {
-		if cand == w {
-			a.windows = append(a.windows[:i], a.windows[i+1:]...)
-			removed = true
-			break
+	if a.PendingHostKey != nil {
+		if req := a.PendingHostKey.Peek(); req != nil && req.WindowID == w.ID {
+			a.AnswerHostKey(false)
 		}
+	}
+	removed := false
+	if i := slices.Index(a.windows, w); i >= 0 {
+		a.windows = slices.Delete(a.windows, i, i+1)
+		removed = true
 	}
 	closedLegacy := false
 	tabs := append([]*BrowserTab(nil), w.Tabs.Peek()...)
@@ -489,6 +472,10 @@ func (t *BrowserTab) close() {
 	}
 	t.closed = true
 	t.cancelWork()
+	t.allEntries = nil
+	t.back = nil
+	t.forward = nil
+	t.lastSelection = nil
 }
 
 // Closed reports whether the tab has been closed (or is nil).

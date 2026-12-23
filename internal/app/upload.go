@@ -322,7 +322,12 @@ func (a *App) finishUploadBatch(b *uploadBatch, res uploadResult) {
 	}
 	if len(a.uploadQueue) > 0 {
 		next := a.uploadQueue[0]
-		a.uploadQueue = a.uploadQueue[1:]
+		a.uploadQueue[0] = nil
+		if len(a.uploadQueue) == 1 {
+			a.uploadQueue = nil
+		} else {
+			a.uploadQueue = a.uploadQueue[1:]
+		}
 		a.startUploadBatch(next)
 	}
 }
@@ -343,6 +348,23 @@ func (a *App) refreshTabsForDir(dir string) {
 			}
 		}
 	}
+}
+
+func (r *uploadResult) recordErr(ctx context.Context, err error) (stop bool) {
+	if remote.IsDisconnect(err) {
+		r.disconnectErr = err
+		r.canceled = true
+		return true
+	}
+	if ctx.Err() != nil || remote.IsCanceled(err) || errors.Is(err, context.Canceled) {
+		r.canceled = true
+		return true
+	}
+	r.failed++
+	if r.firstErr == "" {
+		r.firstErr = uploadFailureMessage(err)
+	}
+	return false
 }
 
 func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
@@ -368,19 +390,7 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 
 	conflicts, err := uploadTargetConflicts(ctx, uploader, b.dir, &plan)
 	if err != nil {
-		if remote.IsDisconnect(err) {
-			res.disconnectErr = err
-			res.canceled = true
-			return res
-		}
-		if ctx.Err() != nil || remote.IsCanceled(err) || errors.Is(err, context.Canceled) {
-			res.canceled = true
-			return res
-		}
-		res.failed++
-		if res.firstErr == "" {
-			res.firstErr = uploadFailureMessage(err)
-		}
+		res.recordErr(ctx, err)
 		return res
 	}
 
@@ -408,13 +418,20 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 		}
 	}
 
-	total := len(plan.files)
-	for _, rel := range plan.dirs {
+	if a.uploadCreateDirs(ctx, uploader, b.dir, plan.dirs, overwrite, &res) {
+		return res
+	}
+	a.uploadFiles(ctx, b, uploader, plan.files, overwrite, &res)
+	return res
+}
+
+func (a *App) uploadCreateDirs(ctx context.Context, uploader remote.UploadFS, baseDir string, dirs []string, overwrite bool, res *uploadResult) (stop bool) {
+	for _, rel := range dirs {
 		if ctx.Err() != nil {
 			res.canceled = true
-			return res
+			return true
 		}
-		target := path.Join(b.dir, rel)
+		target := path.Join(baseDir, rel)
 		entry, lerr := uploader.Lstat(ctx, target)
 		switch {
 		case lerr == nil:
@@ -428,18 +445,8 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 					continue
 				}
 				if rerr := uploader.Remove(ctx, target); rerr != nil && remote.KindOf(rerr) != remote.KindNotExist {
-					if remote.IsDisconnect(rerr) {
-						res.disconnectErr = rerr
-						res.canceled = true
-						return res
-					}
-					if ctx.Err() != nil || remote.IsCanceled(rerr) || errors.Is(rerr, context.Canceled) {
-						res.canceled = true
-						return res
-					}
-					res.failed++
-					if res.firstErr == "" {
-						res.firstErr = uploadFailureMessage(rerr)
+					if res.recordErr(ctx, rerr) {
+						return true
 					}
 					a.logf("upload replace for mkdir failed path=%q err=%v", target, rerr)
 					continue
@@ -447,47 +454,48 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 			}
 		case remote.KindOf(lerr) == remote.KindNotExist:
 		default:
-			if remote.IsDisconnect(lerr) {
-				res.disconnectErr = lerr
-				res.canceled = true
-				return res
-			}
-			if ctx.Err() != nil || remote.IsCanceled(lerr) || errors.Is(lerr, context.Canceled) {
-				res.canceled = true
-				return res
-			}
-			res.failed++
-			if res.firstErr == "" {
-				res.firstErr = uploadFailureMessage(lerr)
+			if res.recordErr(ctx, lerr) {
+				return true
 			}
 			a.logf("upload lstat for mkdir failed path=%q err=%v", target, lerr)
 			continue
 		}
 		if err := uploader.MkdirAll(ctx, target); err != nil {
-			if remote.IsDisconnect(err) {
-				res.disconnectErr = err
-				res.canceled = true
-				return res
-			}
-			if ctx.Err() != nil || remote.IsCanceled(err) || errors.Is(err, context.Canceled) {
-				res.canceled = true
-				return res
-			}
-			res.failed++
-			if res.firstErr == "" {
-				res.firstErr = uploadFailureMessage(err)
+			if res.recordErr(ctx, err) {
+				return true
 			}
 			a.logf("upload mkdir failed path=%q err=%v", target, err)
 			continue
 		}
 		res.dirs++
 	}
+	return false
+}
 
-	buf := make([]byte, uploadChunk)
-	for i, f := range plan.files {
+func (a *App) uploadFiles(ctx context.Context, b *uploadBatch, uploader remote.UploadFS, files []uploadFile, overwrite bool, res *uploadResult) {
+	if len(files) == 0 {
+		return
+	}
+	var maxFileSize int64
+	for _, f := range files {
+		if f.size > maxFileSize {
+			maxFileSize = f.size
+		}
+	}
+	bufSize := uploadChunk
+	if maxFileSize < int64(bufSize) {
+		if maxFileSize < 4<<10 {
+			bufSize = 4 << 10
+		} else {
+			bufSize = int(maxFileSize)
+		}
+	}
+	buf := make([]byte, bufSize)
+	total := len(files)
+	for i, f := range files {
 		if ctx.Err() != nil {
 			res.canceled = true
-			return res
+			return
 		}
 		target := path.Join(b.dir, f.rel)
 		st := UploadState{
@@ -507,20 +515,9 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 			next.Written = written
 			a.dispatch(func() { a.updateUploadState(b, next) })
 		}
-		err := a.uploadOneFile(ctx, uploader, b.dir, f, overwrite, buf, onProgress)
-		if err != nil {
-			if remote.IsDisconnect(err) {
-				res.disconnectErr = err
-				res.canceled = true
-				return res
-			}
-			if ctx.Err() != nil || remote.IsCanceled(err) || errors.Is(err, context.Canceled) {
-				res.canceled = true
-				return res
-			}
-			res.failed++
-			if res.firstErr == "" {
-				res.firstErr = uploadFailureMessage(err)
+		if err := a.uploadOneFile(ctx, uploader, b.dir, f, overwrite, buf, onProgress); err != nil {
+			if res.recordErr(ctx, err) {
+				return
 			}
 			a.logf("upload file failed path=%q err=%v", target, err)
 			continue
@@ -528,7 +525,6 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 		res.uploaded++
 		a.logf("upload file complete path=%q bytes=%d", target, f.size)
 	}
-	return res
 }
 
 // uploadOneFile streams one local file to a hidden temporary remote name and
@@ -554,8 +550,12 @@ func (a *App) uploadOneFile(ctx context.Context, uploader remote.UploadFS, dir s
 	if err != nil {
 		return err
 	}
+	writerClosed := false
 	removeTemp := func() {
-		_ = w.Close()
+		if !writerClosed {
+			_ = w.Close()
+			writerClosed = true
+		}
 		cctx, cancel := context.WithTimeout(context.Background(), uploadCleanupTimeout)
 		defer cancel()
 		_ = uploader.Remove(cctx, temp)
@@ -605,6 +605,7 @@ func (a *App) uploadOneFile(ctx context.Context, uploader remote.UploadFS, dir s
 		removeTemp()
 		return err
 	}
+	writerClosed = true
 	if err := w.Close(); err != nil {
 		removeTemp()
 		return err
@@ -762,27 +763,32 @@ func buildUploadPlan(ctx context.Context, localPaths []string) (uploadPlan, erro
 			plan.skipped++
 			continue
 		}
-		switch {
-		case unsupportedUploadMode(info.Mode()):
-			plan.skipped++
-		case info.IsDir():
-			if !plan.claimRel(name) {
-				continue
-			}
-			plan.dirs = append(plan.dirs, name)
-			if err := walkUploadDir(ctx, raw, name, &plan); err != nil {
-				return plan, err
-			}
-		case info.Mode().IsRegular():
-			if !plan.claimRel(name) {
-				continue
-			}
-			plan.files = append(plan.files, uploadFile{localPath: raw, rel: name, size: info.Size()})
-		default:
-			plan.skipped++
+		if err := addUploadEntry(ctx, raw, name, info, &plan); err != nil {
+			return plan, err
 		}
 	}
 	return plan, nil
+}
+
+func addUploadEntry(ctx context.Context, localPath, rel string, info os.FileInfo, plan *uploadPlan) error {
+	switch {
+	case unsupportedUploadMode(info.Mode()):
+		plan.skipped++
+	case info.IsDir():
+		if !plan.claimRel(rel) {
+			return nil
+		}
+		plan.dirs = append(plan.dirs, rel)
+		return walkUploadDir(ctx, localPath, rel, plan)
+	case info.Mode().IsRegular():
+		if !plan.claimRel(rel) {
+			return nil
+		}
+		plan.files = append(plan.files, uploadFile{localPath: localPath, rel: rel, size: info.Size()})
+	default:
+		plan.skipped++
+	}
+	return nil
 }
 
 func walkUploadDir(ctx context.Context, localDir, relDir string, plan *uploadPlan) error {
@@ -813,24 +819,8 @@ func walkUploadDir(ctx context.Context, localDir, relDir string, plan *uploadPla
 			}
 			continue
 		}
-		switch {
-		case unsupportedUploadMode(info.Mode()):
-			plan.skipped++
-		case info.IsDir():
-			if !plan.claimRel(rel) {
-				continue
-			}
-			plan.dirs = append(plan.dirs, rel)
-			if err := walkUploadDir(ctx, full, rel, plan); err != nil {
-				return err
-			}
-		case info.Mode().IsRegular():
-			if !plan.claimRel(rel) {
-				continue
-			}
-			plan.files = append(plan.files, uploadFile{localPath: full, rel: rel, size: info.Size()})
-		default:
-			plan.skipped++
+		if err := addUploadEntry(ctx, full, rel, info, plan); err != nil {
+			return err
 		}
 	}
 	return nil

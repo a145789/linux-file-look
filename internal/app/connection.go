@@ -53,47 +53,8 @@ func (a *App) SubmitConnectionForWindow(windowID string, in ConnectionInput) (wa
 		return "", errors.New("请先断开当前连接")
 	}
 
-	in.Host = strings.TrimSpace(in.Host)
-	in.Username = strings.TrimSpace(in.Username)
-	in.Name = strings.TrimSpace(in.Name)
-	in.KeyPath = strings.TrimSpace(in.KeyPath)
-	in.StartPath = strings.TrimSpace(in.StartPath)
-	in.AuthMethod = strings.ToLower(strings.TrimSpace(in.AuthMethod))
-	if in.Host == "" {
-		return "", errors.New("请输入主机地址")
-	}
-	if in.Port == 0 {
-		return "", errors.New("请输入端口（1–65535）")
-	}
-	if in.Username == "" {
-		return "", errors.New("请输入用户名")
-	}
-	if in.AuthMethod != config.AuthPassword && in.AuthMethod != config.AuthKey {
-		return "", errors.New("请选择认证方式")
-	}
-	if in.Name == "" {
-		in.Name = in.Username + "@" + in.Host
-	}
-
-	profile := config.Connection{
-		ID:             in.ID,
-		Name:           in.Name,
-		Host:           in.Host,
-		Port:           in.Port,
-		Username:       in.Username,
-		AuthMethod:     in.AuthMethod,
-		KeyPath:        in.KeyPath,
-		StartPath:      in.StartPath,
-		RememberSecret: in.RememberSecret,
-	}
-	if profile.ID == "" {
-		id, idErr := config.GenerateID()
-		if idErr != nil {
-			return "", fmt.Errorf("无法生成连接标识：%w", idErr)
-		}
-		profile.ID = id
-	}
-	if err := config.ValidateConnection(profile); err != nil {
+	profile, err := normalizeConnectionInput(in)
+	if err != nil {
 		return "", err
 	}
 
@@ -120,45 +81,18 @@ func (a *App) SubmitConnectionForWindow(windowID string, in ConnectionInput) (wa
 	canReusePassword := canReuse && sameTarget && existing.AuthMethod == config.AuthPassword
 	canReusePassphrase := canReuse && existing.AuthMethod == config.AuthKey && existing.KeyPath == profile.KeyPath
 	pwKey, ppKey := config.SecretKeys(profile.ID)
-	password := in.Password
-	passphrase := in.KeyPassphrase
-
-	if profile.AuthMethod == config.AuthPassword {
-		if password == "" && canReusePassword {
-			value, found, getErr := a.secrets.Get(pwKey)
-			if getErr != nil {
-				return "", errors.New("无法读取已保存的密码，请重新输入")
-			}
-			if found {
-				password = value
-			}
-		}
-		if password == "" {
-			return "", errors.New("请输入密码")
-		}
-	} else if passphrase == "" && canReusePassphrase {
-		value, found, getErr := a.secrets.Get(ppKey)
-		if getErr != nil {
-			return "", errors.New("无法读取已保存的私钥口令，请重新输入（私钥无口令可留空）")
-		}
-		if found {
-			passphrase = value
-		}
+	password, passphrase, err := a.resolveSubmittedSecrets(profile, in, pwKey, ppKey, canReusePassword, canReusePassphrase)
+	if err != nil {
+		return "", err
 	}
 
 	// Save the non-sensitive profile first, as specified. The draft is not
 	// written until Connect is pressed, and never includes secrets.
 	next := a.cfg
 	next.Connections = append([]config.Connection(nil), a.cfg.Connections...)
-	replaced := false
-	for i := range next.Connections {
-		if next.Connections[i].ID == profile.ID {
-			next.Connections[i] = profile
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
+	if idx := profileIndex(next.Connections, profile.ID); idx >= 0 {
+		next.Connections[idx] = profile
+	} else {
 		next.Connections = append(next.Connections, profile)
 	}
 	next.LastConnectionID = profile.ID
@@ -170,41 +104,7 @@ func (a *App) SubmitConnectionForWindow(windowID string, in ConnectionInput) (wa
 
 	// Credentials are managed after the profile is safely on disk. Failures
 	// here do not block using the credentials for this connection.
-	if in.RememberSecret {
-		if profile.AuthMethod == config.AuthPassword {
-			if in.Password != "" {
-				if setErr := a.secrets.Set(pwKey, password); setErr != nil {
-					warning = "凭据未保存，本次仍可使用"
-					a.logf("secret save failed: kind=password conn=%s", profile.ID)
-				}
-			}
-			if delErr := a.secrets.Delete(ppKey); delErr != nil {
-				a.logf("secret cleanup failed: kind=key_passphrase conn=%s", profile.ID)
-			}
-		} else {
-			reusedPassphrase := canReusePassphrase && in.KeyPassphrase == ""
-			if in.KeyPassphrase != "" {
-				if setErr := a.secrets.Set(ppKey, passphrase); setErr != nil {
-					warning = "凭据未保存，本次仍可使用"
-					a.logf("secret save failed: kind=key_passphrase conn=%s", profile.ID)
-				}
-			} else if !reusedPassphrase {
-				if delErr := a.secrets.Delete(ppKey); delErr != nil {
-					a.logf("secret cleanup failed: kind=key_passphrase conn=%s", profile.ID)
-				}
-			}
-			if delErr := a.secrets.Delete(pwKey); delErr != nil {
-				a.logf("secret cleanup failed: kind=password conn=%s", profile.ID)
-			}
-		}
-	} else {
-		if delErr := a.secrets.Delete(pwKey); delErr != nil {
-			a.logf("secret delete failed: kind=password conn=%s", profile.ID)
-		}
-		if delErr := a.secrets.Delete(ppKey); delErr != nil {
-			a.logf("secret delete failed: kind=key_passphrase conn=%s", profile.ID)
-		}
-	}
+	warning = a.syncSubmittedSecrets(profile, in, pwKey, ppKey, password, passphrase, canReusePassphrase)
 
 	creds := sessionCreds{}
 	if profile.AuthMethod == config.AuthPassword {
@@ -222,19 +122,129 @@ func (a *App) SubmitConnectionForWindow(windowID string, in ConnectionInput) (wa
 	return warning, nil
 }
 
+func normalizeConnectionInput(in ConnectionInput) (config.Connection, error) {
+	in.Host = strings.TrimSpace(in.Host)
+	in.Username = strings.TrimSpace(in.Username)
+	in.Name = strings.TrimSpace(in.Name)
+	in.KeyPath = strings.TrimSpace(in.KeyPath)
+	in.StartPath = strings.TrimSpace(in.StartPath)
+	in.AuthMethod = strings.ToLower(strings.TrimSpace(in.AuthMethod))
+	if in.Host == "" {
+		return config.Connection{}, errors.New("请输入主机地址")
+	}
+	if in.Port == 0 {
+		return config.Connection{}, errors.New("请输入端口（1–65535）")
+	}
+	if in.Username == "" {
+		return config.Connection{}, errors.New("请输入用户名")
+	}
+	if in.AuthMethod != config.AuthPassword && in.AuthMethod != config.AuthKey {
+		return config.Connection{}, errors.New("请选择认证方式")
+	}
+	if in.Name == "" {
+		in.Name = in.Username + "@" + in.Host
+	}
+	profile := config.Connection{
+		ID:             in.ID,
+		Name:           in.Name,
+		Host:           in.Host,
+		Port:           in.Port,
+		Username:       in.Username,
+		AuthMethod:     in.AuthMethod,
+		KeyPath:        in.KeyPath,
+		StartPath:      in.StartPath,
+		RememberSecret: in.RememberSecret,
+	}
+	if profile.ID == "" {
+		id, idErr := config.GenerateID()
+		if idErr != nil {
+			return config.Connection{}, fmt.Errorf("无法生成连接标识：%w", idErr)
+		}
+		profile.ID = id
+	}
+	if err := config.ValidateConnection(profile); err != nil {
+		return config.Connection{}, err
+	}
+	return profile, nil
+}
+
+func (a *App) resolveSubmittedSecrets(profile config.Connection, in ConnectionInput, pwKey, ppKey string, canReusePassword, canReusePassphrase bool) (password, passphrase string, err error) {
+	password = in.Password
+	passphrase = in.KeyPassphrase
+	if profile.AuthMethod == config.AuthPassword {
+		if password == "" && canReusePassword {
+			value, found, getErr := a.secrets.Get(pwKey)
+			if getErr != nil {
+				return "", "", errors.New("无法读取已保存的密码，请重新输入")
+			}
+			if found {
+				password = value
+			}
+		}
+		if password == "" {
+			return "", "", errors.New("请输入密码")
+		}
+		return password, passphrase, nil
+	}
+	if passphrase == "" && canReusePassphrase {
+		value, found, getErr := a.secrets.Get(ppKey)
+		if getErr != nil {
+			return "", "", errors.New("无法读取已保存的私钥口令，请重新输入（私钥无口令可留空）")
+		}
+		if found {
+			passphrase = value
+		}
+	}
+	return password, passphrase, nil
+}
+
+func (a *App) syncSubmittedSecrets(profile config.Connection, in ConnectionInput, pwKey, ppKey, password, passphrase string, canReusePassphrase bool) string {
+	var warning string
+	if !in.RememberSecret {
+		if delErr := a.secrets.Delete(pwKey); delErr != nil {
+			a.logf("secret delete failed: kind=password conn=%s", profile.ID)
+		}
+		if delErr := a.secrets.Delete(ppKey); delErr != nil {
+			a.logf("secret delete failed: kind=key_passphrase conn=%s", profile.ID)
+		}
+		return ""
+	}
+	if profile.AuthMethod == config.AuthPassword {
+		if in.Password != "" {
+			if setErr := a.secrets.Set(pwKey, password); setErr != nil {
+				warning = "凭据未保存，本次仍可使用"
+				a.logf("secret save failed: kind=password conn=%s", profile.ID)
+			}
+		}
+		if delErr := a.secrets.Delete(ppKey); delErr != nil {
+			a.logf("secret cleanup failed: kind=key_passphrase conn=%s", profile.ID)
+		}
+		return warning
+	}
+	reusedPassphrase := canReusePassphrase && in.KeyPassphrase == ""
+	if in.KeyPassphrase != "" {
+		if setErr := a.secrets.Set(ppKey, passphrase); setErr != nil {
+			warning = "凭据未保存，本次仍可使用"
+			a.logf("secret save failed: kind=key_passphrase conn=%s", profile.ID)
+		}
+	} else if !reusedPassphrase {
+		if delErr := a.secrets.Delete(ppKey); delErr != nil {
+			a.logf("secret cleanup failed: kind=key_passphrase conn=%s", profile.ID)
+		}
+	}
+	if delErr := a.secrets.Delete(pwKey); delErr != nil {
+		a.logf("secret cleanup failed: kind=password conn=%s", profile.ID)
+	}
+	return warning
+}
+
 // DeleteConnection removes a saved profile, its credentials and its Quick
 // Access pins. It is only allowed while disconnected.
 func (a *App) DeleteConnection(id string) error {
 	if a.Phase.Peek() != PhaseDisconnected {
 		return errors.New("请先断开连接，再删除连接")
 	}
-	idx := -1
-	for i := range a.cfg.Connections {
-		if a.cfg.Connections[i].ID == id {
-			idx = i
-			break
-		}
-	}
+	idx := profileIndex(a.cfg.Connections, id)
 	if idx < 0 {
 		return errors.New("连接不存在")
 	}
@@ -273,10 +283,7 @@ func (a *App) DeleteConnection(id string) error {
 		a.logf("secret delete failed: kind=key_passphrase conn=%s", id)
 	}
 	if a.retryProfile != nil && a.retryProfile.ID == id {
-		a.retryProfile = nil
-		a.retryCreds = sessionCreds{}
-		a.retryResume = ""
-		a.RetryAvailable.Set(false)
+		a.clearRetryState()
 		if b := a.Banner.Peek(); b != nil && (b.Action == ActionRetryConnect || b.Action == ActionReconnect) {
 			a.Banner.Set(nil)
 		}
@@ -393,10 +400,11 @@ func (a *App) firstBrowserWindowID() string {
 	return a.windows[0].ID
 }
 
-// beginConnect is the compatibility form that attributes prompts to the first
-// browser window.
-func (a *App) beginConnect(profile config.Connection, creds sessionCreds, resume string) error {
-	return a.beginConnectForWindow(profile, creds, resume, a.firstBrowserWindowID())
+func (a *App) clearRetryState() {
+	a.retryProfile = nil
+	a.retryCreds = sessionCreds{}
+	a.retryResume = ""
+	a.RetryAvailable.Set(false)
 }
 
 func (a *App) beginConnectForWindow(profile config.Connection, creds sessionCreds, resume, windowID string) error {
@@ -416,10 +424,7 @@ func (a *App) beginConnectForWindow(profile config.Connection, creds sessionCred
 	a.activeCreds = creds
 	a.ActiveProfile.Set(&active)
 	a.setQuickAccessProfile(profile.ID)
-	a.retryProfile = nil
-	a.retryCreds = sessionCreds{}
-	a.retryResume = ""
-	a.RetryAvailable.Set(false)
+	a.clearRetryState()
 	a.Dropped.Set(false)
 	a.Banner.Set(nil)
 	a.Phase.Set(PhaseConnecting)
@@ -565,10 +570,6 @@ func (a *App) resolveInitial(ctx context.Context, gen uint64, fs remote.FS, prof
 	})
 }
 
-func (a *App) makeHostKeyPrompt(gen uint64) sftpfs.HostKeyPrompt {
-	return a.makeHostKeyPromptForWindow(gen, a.firstBrowserWindowID())
-}
-
 func (a *App) makeHostKeyPromptForWindow(gen uint64, windowID string) sftpfs.HostKeyPrompt {
 	return func(ctx context.Context, info sftpfs.HostKeyInfo) (bool, error) {
 		decision := make(chan bool, 1)
@@ -643,10 +644,7 @@ func (a *App) failConnect(gen uint64, err error, profile config.Connection, cred
 
 	kind := remote.KindOf(err)
 	if kind == remote.KindCanceled || kind == remote.KindHostKeyUnknown {
-		a.retryProfile = nil
-		a.retryCreds = sessionCreds{}
-		a.retryResume = ""
-		a.RetryAvailable.Set(false)
+		a.clearRetryState()
 		a.Banner.Set(nil)
 		a.logf("connect canceled host=%s port=%d user=%s kind=%s", profile.Host, profile.Port, profile.Username, kind)
 		return
@@ -701,11 +699,8 @@ func (a *App) Disconnect() {
 		a.Phase.Set(PhaseDisconnecting)
 	}
 	a.teardownSession(false)
-	a.retryProfile = nil
-	a.retryCreds = sessionCreds{}
-	a.retryResume = ""
+	a.clearRetryState()
 	a.ActiveProfile.Set(nil)
-	a.RetryAvailable.Set(false)
 	a.Phase.Set(PhaseDisconnected)
 	a.Dropped.Set(false)
 	a.Banner.Set(nil)
@@ -744,10 +739,7 @@ func (a *App) handleTransportError(gen uint64, err error) {
 		a.retryResume = resume
 		a.RetryAvailable.Set(true)
 	} else {
-		a.retryProfile = nil
-		a.retryCreds = sessionCreds{}
-		a.retryResume = ""
-		a.RetryAvailable.Set(false)
+		a.clearRetryState()
 	}
 	a.Banner.Set(&Banner{Kind: BannerDisconnected, Message: "连接已断开", Action: ActionReconnect})
 	a.logf("connection lost at %q: %v", resume, err)
@@ -786,14 +778,6 @@ func (a *App) teardownSession(shutdown bool) {
 	a.activeCreds = sessionCreds{}
 }
 
-// closeSession closes the current main session. Non-shutdown callers close on
-// a tracked background goroutine so a transport Close cannot block the UI
-// thread; Shutdown waits for all such tracked closes. It is kept as a
-// convenience wrapper for callers outside teardownSession.
-func (a *App) closeSession() {
-	a.closeSessionMode(a.closed)
-}
-
 func (a *App) closeSessionMode(syncClose bool) {
 	closer := a.sessionCloser
 	a.sessionCloser = nil
@@ -815,13 +799,6 @@ func (a *App) closeSessionMode(syncClose bool) {
 		defer a.background.Done()
 		closeNow()
 	}()
-}
-
-// stopActiveWork cancels and invalidates every foreground task and releases
-// the live UI state. It does not close the main session itself. It must run on
-// the UI thread.
-func (a *App) stopActiveWork() {
-	a.stopActiveWorkWithSignals(true)
 }
 
 func (a *App) stopActiveWorkWithSignals(writeSignals bool) {

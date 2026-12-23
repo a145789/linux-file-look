@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -307,6 +308,16 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 		defer a.background.Done()
 		entries, err := a.listEntries(ctx, fs, target, listSess, listEpoch)
 		cancel()
+		if err == nil {
+			for i := range entries {
+				if entries[i].Name == "" {
+					entries[i].Name = path.Base(entries[i].Path)
+				}
+				if entries[i].Path == "" {
+					entries[i].Path = path.Join(target, entries[i].Name)
+				}
+			}
+		}
 		a.dispatch(func() {
 			if a.closed || t.closed || gen != a.gen || req != t.navReq || a.Phase.Peek() != PhaseConnected {
 				return
@@ -329,14 +340,6 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 				a.logf("tab list failed tab=%s path=%q err=%v", t.ID, target, err)
 				return
 			}
-			for i := range entries {
-				if entries[i].Name == "" {
-					entries[i].Name = path.Base(entries[i].Path)
-				}
-				if entries[i].Path == "" {
-					entries[i].Path = path.Join(target, entries[i].Name)
-				}
-			}
 			t.allEntries = entries
 			visible := FilterHidden(entries, a.ShowHidden.Peek())
 			t.Entries.Set(visible)
@@ -344,19 +347,7 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 			t.NavError.Set("")
 
 			if refresh {
-				oldKeys := sortedKeys(t.Selected.PeekKeys())
-				visibleSet := make(map[string]struct{}, len(visible))
-				for _, entry := range visible {
-					visibleSet[entry.Path] = struct{}{}
-				}
-				kept := make([]string, 0, len(oldKeys))
-				for _, key := range oldKeys {
-					if _, ok := visibleSet[key]; ok {
-						kept = append(kept, key)
-					}
-				}
-				t.Selected.Replace(kept...)
-				t.setLastSelection(kept)
+				t.retainVisibleSelection(visible, true)
 			} else {
 				t.Selected.Clear()
 				t.setLastSelection(nil)
@@ -405,27 +396,73 @@ func (a *App) SetShowHidden(show bool) {
 	}
 }
 
+func (t *BrowserTab) retainVisibleSelection(visible []remote.Entry, alwaysReplace bool) (before, after int) {
+	if t.Selected.PeekLen() == 0 {
+		if alwaysReplace {
+			t.Selected.Clear()
+			t.setLastSelection(nil)
+		}
+		return 0, 0
+	}
+	oldKeys := t.Selected.PeekKeys()
+	before = len(oldKeys)
+	if len(visible) == 0 {
+		t.Selected.Clear()
+		t.setLastSelection(nil)
+		return before, 0
+	}
+	var kept []string
+	if before == 1 {
+		if _, ok := findEntry(visible, oldKeys[0]); ok {
+			kept = oldKeys
+		}
+	} else if before < len(visible) {
+		want := make(map[string]struct{}, before)
+		for _, k := range oldKeys {
+			want[k] = struct{}{}
+		}
+		kept = make([]string, 0, before)
+		for i := range visible {
+			if _, ok := want[visible[i].Path]; ok {
+				kept = append(kept, visible[i].Path)
+			}
+		}
+		slices.Sort(kept)
+	} else {
+		visibleSet := make(map[string]struct{}, len(visible))
+		for i := range visible {
+			visibleSet[visible[i].Path] = struct{}{}
+		}
+		slices.Sort(oldKeys)
+		kept = make([]string, 0, before)
+		for _, key := range oldKeys {
+			if _, ok := visibleSet[key]; ok {
+				kept = append(kept, key)
+			}
+		}
+	}
+	after = len(kept)
+	if alwaysReplace || after != before {
+		if after == 0 {
+			t.Selected.Clear()
+			t.setLastSelection(nil)
+		} else {
+			t.Selected.Replace(kept...)
+			t.setLastSelection(kept)
+		}
+	}
+	return before, after
+}
+
 func (t *BrowserTab) applyHiddenFilter(show bool) {
 	visible := FilterHidden(t.allEntries, show)
 	t.Entries.Set(visible)
-	if show {
+	if show || len(visible) == len(t.allEntries) {
 		return
 	}
-	oldKeys := sortedKeys(t.Selected.PeekKeys())
-	visibleSet := make(map[string]struct{}, len(visible))
-	for _, entry := range visible {
-		visibleSet[entry.Path] = struct{}{}
-	}
-	kept := make([]string, 0, len(oldKeys))
-	for _, key := range oldKeys {
-		if _, ok := visibleSet[key]; ok {
-			kept = append(kept, key)
-		}
-	}
-	if len(kept) != len(oldKeys) {
-		t.Selected.Replace(kept...)
-		t.setLastSelection(kept)
-		t.app.logf("tab hidden filter removed selection tab=%s: before=%d after=%d", t.ID, len(oldKeys), len(kept))
+	before, after := t.retainVisibleSelection(visible, false)
+	if after != before {
+		t.app.logf("tab hidden filter removed selection tab=%s: before=%d after=%d", t.ID, before, after)
 	}
 }
 
@@ -452,19 +489,28 @@ func (t *BrowserTab) ActivateEntry(entry remote.Entry) {
 	t.activateRegularFile(entry)
 }
 
+func (t *BrowserTab) hasActiveTabProbe(entryPath string) bool {
+	probe := t.app.previewPending[entryPath]
+	if probe == nil {
+		return false
+	}
+	for _, listener := range probe.listeners {
+		if listener.active && listener.batch == nil && listener.tab == t {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *BrowserTab) activateRegularFile(entry remote.Entry) {
 	a := t.app
 	// Activating the same pending text candidate again is a duplicate request:
 	// keep the single preflight and its eventual viewer instead of canceling
 	// and reading the file a second time.
-	if probe := a.previewPending[entry.Path]; probe != nil {
-		for _, listener := range probe.listeners {
-			if listener.active && listener.batch == nil && listener.tab == t {
-				t.Selected.Replace(entry.Path)
-				t.setLastSelection([]string{entry.Path})
-				return
-			}
-		}
+	if t.hasActiveTabProbe(entry.Path) {
+		t.Selected.Replace(entry.Path)
+		t.setLastSelection([]string{entry.Path})
+		return
 	}
 	t.cancelActivation()
 	t.Selected.Replace(entry.Path)
@@ -476,12 +522,8 @@ func (t *BrowserTab) activateRegularFile(entry remote.Entry) {
 
 func (t *BrowserTab) activateSymlink(link remote.Entry) {
 	a := t.app
-	if probe := a.previewPending[link.Path]; probe != nil {
-		for _, listener := range probe.listeners {
-			if listener.active && listener.batch == nil && listener.tab == t {
-				return
-			}
-		}
+	if t.hasActiveTabProbe(link.Path) {
+		return
 	}
 	t.cancelActivation()
 	gen := a.gen
@@ -598,7 +640,7 @@ func (a *App) SaveTableLayout(layout ui.TableLayout) {
 		a.logf("marshal table layout: %v", err)
 		return
 	}
-	if string(a.cfg.TableColumns) == string(raw) {
+	if bytes.Equal(a.cfg.TableColumns, raw) {
 		return
 	}
 	a.cfg.TableColumns = raw

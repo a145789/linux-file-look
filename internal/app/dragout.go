@@ -51,12 +51,13 @@ type dragStageItem struct {
 }
 
 type dragStager struct {
-	mu     sync.Mutex
-	root   string
-	items  map[string]*dragStageItem
-	sem    chan struct{}
-	next   uint64
-	closed bool
+	mu             sync.Mutex
+	root           string
+	rootComparable string
+	items          map[string]*dragStageItem
+	sem            chan struct{}
+	next           uint64
+	closed         bool
 }
 
 func newDragStager() *dragStager {
@@ -64,10 +65,6 @@ func newDragStager() *dragStager {
 		items: make(map[string]*dragStageItem),
 		sem:   make(chan struct{}, dragStageSlots),
 	}
-}
-
-func dragStageKey(e remote.Entry) string {
-	return fmt.Sprintf("%s\x00%d\x00%d", e.Path, e.Size, e.ModTime.UnixNano())
 }
 
 func dragStageKeyForGen(gen uint64, e remote.Entry) string {
@@ -116,6 +113,7 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 			return nil, rootErr, false
 		}
 		s.root = root
+		s.rootComparable = stagedComparablePath(root)
 	}
 	items := make([]*dragStageItem, len(entries))
 	var start []*dragStageItem
@@ -298,7 +296,7 @@ func (a *App) stageDragFile(ctx context.Context, fs remote.FS, item *dragStageIt
 	}
 	if item.streamSess != nil && item.entry.Size >= 0 {
 		req := thumbhelper.StreamReadRequest{
-			Path: item.entry.Path, Size: uint64(max64(item.entry.Size, 0)),
+			Path: item.entry.Path, Size: uint64(max(item.entry.Size, 0)),
 			ModTimeSecs: item.entry.ModTime.Unix(), ReadToEOF: true, AdaptiveCompression: true,
 		}
 		if _, _, streamErr := copyHelperStream(ctx, item.streamSess, req, writeChunk); streamErr != nil {
@@ -318,7 +316,19 @@ func (a *App) stageDragFile(ctx context.Context, fs remote.FS, item *dragStageIt
 		}
 		defer func() { _ = rr.Close() }()
 
-		buf := make([]byte, dragStageChunk)
+		bufSize := dragStageChunk
+		if item.entry.Size >= 0 {
+			// +1 lets the loop still observe a file that grew past its listed size
+			// while avoiding a 512 KiB buffer (and matching sftpfs scratch) for tiny files.
+			if want := item.entry.Size + 1; want < int64(bufSize) {
+				if want < 4<<10 {
+					bufSize = 4 << 10
+				} else {
+					bufSize = int(want)
+				}
+			}
+		}
+		buf := make([]byte, bufSize)
 		for {
 			if err := ctx.Err(); err != nil {
 				removePart()
@@ -398,16 +408,19 @@ func (a *App) IsStagedDragPath(p string) bool {
 	s := a.dragStage
 	s.mu.Lock()
 	root := s.root
+	rootComparable := s.rootComparable
 	s.mu.Unlock()
 	if root == "" {
 		return false
 	}
-	root = stagedComparablePath(root)
+	if rootComparable == "" {
+		rootComparable = stagedComparablePath(root)
+	}
 	p = stagedComparablePath(p)
-	if root == "" || p == "" {
+	if rootComparable == "" || p == "" {
 		return false
 	}
-	rel, err := filepath.Rel(root, p)
+	rel, err := filepath.Rel(rootComparable, p)
 	if err != nil || filepath.IsAbs(rel) {
 		return false
 	}
@@ -482,6 +495,7 @@ func (a *App) cleanupDragStaging() {
 	s.closed = true
 	root := s.root
 	s.root = ""
+	s.rootComparable = ""
 	s.items = make(map[string]*dragStageItem)
 	s.mu.Unlock()
 	if root != "" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"linux-file-look/internal/preview"
 	"linux-file-look/internal/remote"
@@ -318,12 +319,15 @@ func (a *App) abandonPreviewListeners(listeners []*previewListener) {
 	// otherwise let a sibling wake after a slot is released while a probe it
 	// shares with the next batch still appears valid.
 	var batches []*previewBatch
-	seenBatches := make(map[*previewBatch]struct{})
+	var seenBatches map[*previewBatch]struct{}
 	for _, listener := range listeners {
-		if !listener.active {
+		if listener == nil || !listener.active {
 			continue
 		}
 		if listener.batch != nil && !listener.batch.finished {
+			if seenBatches == nil {
+				seenBatches = make(map[*previewBatch]struct{})
+			}
 			if _, seen := seenBatches[listener.batch]; !seen {
 				seenBatches[listener.batch] = struct{}{}
 				batches = append(batches, listener.batch)
@@ -335,10 +339,10 @@ func (a *App) abandonPreviewListeners(listeners []*previewListener) {
 	}
 	a.invalidateProbesForBatches(batches)
 	for _, batch := range batches {
-		a.cancelPreviewBatch(batch)
+		a.cancelPreviewBatchNoInvalidate(batch)
 	}
 	for _, listener := range listeners {
-		if !listener.active {
+		if listener == nil || !listener.active {
 			continue
 		}
 		listener.active = false
@@ -359,7 +363,7 @@ func (a *App) removePreviewListener(listener *previewListener) {
 	}
 	for i, candidate := range probe.listeners {
 		if candidate == listener {
-			probe.listeners = append(probe.listeners[:i], probe.listeners[i+1:]...)
+			probe.listeners = slices.Delete(probe.listeners, i, i+1)
 			break
 		}
 	}
@@ -476,6 +480,13 @@ func (a *App) cancelPreviewBatch(batch *previewBatch) {
 		return
 	}
 	a.invalidateProbesForBatches([]*previewBatch{batch})
+	a.cancelPreviewBatchNoInvalidate(batch)
+}
+
+func (a *App) cancelPreviewBatchNoInvalidate(batch *previewBatch) {
+	if batch == nil || batch.finished {
+		return
+	}
 	batch.finished = true
 	delete(a.previewBatches, batch)
 	listeners := batch.listeners
@@ -501,7 +512,7 @@ func (a *App) cancelPreviewBatchesForTab(tab *BrowserTab) {
 	}
 	a.invalidateProbesForBatches(batches)
 	for _, batch := range batches {
-		a.cancelPreviewBatch(batch)
+		a.cancelPreviewBatchNoInvalidate(batch)
 	}
 }
 
@@ -517,7 +528,7 @@ func (a *App) cancelAllPreviewWork() {
 		batches = append(batches, batch)
 	}
 	for _, batch := range batches {
-		a.cancelPreviewBatch(batch)
+		a.cancelPreviewBatchNoInvalidate(batch)
 	}
 	var probes []*previewProbe
 	for _, probe := range a.previewPending {
@@ -536,6 +547,7 @@ func (a *App) maybeFinishPreviewBatch(batch *previewBatch) {
 		return
 	}
 	batch.finished = true
+	batch.listeners = nil
 	delete(a.previewBatches, batch)
 	if batch.skipped == 0 {
 		return

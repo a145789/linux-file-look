@@ -127,7 +127,7 @@ func prefetchMoov(ctx context.Context, sess thumbhelper.Session, entry remote.En
 	}
 	buf := make([]byte, 0, int(length))
 	written, _, err := copyHelperStream(ctx, sess, thumbhelper.StreamReadRequest{
-		Path: entry.Path, Size: uint64(max64(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix(),
+		Path: entry.Path, Size: uint64(max(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix(),
 		Offset: offset, Length: uint64(length), AdaptiveCompression: false,
 	}, func(chunk []byte) error {
 		buf = append(buf, chunk...)
@@ -186,7 +186,7 @@ func (v *Viewer) startVideoProbe(fs remote.FS) {
 		defer a.background.Done()
 		defer cancel()
 		res, err := provider.VideoProbe(ctx, thumbhelper.VideoProbeRequest{
-			Path: entry.Path, Size: uint64(max64(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix(),
+			Path: entry.Path, Size: uint64(max(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix(),
 		})
 		if err != nil {
 			if ctx.Err() == nil && thumbhelper.IsFatal(err) {

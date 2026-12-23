@@ -427,13 +427,8 @@ func New(opts Options) (*App, error) {
 		ActiveProfile:       ui.NewSignal[*config.Connection](nil),
 		HomePath:            ui.NewSignal(""),
 		QuickAccessPaths:    ui.NewSignalFunc([]string{}, slices.Equal),
-		CurrentPath:         ui.NewSignal(""),
-		Entries:             ui.NewSignalFunc([]remote.Entry{}, slices.Equal),
-		NavPhase:            ui.NewSignal(NavIdle),
-		NavError:            ui.NewSignal(""),
 		ShowHidden:          ui.NewSignal(cfg.ShowHidden),
 		TableLayout:         ui.NewSignalFunc(layout, ui.TableLayout.Equal),
-		Selected:            ui.NewSet[string](),
 		Download:            ui.NewSignal[*DownloadState](nil),
 		Upload:              ui.NewSignal[*UploadState](nil),
 		UploadPrompt:        ui.NewSignal[*UploadPrompt](nil),
@@ -442,8 +437,6 @@ func New(opts Options) (*App, error) {
 		ThumbnailState:      ui.NewSignal(ThumbnailStatus{}),
 		ThumbnailRevision:   ui.NewSignal(uint64(0)),
 		PendingHostKey:      ui.NewSignal[*HostKeyRequest](nil),
-		CanBack:             ui.NewSignal(false),
-		CanForward:          ui.NewSignal(false),
 		RetryAvailable:      ui.NewSignal(false),
 		Dropped:             ui.NewSignal(false),
 	}
@@ -543,13 +536,6 @@ func (a *App) dispatch(fn func()) {
 	post := a.post
 	a.dispatchMu.RUnlock()
 	post(fn)
-}
-
-func (a *App) scheduleAfter(d time.Duration, fn func()) func() {
-	a.dispatchMu.RLock()
-	after := a.after
-	a.dispatchMu.RUnlock()
-	return after(d, fn)
 }
 
 func (a *App) logf(format string, args ...any) {
@@ -668,16 +654,24 @@ func (a *App) InitialConnection() (config.Connection, bool) {
 	return a.ConnectionByID(a.cfg.LastConnectionID)
 }
 
-func profileByID(connections []config.Connection, id string) (config.Connection, bool) {
+func profileIndex(connections []config.Connection, id string) int {
 	if id == "" {
-		return config.Connection{}, false
+		return -1
 	}
-	for _, c := range connections {
-		if c.ID == id {
-			return c, true
+	for i := range connections {
+		if connections[i].ID == id {
+			return i
 		}
 	}
-	return config.Connection{}, false
+	return -1
+}
+
+func profileByID(connections []config.Connection, id string) (config.Connection, bool) {
+	idx := profileIndex(connections, id)
+	if idx < 0 {
+		return config.Connection{}, false
+	}
+	return connections[idx], true
 }
 
 // SavedSecrets reports which credentials currently exist for a profile, for

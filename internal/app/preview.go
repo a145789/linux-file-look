@@ -560,11 +560,10 @@ func (a *App) runPreviewTaskWithHelper(ctx context.Context, gate *previewGate, e
 	if err != nil {
 		return carryResult(err)
 	}
-	defer reader.Close()
-
 	if kind == preview.KindImage {
 		return a.runImageSftpOpened(ctx, reader, entry)
 	}
+	defer reader.Close()
 
 	text, err := preview.ReadText(reader, entry.Size)
 	if err != nil {
@@ -591,11 +590,16 @@ func (a *App) runImageSftp(ctx context.Context, fs remote.FS, entry remote.Entry
 	if err != nil {
 		return nil, err
 	}
-	defer reader.Close()
 	return a.runImageSftpOpened(ctx, reader, entry)
 }
 
 func (a *App) runImageSftpOpened(ctx context.Context, reader remote.Reader, entry remote.Entry) (*previewTaskResult, error) {
+	readerClosed := false
+	defer func() {
+		if !readerClosed {
+			_ = reader.Close()
+		}
+	}()
 	if entry.Size < 0 {
 		return nil, errors.New("invalid image size")
 	}
@@ -603,16 +607,22 @@ func (a *App) runImageSftpOpened(ctx context.Context, reader remote.Reader, entr
 	if err := readAtFull(ctx, reader, buf); err != nil {
 		return nil, err
 	}
+	// Release the remote handle before CPU-bound decode/downscale work.
+	readerClosed = true
+	_ = reader.Close()
 	decoded, err := preview.DecodeImage(buf)
+	buf = nil
 	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	imgW, imgH := decoded.Width, decoded.Height
 	// Downscale and bitmap conversion are CPU-bound; doing both here keeps
 	// them off the UI thread. finish only publishes the prepared bitmap.
 	display := preview.DownscaleImage(decoded.Image, preview.ImageDisplayMaxSide)
+	decoded = nil
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -622,8 +632,8 @@ func (a *App) runImageSftpOpened(ctx context.Context, reader remote.Reader, entr
 	}
 	return &previewTaskResult{
 		bitmap:      bitmap,
-		imageWidth:  decoded.Width,
-		imageHeight: decoded.Height,
+		imageWidth:  imgW,
+		imageHeight: imgH,
 	}, nil
 }
 

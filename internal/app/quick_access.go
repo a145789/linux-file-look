@@ -1,6 +1,8 @@
 package app
 
 import (
+	"slices"
+
 	"linux-file-look/internal/config"
 )
 
@@ -23,12 +25,13 @@ func (a *App) connectedProfileID() string {
 
 // quickAccessFor returns a fresh copy of the directories pinned for profileID.
 func (a *App) quickAccessFor(profileID string) []string {
-	out := make([]string, 0)
 	if profileID == "" {
-		return out
+		return []string{}
 	}
-	out = append(out, a.cfg.QuickAccess[profileID]...)
-	return out
+	if list := slices.Clone(a.cfg.QuickAccess[profileID]); list != nil {
+		return list
+	}
+	return []string{}
 }
 
 // publishQuickAccess copies the displayed profile's pins into the reactive
@@ -76,10 +79,8 @@ func (a *App) PinQuickAccess(raw string) bool {
 		return false
 	}
 	existing := a.cfg.QuickAccess[profileID]
-	for _, p := range existing {
-		if p == target {
-			return false
-		}
+	if slices.Contains(existing, target) {
+		return false
 	}
 	next := make([]string, 0, len(existing)+1)
 	next = append(next, existing...)
@@ -106,13 +107,7 @@ func (a *App) UnpinQuickAccess(raw string) bool {
 		return false
 	}
 	existing := a.cfg.QuickAccess[profileID]
-	idx := -1
-	for i, p := range existing {
-		if p == target {
-			idx = i
-			break
-		}
-	}
+	idx := slices.Index(existing, target)
 	if idx < 0 {
 		return false
 	}
@@ -133,10 +128,5 @@ func (a *App) IsQuickAccessPinned(raw string) bool {
 	if !ok {
 		return false
 	}
-	for _, p := range a.cfg.QuickAccess[a.quickAccessProfile] {
-		if p == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(a.cfg.QuickAccess[a.quickAccessProfile], target)
 }
