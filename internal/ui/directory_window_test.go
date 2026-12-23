@@ -322,7 +322,7 @@ func TestDirectoryBlankMenuTargetsSelectedOrDefault(t *testing.T) {
 		return tt.Menu()
 	}
 	gotMenu := menu()
-	wantNoSelection := []string{"打开/预览", "在新窗口打开", "固定到快速访问", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "断开"}
+	wantNoSelection := []string{"打开/预览", "在新窗口打开", "打开 Shell", "固定到快速访问", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "断开"}
 	if !slices.Equal(gotMenu, wantNoSelection) {
 		t.Fatalf("blank menu without selection = %q, want %q", gotMenu, wantNoSelection)
 	}
@@ -412,12 +412,15 @@ func TestDirectoryBlankMenuTargetsSelectedOrDefault(t *testing.T) {
 		t.Fatalf("right-click disconnected empty state: %v", err)
 	}
 	tt.Frame()
-	wantDisconnected := []string{"打开/预览", "在新窗口打开", "固定到快速访问", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "连接…"}
+	wantDisconnected := []string{"打开/预览", "在新窗口打开", "打开 Shell", "固定到快速访问", "下载到本地…", "复制远程路径", "刷新", "隐藏文件", "连接…"}
 	if got := tt.Menu(); !slices.Equal(got, wantDisconnected) {
 		t.Fatalf("disconnected menu = %q, want %q", got, wantDisconnected)
 	}
 	if enabled, present := directoryWindowMenuState(tt, "在新窗口打开"); !present || enabled {
 		t.Errorf("disconnected 在新窗口打开 present=%v enabled=%v, want present and disabled; menu: %s", present, enabled, directoryWindowMenuSummary(tt))
+	}
+	if enabled, present := directoryWindowMenuState(tt, "打开 Shell"); !present || enabled {
+		t.Errorf("disconnected 打开 Shell present=%v enabled=%v, want present and disabled; menu: %s", present, enabled, directoryWindowMenuSummary(tt))
 	}
 	if got := len(a.BrowserWindows()); got != 1 {
 		t.Errorf("windows after disconnect = %d, want 1", got)

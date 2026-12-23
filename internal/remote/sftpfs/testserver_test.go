@@ -44,6 +44,10 @@ type testServer struct {
 	closed      bool
 	plainServer atomic.Bool
 	wg          sync.WaitGroup
+
+	// shellHandler, when set, serves interactive shell sessions opened on the
+	// same SSH connection alongside the SFTP subsystem.
+	shellHandler func(ch ssh.Channel, reqs <-chan *ssh.Request, first *ssh.Request)
 }
 
 func newTestServer(t testing.TB, vfs *memVFS) *testServer {
@@ -174,8 +178,13 @@ func (s *testServer) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 	for req := range reqs {
 		s.mu.Lock()
 		s.requests = append(s.requests, req.Type)
+		shell := s.shellHandler
 		s.mu.Unlock()
 		if req.Type != "subsystem" {
+			if shell != nil && (req.Type == "pty-req" || req.Type == "exec" || req.Type == "shell") {
+				shell(ch, reqs, req)
+				return
+			}
 			_ = req.Reply(false, nil)
 			continue
 		}

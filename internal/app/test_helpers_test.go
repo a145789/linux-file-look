@@ -461,6 +461,9 @@ type fakeFS struct {
 	removeCalls     []string
 	renameCalls     [][2]string
 	uploadWriteHook func(ctx context.Context, p string, b []byte) (int, error)
+
+	// Optional interactive shell hook (fakeFS also implements remote.ShellFS).
+	shellOpenHook func(ctx context.Context, dir string) (remote.ShellConn, error)
 }
 
 func newFakeFS(home string) *fakeFS {

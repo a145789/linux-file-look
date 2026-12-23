@@ -833,6 +833,7 @@ func (a *App) stopActiveWorkWithSignals(writeSignals bool) {
 	}
 	a.cancelAllPreviewWork()
 	a.closeAllViewers()
+	a.closeAllShells()
 	if a.downloadCancel != nil {
 		a.downloadCancel()
 		a.downloadCancel = nil

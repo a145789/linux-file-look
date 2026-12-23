@@ -1,9 +1,11 @@
 // Package sftpfs implements the read-only remote filesystem contract on top
 // of an SSH + SFTP session.
 //
-// The implementation deliberately exposes no SFTP write operation and never
-// executes remote commands. Host keys are always verified against a
-// known_hosts file; first-use confirmation is delegated to a HostKeyPrompt.
+// The FS implementation deliberately exposes no SFTP write operation and never
+// executes remote commands. Host keys are always verified against a known_hosts
+// file; first-use confirmation is delegated to a HostKeyPrompt. A user can
+// explicitly open an interactive shell on the same authenticated SSH transport
+// through OpenShell (shell.go); browsing and file operations never call it.
 package sftpfs
 
 import (

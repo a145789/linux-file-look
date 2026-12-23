@@ -26,6 +26,7 @@ type windowManager struct {
 	native       bool
 	browsers     map[string]*mygo.Window
 	viewers      map[string]*mygo.Window
+	shells       map[string]*mygo.Window
 	dispatchers  map[string]windowDispatcher
 	dispatcherID string
 	cascade      int
@@ -51,6 +52,7 @@ func managerFor(a *app.App) *windowManager {
 		a:           a,
 		browsers:    make(map[string]*mygo.Window),
 		viewers:     make(map[string]*mygo.Window),
+		shells:      make(map[string]*mygo.Window),
 		dispatchers: make(map[string]windowDispatcher),
 	}
 	actual, loaded := windowManagers.LoadOrStore(a, m)
@@ -58,6 +60,7 @@ func managerFor(a *app.App) *windowManager {
 		return actual.(*windowManager)
 	}
 	a.SetViewerHooks(m.onViewerOpened, m.onViewerClosed)
+	a.SetShellHooks(m.onShellOpened, m.onShellClosed)
 	return m
 }
 

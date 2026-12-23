@@ -30,6 +30,13 @@ if (-not $env:GOTMPDIR) {
 }
 $env:TEMP = $workspaceTmp
 $env:TMP = $workspaceTmp
+# MyGo keeps native libraries for plugins (the terminal plugin's
+# libghostty-vt) in the user's cache directory. Redirect that cache into the
+# workspace as well, so a restricted LocalAppData cannot block native
+# packaging while TEMP/Go caches are already isolated here.
+$workspaceLocalAppData = Join-Path $workspaceCache 'localappdata'
+New-Item -ItemType Directory -Force -Path $workspaceLocalAppData | Out-Null
+$env:LOCALAPPDATA = $workspaceLocalAppData
 
 $vendorBackups = [System.Collections.Generic.List[object]]::new()
 $vendorBackupDir = Join-Path $workspaceTmp ('vendor-crlf-backup-' + [guid]::NewGuid().ToString('N'))
@@ -149,13 +156,14 @@ try {
     } else {
         Write-Host '==> [2/2] Building Windows app, executable and MyGo installer'
     }
-    $goArgs = @('tool', 'mygo', 'build', '.')
+    $goArgs = @('tool', 'mygo', 'build')
     if ($SkipInstaller) {
         $goArgs += '-skip-installer'
     }
     if ($MyGoArgs) {
         $goArgs += $MyGoArgs
     }
+    $goArgs += '.'
     Push-Location $root
     try {
         & go @goArgs

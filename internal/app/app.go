@@ -264,6 +264,13 @@ type uploadRuntime struct {
 	uploadSeq    uint64
 }
 
+type shellRuntime struct {
+	shells      map[string]*ShellSession
+	shellSeq    int
+	shellOpen   func(*ShellSession)
+	shellClosed func(*ShellSession)
+}
+
 type windowRuntime struct {
 	// windows holds every open browser window in creation order. All browser
 	// windows are peers; the first one exists so the application always starts
@@ -300,6 +307,7 @@ type App struct {
 	thumbnailRuntime
 	dragRuntime
 	uploadRuntime
+	shellRuntime
 	windowRuntime
 	previewRuntime
 
@@ -445,6 +453,7 @@ func New(opts Options) (*App, error) {
 	a.previewSlots = make(chan struct{}, previewTaskSlots)
 	a.thumbProvider = opts.Thumbnails
 	a.dragStage = newDragStager()
+	a.shells = make(map[string]*ShellSession)
 	thumbSettings, thumbErr := thumbnailSettingsFromConfig(cfg.Thumbnail, opts.ThumbnailSettings)
 	if thumbErr != nil {
 		thumbSettings = thumbhelper.DefaultSettings()

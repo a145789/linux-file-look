@@ -103,6 +103,16 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 						managerFor(a).openDirectoryInNewWindow(newWindowDir)
 					}
 				})
+			m.Item("打开 Shell").
+				Disabled(!canOpenNewWindow).
+				OnClick(func() {
+					if !canOpenNewWindow {
+						return
+					}
+					if err := a.OpenShell(newWindowDir); err != nil {
+						a.Notify(app.NoticeWarning, "无法打开 Shell", err.Error())
+					}
+				})
 		}
 		// Quick Access pin/unpin for directory targets (shell_quickaccess.go).
 		shellQuickAccessMenuItem(a, tab, m, target)
