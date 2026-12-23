@@ -28,6 +28,8 @@ pub const PROBE_SNIFF_BYTES: usize = 8 * 1024;
 pub const PROBE_MAX_BYTES: usize = 256 * 1024;
 pub const STREAM_RAW_CHUNK_BYTES: usize = 60 * 1024;
 pub const STREAM_MAX_RAW_CHUNK: usize = 256 * 1024;
+pub const VIDEO_PROBE_HEAD_BYTES: usize = 256 * 1024;
+pub const VIDEO_MOOV_MAX_PREFETCH: u64 = 2 * 1024 * 1024;
 
 pub const HELLO_LEN: usize = 47;
 pub const THUMB_REQUEST_PREFIX_LEN: usize = 24;
@@ -38,6 +40,10 @@ pub const PROBE_REQUEST_PREFIX_LEN: usize = 24;
 pub const PROBE_DATA_HEADER_LEN: usize = 28;
 pub const STREAM_REQUEST_PREFIX_LEN: usize = 40;
 pub const STREAM_DATA_HEADER_LEN: usize = 56;
+pub const LIST_DIR_REQUEST_PREFIX_LEN: usize = 8;
+pub const LIST_DIR_DATA_HEADER_LEN: usize = 12;
+pub const VIDEO_PROBE_REQUEST_PREFIX_LEN: usize = 24;
+pub const VIDEO_PROBE_DATA_HEADER_LEN: usize = 24;
 pub const CACHE_STATS_LEN: usize = 72;
 pub const CACHE_CLEARED_LEN: usize = 16;
 pub const PING_LEN: usize = 8;
@@ -50,6 +56,8 @@ pub const CAP_CANCEL: u32 = 1 << 3;
 pub const CAP_IMAGE_PREVIEW: u32 = 1 << 4;
 pub const CAP_PROBE_READ: u32 = 1 << 5;
 pub const CAP_STREAM_READ: u32 = 1 << 6;
+pub const CAP_LIST_DIR: u32 = 1 << 7;
+pub const CAP_VIDEO_PROBE: u32 = 1 << 8;
 pub const ALL_CAPABILITIES: u32 =
     CAP_JPEG
         | CAP_PNG
@@ -57,7 +65,9 @@ pub const ALL_CAPABILITIES: u32 =
         | CAP_CANCEL
         | CAP_IMAGE_PREVIEW
         | CAP_PROBE_READ
-        | CAP_STREAM_READ;
+        | CAP_STREAM_READ
+        | CAP_LIST_DIR
+        ;
 
 pub const THUMB_FLAG_CACHE_HIT: u16 = 1 << 0;
 pub const PROBE_REQUEST_FLAG_ALLOW_COMPRESSION: u16 = 1 << 0;
@@ -74,6 +84,18 @@ pub const STREAM_REQUEST_FLAG_READ_TO_EOF: u16 = 1 << 1;
 pub const STREAM_FLAG_EOF: u16 = 1 << 0;
 pub const STREAM_FLAG_DIGEST: u16 = 1 << 1;
 pub const STREAM_MAX_CREDIT: u32 = 8 * 1024 * 1024;
+pub const LIST_DIR_FLAG_FINAL: u8 = 1 << 0;
+pub const DIR_KIND_FILE: u8 = 0;
+pub const DIR_KIND_DIR: u8 = 1;
+pub const DIR_KIND_SYMLINK: u8 = 2;
+pub const DIR_KIND_OTHER: u8 = 3;
+
+pub const VIDEO_FLAG_RISK: u8 = 1 << 0;
+pub const VIDEO_FLAG_MOOV_SEPARATE: u8 = 1 << 1;
+pub const VIDEO_CONTAINER_MP4: u8 = 1;
+pub const VIDEO_CONTAINER_MOV: u8 = 2;
+pub const VIDEO_CONTAINER_MKV: u8 = 3;
+pub const VIDEO_CONTAINER_WEBM: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -99,6 +121,10 @@ pub enum FrameType {
     StreamReadRequest = 19,
     StreamCredit = 20,
     StreamData = 21,
+    ListDirRequest = 22,
+    ListDirData = 23,
+    VideoProbeRequest = 24,
+    VideoProbeData = 25,
 }
 
 impl FrameType {
@@ -125,6 +151,10 @@ impl FrameType {
             19 => Self::StreamReadRequest,
             20 => Self::StreamCredit,
             21 => Self::StreamData,
+            22 => Self::ListDirRequest,
+            23 => Self::ListDirData,
+            24 => Self::VideoProbeRequest,
+            25 => Self::VideoProbeData,
             _ => return None,
         })
     }
@@ -1304,6 +1334,278 @@ pub fn parse_stream_data(payload: &[u8]) -> Result<(StreamDataInfo, &[u8]), Prot
     Ok((info, data))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListDirRequest {
+    pub path_bytes: Vec<u8>,
+}
+
+pub fn parse_list_dir_request(payload: &[u8]) -> Result<ListDirRequest, ProtocolError> {
+    if payload.len() < LIST_DIR_REQUEST_PREFIX_LEN {
+        return Err(ProtocolError::new(format!(
+            "ListDirRequest payload too short: {}",
+            payload.len()
+        )));
+    }
+    if read_u16(payload, 0) != 0 || read_u16(payload, 2) != 0 {
+        return Err(ProtocolError::new(
+            "ListDirRequest flags/reserved must be zero",
+        ));
+    }
+    let path_len = read_u32(payload, 4) as usize;
+    let expected = LIST_DIR_REQUEST_PREFIX_LEN
+        .checked_add(path_len)
+        .ok_or_else(|| ProtocolError::new("ListDirRequest path length overflow"))?;
+    if payload.len() != expected {
+        return Err(ProtocolError::new(format!(
+            "ListDirRequest length mismatch: expected {expected}, got {}",
+            payload.len()
+        )));
+    }
+    Ok(ListDirRequest {
+        path_bytes: payload[LIST_DIR_REQUEST_PREFIX_LEN..].to_vec(),
+    })
+}
+
+pub fn encode_list_dir_request(request: &ListDirRequest) -> Vec<u8> {
+    let mut out = Vec::with_capacity(LIST_DIR_REQUEST_PREFIX_LEN + request.path_bytes.len());
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u32(&mut out, request.path_bytes.len() as u32);
+    out.extend_from_slice(&request.path_bytes);
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListDirDataInfo {
+    pub status: Status,
+    pub flags: u8,
+    pub entry_count: u32,
+    pub data_len: u32,
+}
+
+impl ListDirDataInfo {
+    pub fn encode(&self) -> [u8; LIST_DIR_DATA_HEADER_LEN] {
+        let mut out = [0u8; LIST_DIR_DATA_HEADER_LEN];
+        out[0] = self.status as u8;
+        out[1] = self.flags;
+        out[4..8].copy_from_slice(&self.entry_count.to_le_bytes());
+        out[8..12].copy_from_slice(&self.data_len.to_le_bytes());
+        out
+    }
+}
+
+pub fn parse_list_dir_data(payload: &[u8]) -> Result<(ListDirDataInfo, &[u8]), ProtocolError> {
+    if payload.len() < LIST_DIR_DATA_HEADER_LEN {
+        return Err(ProtocolError::new(format!(
+            "ListDirData payload too short: {}",
+            payload.len()
+        )));
+    }
+    let status = Status::from_u8(payload[0])
+        .ok_or_else(|| ProtocolError::new(format!("unknown ListDirData status {}", payload[0])))?;
+    let flags = payload[1];
+    if read_u16(payload, 2) != 0 {
+        return Err(ProtocolError::new(
+            "ListDirData reserved field is non-zero",
+        ));
+    }
+    let entry_count = read_u32(payload, 4);
+    let data_len = read_u32(payload, 8);
+    let data = &payload[LIST_DIR_DATA_HEADER_LEN..];
+    if data_len as usize != data.len() {
+        return Err(ProtocolError::new("ListDirData data_len mismatch"));
+    }
+    if status != Status::Ok {
+        if flags != 0 || entry_count != 0 || data_len != 0 {
+            return Err(ProtocolError::new("ListDirData error frame carries data"));
+        }
+        return Ok((
+            ListDirDataInfo {
+                status,
+                flags,
+                entry_count,
+                data_len,
+            },
+            data,
+        ));
+    }
+    if flags & !LIST_DIR_FLAG_FINAL != 0 {
+        return Err(ProtocolError::new("ListDirData reserved flags set"));
+    }
+    if flags & LIST_DIR_FLAG_FINAL != 0 && (entry_count != 0 || data_len != 0) {
+        return Err(ProtocolError::new(
+            "ListDirData final frame must be empty",
+        ));
+    }
+    if !(0..=512).contains(&entry_count) {
+        return Err(ProtocolError::new("ListDirData entry_count out of range"));
+    }
+    Ok((
+        ListDirDataInfo {
+            status,
+            flags,
+            entry_count,
+            data_len,
+        },
+        data,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoProbeRequest {
+    pub source_size: u64,
+    pub source_mtime_secs: i64,
+    pub path_bytes: Vec<u8>,
+}
+
+pub fn parse_video_probe_request(payload: &[u8]) -> Result<VideoProbeRequest, ProtocolError> {
+    if payload.len() < VIDEO_PROBE_REQUEST_PREFIX_LEN {
+        return Err(ProtocolError::new(format!(
+            "VideoProbeRequest payload too short: {}",
+            payload.len()
+        )));
+    }
+    if read_u16(payload, 0) != 0 || read_u16(payload, 2) != 0 {
+        return Err(ProtocolError::new(
+            "VideoProbeRequest flags/reserved must be zero",
+        ));
+    }
+    let source_size = read_u64(payload, 4);
+    let source_mtime_secs = read_i64(payload, 12);
+    let path_len = read_u32(payload, 20) as usize;
+    let expected = VIDEO_PROBE_REQUEST_PREFIX_LEN
+        .checked_add(path_len)
+        .ok_or_else(|| ProtocolError::new("VideoProbeRequest path length overflow"))?;
+    if payload.len() != expected {
+        return Err(ProtocolError::new(format!(
+            "VideoProbeRequest length mismatch: expected {expected}, got {}",
+            payload.len()
+        )));
+    }
+    Ok(VideoProbeRequest {
+        source_size,
+        source_mtime_secs,
+        path_bytes: payload[VIDEO_PROBE_REQUEST_PREFIX_LEN..].to_vec(),
+    })
+}
+
+pub fn encode_video_probe_request(request: &VideoProbeRequest) -> Vec<u8> {
+    let mut out = Vec::with_capacity(VIDEO_PROBE_REQUEST_PREFIX_LEN + request.path_bytes.len());
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u64(&mut out, request.source_size);
+    out.extend_from_slice(&request.source_mtime_secs.to_le_bytes());
+    push_u32(&mut out, request.path_bytes.len() as u32);
+    out.extend_from_slice(&request.path_bytes);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoProbeDataInfo {
+    pub status: Status,
+    pub container: u8,
+    pub flags: u8,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub moov_offset: u64,
+    pub moov_length: u32,
+}
+
+impl VideoProbeDataInfo {
+    pub fn encode(&self) -> Vec<u8> {
+        let video = self.video_codec.as_bytes();
+        let audio = self.audio_codec.as_bytes();
+        let mut out =
+            Vec::with_capacity(VIDEO_PROBE_DATA_HEADER_LEN + video.len() + audio.len());
+        out.resize(VIDEO_PROBE_DATA_HEADER_LEN, 0);
+        out[0] = self.status as u8;
+        out[1] = self.container;
+        out[2] = self.flags;
+        out[3] = video.len() as u8;
+        out[4] = audio.len() as u8;
+        out[8..16].copy_from_slice(&self.moov_offset.to_le_bytes());
+        out[16..20].copy_from_slice(&self.moov_length.to_le_bytes());
+        out.extend_from_slice(video);
+        out.extend_from_slice(audio);
+        out
+    }
+}
+
+pub fn parse_video_probe_data(payload: &[u8]) -> Result<VideoProbeDataInfo, ProtocolError> {
+    if payload.len() < VIDEO_PROBE_DATA_HEADER_LEN {
+        return Err(ProtocolError::new(format!(
+            "VideoProbeData payload too short: {}",
+            payload.len()
+        )));
+    }
+    let status = Status::from_u8(payload[0])
+        .ok_or_else(|| ProtocolError::new(format!("unknown VideoProbeData status {}", payload[0])))?;
+    let container = payload[1];
+    let flags = payload[2];
+    let video_len = payload[3] as usize;
+    let audio_len = payload[4] as usize;
+    if payload[5] != 0 || read_u16(payload, 6) != 0 || read_u32(payload, 20) != 0 {
+        return Err(ProtocolError::new(
+            "VideoProbeData reserved bytes are non-zero",
+        ));
+    }
+    let moov_offset = read_u64(payload, 8);
+    let moov_length = read_u32(payload, 16);
+    if status != Status::Ok {
+        if container != 0
+            || flags != 0
+            || video_len != 0
+            || audio_len != 0
+            || moov_offset != 0
+            || moov_length != 0
+            || payload.len() != VIDEO_PROBE_DATA_HEADER_LEN
+        {
+            return Err(ProtocolError::new(
+                "VideoProbeData error frame carries metadata",
+            ));
+        }
+        return Ok(VideoProbeDataInfo {
+            status,
+            container,
+            flags,
+            video_codec: String::new(),
+            audio_codec: String::new(),
+            moov_offset,
+            moov_length,
+        });
+    }
+    if container > VIDEO_CONTAINER_WEBM || flags & !(VIDEO_FLAG_RISK | VIDEO_FLAG_MOOV_SEPARATE) != 0 {
+        return Err(ProtocolError::new(
+            "VideoProbeData container/flags invalid",
+        ));
+    }
+    if video_len > 64 || audio_len > 64 || payload.len() != VIDEO_PROBE_DATA_HEADER_LEN + video_len + audio_len {
+        return Err(ProtocolError::new(
+            "VideoProbeData codec strings invalid",
+        ));
+    }
+    let video_codec = std::str::from_utf8(&payload[24..24 + video_len])
+        .map_err(|_| ProtocolError::new("VideoProbeData video codec is not UTF-8"))?
+        .to_owned();
+    let audio_codec = std::str::from_utf8(&payload[24 + video_len..])
+        .map_err(|_| ProtocolError::new("VideoProbeData audio codec is not UTF-8"))?
+        .to_owned();
+    if moov_length as u64 > VIDEO_MOOV_MAX_PREFETCH {
+        return Err(ProtocolError::new(
+            "VideoProbeData moov length exceeds prefetch ceiling",
+        ));
+    }
+    Ok(VideoProbeDataInfo {
+        status,
+        container,
+        flags,
+        video_codec,
+        audio_codec,
+        moov_offset,
+        moov_length,
+    })
+}
+
 pub fn parse_thumb_data(payload: &[u8]) -> Result<(ThumbDataInfo, &[u8]), ProtocolError> {
     if payload.len() < THUMB_DATA_HEADER_LEN {
         return Err(ProtocolError::new(format!(
@@ -1445,6 +1747,8 @@ pub enum ClientMessage {
     ProbeReadRequest(ProbeReadRequest),
     StreamReadRequest(StreamReadRequest),
     StreamCredit(u32),
+    ListDirRequest(ListDirRequest),
+    VideoProbeRequest(VideoProbeRequest),
     Cancel,
     CacheQuery,
     CacheClear,
@@ -1545,6 +1849,28 @@ pub fn decode_client_frame(frame: Frame) -> Result<ClientMessage, ProtocolError>
             }
             Ok(ClientMessage::StreamCredit(bytes))
         }
+        FrameType::ListDirRequest => {
+            require_seq_zero(seq, "ListDirRequest")?;
+            if request_id == 0 {
+                return Err(ProtocolError::new(
+                    "ListDirRequest request_id must be non-zero",
+                ));
+            }
+            Ok(ClientMessage::ListDirRequest(parse_list_dir_request(
+                &payload,
+            )?))
+        }
+        FrameType::VideoProbeRequest => {
+            require_seq_zero(seq, "VideoProbeRequest")?;
+            if request_id == 0 {
+                return Err(ProtocolError::new(
+                    "VideoProbeRequest request_id must be non-zero",
+                ));
+            }
+            Ok(ClientMessage::VideoProbeRequest(
+                parse_video_probe_request(&payload)?,
+            ))
+        }
         FrameType::Cancel => {
             require_zero_payload(&payload, "Cancel")?;
             require_seq_zero(seq, "Cancel")?;
@@ -1591,6 +1917,8 @@ pub fn decode_client_frame(frame: Frame) -> Result<ClientMessage, ProtocolError>
         | FrameType::ImagePreviewData
         | FrameType::ProbeReadData
         | FrameType::StreamData
+        | FrameType::ListDirData
+        | FrameType::VideoProbeData
         | FrameType::CacheStats
         | FrameType::CacheCleared
         | FrameType::Pong

@@ -17,6 +17,7 @@ type callEvent struct {
 	preview ImagePreviewDataPayload
 	probe   ProbeReadDataPayload
 	stream  StreamDataPayload
+	list    ListDirDataPayload
 	stats   CacheStats
 	clear   ClearResult
 }
@@ -430,6 +431,29 @@ func (s *stdioSession) readLoop() {
 			}
 			if err := pc.inbox.push(callEvent{frame: f, stream: sp}, MaxStreamCredit); err != nil {
 				s.fail(err)
+				return
+			}
+		case FrameListDirData:
+			ld, derr := DecodeListDirData(f.Payload)
+			if derr != nil {
+				s.fail(derr)
+				return
+			}
+			if werr := s.sendCredit(uint32(len(f.Payload))); werr != nil {
+				s.fail(werr)
+				return
+			}
+			if f.Flags != 0 {
+				s.fail(protoErr("list_dir_data frame flags non-zero"))
+				return
+			}
+			s.mu.Lock()
+			pc := s.pending[f.RequestID]
+			s.mu.Unlock()
+			if pc == nil || pc.kind != FrameListDirData {
+				continue
+			}
+			if !s.deliver(pc, callEvent{frame: f, list: ld}) {
 				return
 			}
 		case FrameCacheStats:
@@ -869,6 +893,67 @@ func (s *stdioSession) ProbeRead(ctx context.Context, req ProbeReadRequest) (Pro
 				err := protoErr("probe_read_data chunk overruns declared result")
 				s.fail(err)
 				return ProbeReadResult{}, s.fatal()
+			}
+		}
+	}
+}
+
+// ListDir streams one batched directory listing. Cancellation sends a Cancel
+// frame immediately; the helper stops its readdir loop and closes the
+// directory descriptor without waiting for any worker backlog.
+func (s *stdioSession) ListDir(ctx context.Context, dir string) (ListDirResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.capabilities&CapListDir == 0 {
+		return ListDirResult{}, errors.New("helper does not support list dir")
+	}
+	if !ValidCanonicalPath(dir) || 8+len(dir) > MaxPayloadSize {
+		return ListDirResult{Status: StatusInvalidRequest}, nil
+	}
+	id, pc, ok := s.registerNew(FrameListDirData, 16)
+	if !ok {
+		return ListDirResult{}, s.fatal()
+	}
+	defer s.unregister(id, pc)
+	if err := s.writeFrame(Frame{Type: FrameListDirReq, RequestID: id, Payload: EncodeListDirRequest(dir)}); err != nil {
+		s.fail(err)
+		return ListDirResult{}, s.fatal()
+	}
+	var entries []DirEntry
+	nextSeq := uint32(0)
+	for {
+		select {
+		case <-ctx.Done():
+			s.sendCancel(id)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				s.fail(ctx.Err())
+				return ListDirResult{}, &FatalError{Err: ctx.Err()}
+			}
+			return ListDirResult{}, context.Canceled
+		case <-s.done:
+			return ListDirResult{}, s.fatal()
+		case ev := <-pc.ch:
+			if ev.frame.RequestID != id || ev.frame.Seq != nextSeq {
+				err := protoErr("list_dir_data out of order id=%d seq=%d want=%d", id, ev.frame.Seq, nextSeq)
+				s.fail(err)
+				return ListDirResult{}, s.fatal()
+			}
+			nextSeq++
+			if ev.list.Status != StatusOK {
+				if nextSeq != 1 {
+					s.fail(protoErr("list_dir_data error after batches"))
+					return ListDirResult{}, s.fatal()
+				}
+				return ListDirResult{Status: ev.list.Status}, nil
+			}
+			if len(entries)+len(ev.list.Entries) > 500_000 {
+				s.fail(protoErr("list_dir_data exceeds 500000 entry safety limit"))
+				return ListDirResult{}, s.fatal()
+			}
+			entries = append(entries, ev.list.Entries...)
+			if ev.list.Final {
+				return ListDirResult{Status: StatusOK, Entries: entries}, nil
 			}
 		}
 	}

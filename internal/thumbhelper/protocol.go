@@ -64,6 +64,8 @@ const (
 	FrameStreamReq        FrameType = 19
 	FrameStreamCredit     FrameType = 20
 	FrameStreamData       FrameType = 21
+	FrameListDirReq       FrameType = 22
+	FrameListDirData      FrameType = 23
 )
 
 func (t FrameType) String() string {
@@ -110,6 +112,10 @@ func (t FrameType) String() string {
 		return "stream_credit"
 	case FrameStreamData:
 		return "stream_data"
+	case FrameListDirReq:
+		return "list_dir_request"
+	case FrameListDirData:
+		return "list_dir_data"
 	default:
 		return fmt.Sprintf("type(%d)", uint8(t))
 	}
@@ -226,6 +232,7 @@ const (
 	CapImagePreview uint32 = 1 << 4
 	CapProbeRead    uint32 = 1 << 5
 	CapStreamRead   uint32 = 1 << 6
+	CapListDir      uint32 = 1 << 7
 
 	RequiredCapabilities = CapJPEG | CapPNG | CapCache | CapCancel
 )
@@ -252,6 +259,13 @@ const (
 	StreamRequestFlagReadEOF  = 1 << 1
 	StreamFlagEOF             = 1 << 0
 	StreamFlagDigest          = 1 << 1
+
+	ListDirFlagFinal       = 1 << 0
+	DirKindFile            = 0
+	DirKindDir             = 1
+	DirKindSymlink         = 2
+	DirKindOther           = 3
+	ListDirMaxBatchEntries = 512
 )
 
 // Status is a per-request thumbnail result status.
@@ -902,6 +916,147 @@ func DecodeStreamData(b []byte) (StreamDataPayload, error) {
 	if p.Codec == ProbeCodecLZ4 && p.DataLen >= p.RawLen {
 		return p, protoErr("stream_data compressed chunk did not shrink")
 	}
+	return p, nil
+}
+
+// DirEntry is one decoded ListDir entry. The caller maps it to a remote.Entry
+// using the requested directory path.
+type DirEntry struct {
+	Name      string
+	Kind      uint8
+	Size      uint64
+	MtimeSecs int64
+	MtimeNS   uint32
+	Mode      uint32
+}
+
+func EncodeListDirRequest(path string) []byte {
+	b := make([]byte, 8+len(path))
+	binary.LittleEndian.PutUint32(b[4:8], uint32(len(path)))
+	copy(b[8:], path)
+	return b
+}
+
+func DecodeListDirRequest(b []byte) (string, error) {
+	if len(b) < 8 {
+		return "", protoErr("list_dir_request payload too short: %d", len(b))
+	}
+	if binary.LittleEndian.Uint16(b[0:2]) != 0 || binary.LittleEndian.Uint16(b[2:4]) != 0 {
+		return "", protoErr("list_dir_request flags/reserved must be zero")
+	}
+	n := binary.LittleEndian.Uint32(b[4:8])
+	if uint64(n) != uint64(len(b)-8) {
+		return "", protoErr("list_dir_request path length mismatch")
+	}
+	path := string(b[8:])
+	if !ValidCanonicalPath(path) {
+		return "", protoErr("list_dir_request path is not canonical absolute POSIX")
+	}
+	return path, nil
+}
+
+// ListDirDataPayload is one streamed batch of a directory listing.
+type ListDirDataPayload struct {
+	Status     Status
+	Final      bool
+	EntryCount uint32
+	DataLen    uint32
+	Entries    []DirEntry
+}
+
+func EncodeListDirData(status Status, final bool, entries []DirEntry) []byte {
+	data := make([]byte, 0, len(entries)*64)
+	for _, e := range entries {
+		name := []byte(e.Name)
+		var fixed [28]byte
+		binary.LittleEndian.PutUint16(fixed[0:2], uint16(len(name)))
+		fixed[2] = e.Kind
+		binary.LittleEndian.PutUint64(fixed[4:12], e.Size)
+		binary.LittleEndian.PutUint64(fixed[12:20], uint64(e.MtimeSecs))
+		binary.LittleEndian.PutUint32(fixed[20:24], e.MtimeNS)
+		binary.LittleEndian.PutUint32(fixed[24:28], e.Mode)
+		data = append(data, fixed[:]...)
+		data = append(data, name...)
+	}
+	b := make([]byte, 12+len(data))
+	b[0] = byte(status)
+	if final {
+		b[1] = ListDirFlagFinal
+	}
+	binary.LittleEndian.PutUint32(b[4:8], uint32(len(entries)))
+	binary.LittleEndian.PutUint32(b[8:12], uint32(len(data)))
+	copy(b[12:], data)
+	return b
+}
+
+func DecodeListDirData(b []byte) (ListDirDataPayload, error) {
+	var p ListDirDataPayload
+	if len(b) < 12 {
+		return p, protoErr("list_dir_data payload too short: %d", len(b))
+	}
+	p.Status = Status(b[0])
+	flags := b[1]
+	if binary.LittleEndian.Uint16(b[2:4]) != 0 {
+		return p, protoErr("list_dir_data reserved field is non-zero")
+	}
+	if p.Status > StatusBusy {
+		return p, protoErr("list_dir_data status %d invalid", p.Status)
+	}
+	p.EntryCount = binary.LittleEndian.Uint32(b[4:8])
+	p.DataLen = binary.LittleEndian.Uint32(b[8:12])
+	data := b[12:]
+	if p.DataLen != uint32(len(data)) {
+		return p, protoErr("list_dir_data data_len mismatch")
+	}
+	if p.Status != StatusOK {
+		if flags != 0 || p.EntryCount != 0 || p.DataLen != 0 {
+			return p, protoErr("list_dir_data error frame carries data")
+		}
+		return p, nil
+	}
+	if flags&^uint8(ListDirFlagFinal) != 0 {
+		return p, protoErr("list_dir_data reserved flags %#x", flags)
+	}
+	p.Final = flags&ListDirFlagFinal != 0
+	if p.EntryCount > ListDirMaxBatchEntries {
+		return p, protoErr("list_dir_data entry_count %d out of range", p.EntryCount)
+	}
+	if p.Final {
+		if p.EntryCount != 0 || p.DataLen != 0 {
+			return p, protoErr("list_dir_data final frame carries entries")
+		}
+		return p, nil
+	}
+	entries := make([]DirEntry, 0, p.EntryCount)
+	for off := 0; off < len(data); {
+		if len(data)-off < 28 {
+			return p, protoErr("list_dir_data truncated entry header")
+		}
+		nameLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
+		kind := data[off+2]
+		if data[off+3] != 0 || kind > DirKindOther {
+			return p, protoErr("list_dir_data entry kind/reserved invalid")
+		}
+		if nameLen == 0 || len(data)-off-28 < nameLen {
+			return p, protoErr("list_dir_data entry name length invalid")
+		}
+		name := string(data[off+28 : off+28+nameLen])
+		if name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+			return p, protoErr("list_dir_data entry name invalid")
+		}
+		entries = append(entries, DirEntry{
+			Name: name, Kind: kind,
+			Size:      binary.LittleEndian.Uint64(data[off+4 : off+12]),
+			MtimeSecs: int64(binary.LittleEndian.Uint64(data[off+12 : off+20])),
+			MtimeNS:   binary.LittleEndian.Uint32(data[off+20 : off+24]),
+			Mode:      binary.LittleEndian.Uint32(data[off+24 : off+28]),
+		})
+		off += 28 + nameLen
+	}
+	if len(entries) != int(p.EntryCount) {
+		return p, protoErr("list_dir_data entry_count mismatch")
+	}
+	p.Entries = entries
 	return p, nil
 }
 

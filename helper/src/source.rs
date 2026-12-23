@@ -468,6 +468,235 @@ pub fn open_source(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryRecord {
+    pub name: String,
+    pub kind: u8,
+    pub size: u64,
+    pub mtime_secs: i64,
+    pub mtime_nsec: u32,
+    pub mode: u32,
+}
+
+const DIR_BATCH_SIZE: usize = 128;
+
+fn valid_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= u16::MAX as usize
+        && !name.contains(['/', '\0'])
+}
+
+/// Stream directory entries in batches while holding one non-following
+/// directory descriptor. Cancellation is checked before every read and after
+/// every entry, and dropping the directory guard closes the descriptor even
+/// when the callback errors or the caller cancels.
+pub fn read_directory(
+    path: &str,
+    mut check: impl FnMut() -> Result<(), Status>,
+    mut emit: impl FnMut(Vec<DirEntryRecord>) -> Result<(), Status>,
+) -> Result<(), Status> {
+    if validate_path_bytes(path.as_bytes()).is_none() {
+        return Err(Status::InvalidRequest);
+    }
+    check()?;
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        use std::os::fd::FromRawFd;
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                // SAFETY: guard exclusively owns the DIR returned by fdopendir.
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+        let cpath = std::ffi::CString::new(path.as_bytes()).map_err(|_| Status::InvalidRequest)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = loop {
+            // SAFETY: cpath is a valid NUL-terminated string and open only
+            // observes directory metadata/entries.
+            let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+            if fd >= 0 {
+                break fd;
+            }
+            let err = std::io::Error::last_os_error();
+            let errno = err.raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR {
+                continue;
+            }
+            return Err(match errno {
+                libc::ENOENT => Status::NotFound,
+                libc::ELOOP => Status::NotRegular,
+                libc::ENOTDIR => Status::NotRegular,
+                _ => Status::IoError,
+            });
+        };
+        // SAFETY: fdopendir takes ownership of fd on success.
+        let dirp = unsafe { libc::fdopendir(fd) };
+        if dirp.is_null() {
+            // SAFETY: fd was not consumed after fdopendir failed.
+            drop(unsafe { std::fs::File::from_raw_fd(fd) });
+            return Err(Status::IoError);
+        }
+        let guard = DirGuard(dirp);
+        let stream = guard.0;
+        // SAFETY: stream is a valid DIR pointer held by guard.
+        let dirfd = unsafe { libc::dirfd(stream) };
+        let mut batch: Vec<DirEntryRecord> = Vec::with_capacity(DIR_BATCH_SIZE);
+        loop {
+            check()?;
+            // SAFETY: guard keeps dirp valid; readdir returns a pointer valid
+            // until the next readdir on this stream or close.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: d_name is NUL-terminated within the dirent structure.
+            let name_bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            let Ok(name) = std::str::from_utf8(name_bytes) else {
+                continue;
+            };
+            if !valid_dir_name(name) {
+                continue;
+            }
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            let mut name_c = [0 as libc::c_char; 256];
+            if name_bytes.len() + 1 > name_c.len() {
+                continue;
+            }
+            for (index, byte) in name_bytes.iter().enumerate() {
+                name_c[index] = *byte as libc::c_char;
+            }
+            // SAFETY: name_c is NUL-terminated, dirp is held by guard, and
+            // fstatat writes one stat structure without following a symlink.
+            let rc = unsafe {
+                libc::fstatat(
+                    dirfd,
+                    name_c.as_ptr(),
+                    st.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                continue;
+            }
+            // SAFETY: rc == 0 initialized st.
+            let st = unsafe { st.assume_init() };
+            let file_type = st.st_mode & libc::S_IFMT;
+            let kind = if file_type == libc::S_IFREG {
+                crate::protocol::DIR_KIND_FILE
+            } else if file_type == libc::S_IFDIR {
+                crate::protocol::DIR_KIND_DIR
+            } else if file_type == libc::S_IFLNK {
+                crate::protocol::DIR_KIND_SYMLINK
+            } else {
+                crate::protocol::DIR_KIND_OTHER
+            };
+            batch.push(DirEntryRecord {
+                name: name.to_owned(),
+                kind,
+                size: st.st_size.max(0) as u64,
+                mtime_secs: st.st_mtime as i64,
+                mtime_nsec: st.st_mtime_nsec.max(0) as u32,
+                mode: (st.st_mode & 0o7777) as u32,
+            });
+            if batch.len() >= DIR_BATCH_SIZE {
+                check()?;
+                emit(std::mem::replace(
+                    &mut batch,
+                    Vec::with_capacity(DIR_BATCH_SIZE),
+                ))?;
+            }
+        }
+        check()?;
+        if !batch.is_empty() {
+            emit(batch)?;
+        }
+        drop(guard);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let host = host_path_from_posix(path);
+        let meta = std::fs::symlink_metadata(&host).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => Status::NotFound,
+            _ => Status::IoError,
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(Status::NotRegular);
+        }
+        let reader = std::fs::read_dir(&host).map_err(|_| Status::IoError)?;
+        let mut batch = Vec::with_capacity(DIR_BATCH_SIZE);
+        for item in reader {
+            check()?;
+            let Ok(item) = item else { continue };
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            if !valid_dir_name(&name) {
+                continue;
+            }
+            let Ok(info) = std::fs::symlink_metadata(item.path()) else {
+                continue;
+            };
+            let kind = if info.file_type().is_symlink() {
+                crate::protocol::DIR_KIND_SYMLINK
+            } else if info.is_dir() {
+                crate::protocol::DIR_KIND_DIR
+            } else if info.is_file() {
+                crate::protocol::DIR_KIND_FILE
+            } else {
+                crate::protocol::DIR_KIND_OTHER
+            };
+            let (mtime_secs, mtime_nsec) = match info.modified() {
+                Ok(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(delta) => (delta.as_secs() as i64, delta.subsec_nanos()),
+                    Err(err) => {
+                        let delta = err.duration();
+                        if delta.subsec_nanos() == 0 {
+                            (-(delta.as_secs() as i64), 0)
+                        } else {
+                            (-(delta.as_secs() as i64) - 1, 1_000_000_000 - delta.subsec_nanos())
+                        }
+                    }
+                },
+                Err(_) => (0, 0),
+            };
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                info.permissions().mode() & 0o7777
+            };
+            #[cfg(not(unix))]
+            let mode = if info.permissions().readonly() { 0o444 } else { 0o644 };
+            batch.push(DirEntryRecord {
+                name,
+                kind,
+                size: info.len(),
+                mtime_secs,
+                mtime_nsec,
+                mode,
+            });
+            if batch.len() >= DIR_BATCH_SIZE {
+                check()?;
+                emit(std::mem::replace(
+                    &mut batch,
+                    Vec::with_capacity(DIR_BATCH_SIZE),
+                ))?;
+            }
+        }
+        check()?;
+        if !batch.is_empty() {
+            emit(batch)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

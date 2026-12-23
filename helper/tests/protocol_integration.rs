@@ -8,10 +8,11 @@ use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
 use lfl_thumb_helper::protocol::{
     encode_frame, encode_hello, encode_image_preview_request, encode_probe_read_request,
-    encode_stream_read_request, encode_thumb_request,
+    encode_list_dir_request, encode_stream_read_request, encode_thumb_request,
     parse_cache_cleared, parse_cache_stats, parse_hello_ack, parse_image_preview_data,
-    parse_probe_data, parse_stream_data, parse_thumb_data, read_frame, Frame, FrameType, Hello, HelloAck,
-    ImagePreviewDataInfo, ImagePreviewRequest, ProbeDataInfo, ProbeReadRequest, Status,
+    parse_list_dir_data, parse_probe_data, parse_stream_data, parse_thumb_data, read_frame,
+    Frame, FrameType, Hello, HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, ListDirDataInfo,
+    ProbeDataInfo, ProbeReadRequest, Status,
     StreamReadRequest, ThumbDataInfo, ThumbFormat, ALL_CAPABILITIES, MAX_CREDIT, PROBE_CODEC_LZ4,
     PROBE_CODEC_RAW, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, PROBE_RESULT_BINARY,
     PROBE_RESULT_COMPRESSED, PROBE_RESULT_TRUNCATED, STREAM_FLAG_EOF, STREAM_MAX_CREDIT,
@@ -482,11 +483,11 @@ fn handshake_ping_cache_query_shutdown_and_binary_digest() {
     let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
     assert_eq!(ack.protocol, 1);
     assert_eq!(ack.capabilities, ALL_CAPABILITIES);
-    assert_eq!(ack.capabilities, 0b111_1111);
+    assert_eq!(ack.capabilities, 0b1111_1111);
     assert_ne!(ack.uid, 0);
     assert!(ack.cache_enabled && ack.cache_safe);
     assert_eq!(ack.version, "1.0.0");
-    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r4");
+    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r5");
     let exe_digest = sha256(&std::fs::read(BIN).unwrap());
     assert_eq!(ack.binary_sha256, exe_digest);
 
@@ -742,6 +743,94 @@ fn stream_cancel_wakes_credit_wait_and_keeps_ping_responsive() {
     assert_eq!(pong.typ, FrameType::Pong);
     assert_eq!(pong.payload, b"ping-now");
     helper.expect_quiet(QUIET);
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+fn decode_dir_names(data: &[u8]) -> Vec<(String, u8, u32)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let n = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        let kind = data[pos + 2];
+        let mode = u32::from_le_bytes(data[pos + 24..pos + 28].try_into().unwrap());
+        let name = std::str::from_utf8(&data[pos + 28..pos + 28 + n]).unwrap().to_owned();
+        out.push((name, kind, mode));
+        pos += 28 + n;
+    }
+    out
+}
+
+#[test]
+fn list_dir_streams_batches_and_cancel_stops_without_tail() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let dir = temp.path().join("many");
+    std::fs::create_dir(&dir).unwrap();
+    for i in 0..300 {
+        std::fs::write(dir.join(format!("file-{i:04}.txt")), b"x").unwrap();
+    }
+    std::fs::create_dir(dir.join("subdir")).unwrap();
+    std::fs::write(dir.join(".hidden"), b"h").unwrap();
+    let mut helper = Helper::spawn(&cache);
+    helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 16 * 1024 * 1024));
+    helper.grant_credit(MAX_CREDIT);
+    let payload = encode_list_dir_request(&lfl_thumb_helper::protocol::ListDirRequest {
+        path_bytes: posix_path(&dir).into_bytes(),
+    });
+    helper.send_frame(FrameType::ListDirRequest, 81, 0, &payload);
+    let mut names = Vec::new();
+    let mut seq = 0u32;
+    let mut batches = 0usize;
+    loop {
+        let frame = helper.expect_frame(WAIT);
+        assert_eq!(frame.typ, FrameType::ListDirData);
+        assert_eq!((frame.request_id, frame.seq), (81, seq));
+        seq += 1;
+        let (info, data) = parse_list_dir_data(&frame.payload).unwrap();
+        assert_eq!(info.status, Status::Ok);
+        if info.flags & lfl_thumb_helper::protocol::LIST_DIR_FLAG_FINAL != 0 {
+            assert_eq!(info.entry_count, 0);
+            assert!(data.is_empty());
+            break;
+        }
+        batches += 1;
+        let decoded = decode_dir_names(data);
+        assert_eq!(decoded.len() as u32, info.entry_count);
+        names.extend(decoded);
+    }
+    assert!(batches >= 3, "300 entries should span multiple 128-entry batches");
+    assert_eq!(names.len(), 302);
+    assert!(names.iter().any(|(n, kind, _)| n == "subdir" && *kind == 1));
+    assert!(names.iter().any(|(n, kind, _)| n == "file-0000.txt" && *kind == 0));
+    assert!(names.iter().any(|(n, _, _)| n == ".hidden"));
+    assert!(!names.iter().any(|(n, _, _)| n == "." || n == ".."));
+
+    // Cancellation during a large listing stops the readdir loop; Ping is
+    // answered and no trailing batches arrive.
+    helper.send_frame(FrameType::ListDirRequest, 82, 0, &payload);
+    let first = helper.expect_frame(WAIT);
+    assert_eq!(first.typ, FrameType::ListDirData);
+    helper.send_frame(FrameType::Cancel, 82, 0, &[]);
+    helper.send_frame(FrameType::Ping, 0, 0, b"dirping!");
+    loop {
+        let frame = helper.expect_frame(WAIT);
+        if frame.typ == FrameType::Pong {
+            assert_eq!(frame.payload, b"dirping!");
+            break;
+        }
+        // A batch already on the wire before Cancel was read is allowed; once
+        // Pong arrives the canceled listing must be completely silent.
+        assert_eq!(frame.typ, FrameType::ListDirData);
+        assert_eq!(frame.request_id, 82);
+    }
+    // Drain nothing else; a late Pong is not expected and no ListDirData for
+    // the canceled id may appear.
+    match helper.recv(QUIET) {
+        Ok(Some(frame)) => panic!("unexpected trailing frame after ListDir cancel: {frame:?}"),
+        Ok(None) => {}
+        Err(err) => panic!("stdout protocol error after cancel: {err}"),
+    }
     helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
     assert!(helper.wait_exit().success());
 }

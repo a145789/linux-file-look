@@ -273,6 +273,7 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 		return
 	}
 	fs := a.sessionFS
+	listSess, listEpoch, _ := a.listDirHelper()
 	if fs == nil {
 		a.handleTransportError(gen, remote.Wrap(remote.KindDisconnected, "list", errors.New("no session")))
 		return
@@ -304,7 +305,7 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		entries, err := fs.List(ctx, target)
+		entries, err := a.listEntries(ctx, fs, target, listSess, listEpoch)
 		cancel()
 		a.dispatch(func() {
 			if a.closed || t.closed || gen != a.gen || req != t.navReq || a.Phase.Peek() != PhaseConnected {

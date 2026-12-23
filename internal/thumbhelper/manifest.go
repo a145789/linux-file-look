@@ -216,6 +216,13 @@ type StreamStatusError struct {
 	Status Status
 }
 
+// ListDirResult is the complete decoded listing or a per-request failure
+// status.
+type ListDirResult struct {
+	Status  Status
+	Entries []DirEntry
+}
+
 func (e *StreamStatusError) Error() string {
 	if e == nil {
 		return "<nil>"
@@ -264,6 +271,11 @@ type StreamHandle interface {
 // check for CapStreamRead and Close the returned stream when finished.
 type StreamReader interface {
 	OpenStream(ctx context.Context, req StreamReadRequest) (StreamHandle, error)
+}
+
+// DirLister is the optional Phase 4 streaming directory-listing extension.
+type DirLister interface {
+	ListDir(ctx context.Context, path string) (ListDirResult, error)
 }
 
 // Provider starts helper sessions and reports the embedded build identity.
@@ -355,7 +367,7 @@ func (p *EmbeddedProvider) validateManifest() error {
 	for _, c := range m.Capabilities {
 		caps[c] = true
 	}
-	for _, want := range []string{"jpeg", "png", "cache", "cancel", "image_preview", "probe_read", "stream_read"} {
+	for _, want := range []string{"jpeg", "png", "cache", "cancel", "image_preview", "probe_read", "stream_read", "list_dir"} {
 		if !caps[want] {
 			return fmt.Errorf("embedded thumbnail manifest lacks capability %q", want)
 		}

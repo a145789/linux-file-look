@@ -15,16 +15,19 @@ use crate::image::{process_image, process_preview_image, PreviewImage, Thumbnail
 use crate::probe::looks_binary;
 use crate::protocol::{
     decode_client_frame, encode_error_payload, write_frame, ClientMessage, Frame, FrameType, Hello,
-    HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, ProbeDataInfo, ProbeReadRequest, Status,
-    StreamDataInfo, StreamReadRequest, ThumbDataInfo, ALL_CAPABILITIES,
+    HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, ListDirDataInfo, ListDirRequest,
+    ProbeDataInfo, ProbeReadRequest, Status, StreamDataInfo, StreamReadRequest, ThumbDataInfo,
+    ALL_CAPABILITIES,
     IMAGE_PREVIEW_DATA_HEADER_LEN, IMAGE_PREVIEW_TIMEOUT_MS, MAX_CREDIT, MAX_IMAGE_PREVIEW_SIDE,
     MAX_IMAGE_SOURCE_BYTES, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES, MIN_MAX_SIDE, PROBE_CODEC_LZ4,
     PROBE_CODEC_RAW, PROBE_DATA_HEADER_LEN, PROBE_MAX_BYTES, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION,
-    PROBE_RESULT_BINARY, PROBE_RESULT_COMPRESSED, PROBE_RESULT_TRUNCATED, PROBE_SNIFF_BYTES,
-    STREAM_DATA_HEADER_LEN, STREAM_MAX_CREDIT, STREAM_RAW_CHUNK_BYTES,
+    LIST_DIR_DATA_HEADER_LEN, LIST_DIR_FLAG_FINAL, PROBE_RESULT_BINARY,
+    PROBE_RESULT_COMPRESSED, PROBE_RESULT_TRUNCATED, PROBE_SNIFF_BYTES, STREAM_DATA_HEADER_LEN,
+    STREAM_MAX_CREDIT, STREAM_RAW_CHUNK_BYTES,
     STREAM_REQUEST_FLAG_ADAPTIVE, STREAM_REQUEST_FLAG_READ_TO_EOF, THUMB_DATA_HEADER_LEN,
     THUMB_FLAG_CACHE_HIT,
 };
+use crate::source::{read_directory, DirEntryRecord};
 use sha2::{Digest, Sha256};
 use crate::source::{current_effective_uid, open_source, validate_path_bytes};
 use crate::{BUILD_ID, HELPER_VERSION};
@@ -80,6 +83,19 @@ struct StreamJob {
     request: StreamReadRequest,
     flow: Arc<StreamFlow>,
     tx: mpsc::Sender<Event>,
+}
+
+struct ListDirJob {
+    rid: u32,
+    request: ListDirRequest,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<Event>,
+}
+
+struct ListOutFrame {
+    rid: u32,
+    payload: Vec<u8>,
+    final_frame: bool,
 }
 
 struct StreamFlowState {
@@ -216,6 +232,21 @@ enum Event {
         reserved: u64,
         payload: Vec<u8>,
         final_frame: bool,
+    },
+    ListBatch {
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        count: u32,
+        data: Vec<u8>,
+    },
+    ListDone {
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+    },
+    ListError {
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        status: Status,
     },
 }
 
@@ -873,6 +904,75 @@ fn stream_copy(job: &StreamJob) -> Result<(), Status> {
     Ok(())
 }
 
+fn encode_dir_batch(entries: &[DirEntryRecord]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let name = entry.name.as_bytes();
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.push(entry.kind);
+        out.push(0);
+        out.extend_from_slice(&entry.size.to_le_bytes());
+        out.extend_from_slice(&entry.mtime_secs.to_le_bytes());
+        out.extend_from_slice(&entry.mtime_nsec.to_le_bytes());
+        out.extend_from_slice(&entry.mode.to_le_bytes());
+        out.extend_from_slice(name);
+    }
+    out
+}
+
+fn list_dir_worker_loop(job: ListDirJob) {
+    let Some(path) = validate_path_bytes(&job.request.path_bytes) else {
+        let _ = job.tx.send(Event::ListError {
+            rid: job.rid,
+            cancel: Arc::clone(&job.cancel),
+            status: Status::InvalidRequest,
+        });
+        return;
+    };
+    let cancel = Arc::clone(&job.cancel);
+    let result = read_directory(
+        path,
+        || {
+            if job.cancel.load(Ordering::SeqCst) {
+                Err(Status::Canceled)
+            } else {
+                Ok(())
+            }
+        },
+        |entries| {
+            if job.cancel.load(Ordering::SeqCst) {
+                return Err(Status::Canceled);
+            }
+            let count = entries.len() as u32;
+            let data = encode_dir_batch(&entries);
+            job.tx
+                .send(Event::ListBatch {
+                    rid: job.rid,
+                    cancel: Arc::clone(&job.cancel),
+                    count,
+                    data,
+                })
+                .map_err(|_| Status::Canceled)
+        },
+    );
+    match result {
+        Ok(()) => {
+            let _ = job.tx.send(Event::ListDone {
+                rid: job.rid,
+                cancel,
+            });
+        }
+        Err(Status::Canceled) => {}
+        Err(status) => {
+            let _ = job.tx.send(Event::ListError {
+                rid: job.rid,
+                cancel,
+                status,
+            });
+        }
+    }
+}
+
 fn process_job(job: &Job) -> Outcome {
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(job.hello.request_timeout_ms as u64));
@@ -1171,6 +1271,9 @@ struct Connection<W: Write> {
     probe_pool: ProbePool,
     streams: HashMap<u32, StreamRuntime>,
     stream_handles: Vec<JoinHandle<()>>,
+    lists: HashMap<u32, u32>,
+    list_outputs: VecDeque<ListOutFrame>,
+    list_handles: Vec<JoinHandle<()>>,
 }
 
 impl<W: Write> Connection<W> {
@@ -1199,6 +1302,9 @@ impl<W: Write> Connection<W> {
             probe_pool,
             streams: HashMap::new(),
             stream_handles: Vec::new(),
+            lists: HashMap::new(),
+            list_outputs: VecDeque::new(),
+            list_handles: Vec::new(),
         })
     }
 
@@ -1302,7 +1408,40 @@ impl<W: Write> Connection<W> {
                 self.active.remove(&rid);
             }
         }
-        Ok(())
+        self.flush_list_outputs()
+    }
+
+    fn flush_list_outputs(&mut self) -> Result<(), String> {
+        loop {
+            let Some(front) = self.list_outputs.front() else {
+                return Ok(());
+            };
+            let rid = front.rid;
+            if !self.lists.contains_key(&rid) {
+                self.list_outputs.pop_front();
+                continue;
+            }
+            let needed = front.payload.len() as u64;
+            if needed > self.outstanding_credit {
+                return Ok(());
+            }
+            let final_frame = front.final_frame;
+            let payload = front.payload.clone();
+            self.list_outputs.pop_front();
+            let Some(seq) = self.lists.get_mut(&rid).map(|next| {
+                let current = *next;
+                *next = next.wrapping_add(1);
+                current
+            }) else {
+                continue;
+            };
+            self.send_frame(FrameType::ListDirData, rid, seq, &payload)?;
+            self.outstanding_credit -= needed;
+            if final_frame {
+                self.lists.remove(&rid);
+                self.active.remove(&rid);
+            }
+        }
     }
 
     fn enqueue_error(&mut self, rid: u32, status: Status) -> Result<(), String> {
@@ -1580,7 +1719,50 @@ impl<W: Write> Connection<W> {
                 }
                 Ok(false)
             }
+            ClientMessage::ListDirRequest(request) => {
+                if self.active.contains_key(&rid) {
+                    return Err(format!("duplicate active request id {rid}"));
+                }
+                if self.active.len() >= MAX_ACTIVE_REQUESTS {
+                    return Err(format!(
+                        "too many active requests (> {MAX_ACTIVE_REQUESTS})"
+                    ));
+                }
+                self.prune_list_handles();
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.lists.insert(rid, 0);
+                self.active.insert(
+                    rid,
+                    ActiveRequest {
+                        cancel: Arc::clone(&cancel),
+                        phase: Phase::Pending,
+                    },
+                );
+                let job = ListDirJob {
+                    rid,
+                    request,
+                    cancel,
+                    tx: self.tx.clone(),
+                };
+                match thread::Builder::new()
+                    .name(format!("lfl-list-{rid}"))
+                    .spawn(move || list_dir_worker_loop(job))
+                {
+                    Ok(handle) => self.list_handles.push(handle),
+                    Err(_) => self.finish_list(rid, Some(Status::Busy))?,
+                }
+                Ok(false)
+            }
             ClientMessage::Cancel => {
+                if self.lists.contains_key(&rid) {
+                    if let Some(state) = self.active.get(&rid) {
+                        state.cancel.store(true, Ordering::SeqCst);
+                    }
+                    self.lists.remove(&rid);
+                    self.active.remove(&rid);
+                    self.list_outputs.retain(|queued| queued.rid != rid);
+                    return Ok(false);
+                }
                 if let Some(stream) = self.streams.remove(&rid) {
                     stream.flow.cancel();
                     self.active.remove(&rid);
@@ -1633,6 +1815,9 @@ impl<W: Write> Connection<W> {
                 self.send_frame(FrameType::Pong, 0, 0, &nonce)?;
                 Ok(false)
             }
+            ClientMessage::VideoProbeRequest(_) => {
+                Err("VideoProbeRequest is not enabled in this helper build".into())
+            }
             ClientMessage::Shutdown => Ok(true),
         }
     }
@@ -1647,6 +1832,99 @@ impl<W: Write> Connection<W> {
             }
         }
         self.stream_handles = still_running;
+    }
+
+    fn prune_list_handles(&mut self) {
+        let mut still_running = Vec::new();
+        for handle in self.list_handles.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                still_running.push(handle);
+            }
+        }
+        self.list_handles = still_running;
+    }
+
+    fn list_cancelled(&self, rid: u32, cancel: &Arc<AtomicBool>) -> bool {
+        cancel.load(Ordering::SeqCst)
+            || !self.lists.contains_key(&rid)
+            || self
+                .active
+                .get(&rid)
+                .is_none_or(|state| state.cancel.load(Ordering::SeqCst))
+    }
+
+    fn on_list_batch(
+        &mut self,
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        count: u32,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        if self.list_cancelled(rid, &cancel) {
+            return Ok(());
+        }
+        let info = ListDirDataInfo {
+            status: Status::Ok,
+            flags: 0,
+            entry_count: count,
+            data_len: data.len() as u32,
+        };
+        let mut payload = Vec::with_capacity(LIST_DIR_DATA_HEADER_LEN + data.len());
+        payload.extend_from_slice(&info.encode());
+        payload.extend_from_slice(&data);
+        self.list_outputs.push_back(ListOutFrame {
+            rid,
+            payload,
+            final_frame: false,
+        });
+        self.flush_outputs()
+    }
+
+    fn on_list_done(&mut self, rid: u32, cancel: Arc<AtomicBool>) -> Result<(), String> {
+        if self.list_cancelled(rid, &cancel) {
+            return Ok(());
+        }
+        self.finish_list(rid, None)
+    }
+
+    fn on_list_error(
+        &mut self,
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        status: Status,
+    ) -> Result<(), String> {
+        if self.list_cancelled(rid, &cancel) {
+            return Ok(());
+        }
+        self.finish_list(rid, Some(status))
+    }
+
+    fn finish_list(&mut self, rid: u32, error: Option<Status>) -> Result<(), String> {
+        if !self.lists.contains_key(&rid) {
+            return Ok(());
+        }
+        let info = match error {
+            Some(status) => ListDirDataInfo {
+                status,
+                flags: 0,
+                entry_count: 0,
+                data_len: 0,
+            },
+            None => ListDirDataInfo {
+                status: Status::Ok,
+                flags: LIST_DIR_FLAG_FINAL,
+                entry_count: 0,
+                data_len: 0,
+            },
+        };
+        self.list_outputs.push_back(ListOutFrame {
+            rid,
+            payload: info.encode().to_vec(),
+            final_frame: true,
+        });
+        self.flush_outputs()
     }
 
     fn on_stream_frame(
@@ -1772,6 +2050,27 @@ impl<W: Write> Connection<W> {
         self.probe_pool.shutdown();
         let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
         let mut pending = self.stream_handles;
+        loop {
+            let mut still_running = Vec::new();
+            for handle in pending {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    still_running.push(handle);
+                }
+            }
+            if still_running.is_empty() {
+                break;
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                drop(still_running);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+            pending = still_running;
+        }
+        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
+        let mut pending = self.list_handles;
         loop {
             let mut still_running = Vec::new();
             for handle in pending {
@@ -1924,6 +2223,36 @@ pub fn run<R: Read + Send + 'static, W: Write>(
                 if let Err(message) =
                     conn.on_stream_frame(rid, flow, reserved, payload, final_frame)
                 {
+                    diag!("lfl-thumb-helper: fatal: {message}");
+                    exit_code = 3;
+                    break;
+                }
+            }
+            Event::ListBatch {
+                rid,
+                cancel,
+                count,
+                data,
+            } => {
+                if let Err(message) = conn.on_list_batch(rid, cancel, count, data) {
+                    diag!("lfl-thumb-helper: fatal: {message}");
+                    exit_code = 3;
+                    break;
+                }
+            }
+            Event::ListDone { rid, cancel } => {
+                if let Err(message) = conn.on_list_done(rid, cancel) {
+                    diag!("lfl-thumb-helper: fatal: {message}");
+                    exit_code = 3;
+                    break;
+                }
+            }
+            Event::ListError {
+                rid,
+                cancel,
+                status,
+            } => {
+                if let Err(message) = conn.on_list_error(rid, cancel, status) {
                     diag!("lfl-thumb-helper: fatal: {message}");
                     exit_code = 3;
                     break;

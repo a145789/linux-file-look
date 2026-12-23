@@ -285,6 +285,11 @@ func (s *embeddedSession) OpenStream(ctx context.Context, req StreamReadRequest)
 	return s.stdio.OpenStream(ctx, req)
 }
 
+// ListDir implements DirLister.
+func (s *embeddedSession) ListDir(ctx context.Context, path string) (ListDirResult, error) {
+	return s.stdio.ListDir(ctx, path)
+}
+
 func (s *embeddedSession) CacheStats(ctx context.Context) (CacheStats, error) {
 	return s.stdio.CacheStats(ctx)
 }

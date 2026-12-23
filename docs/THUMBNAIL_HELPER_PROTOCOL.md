@@ -54,6 +54,8 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | 19 | `StreamReadRequest` | client → helper | 40 + path_len |
 | 20 | `StreamCredit` | client → helper | 4 bytes |
 | 21 | `StreamData` | helper → client | 56 + data_len |
+| 22 | `ListDirRequest` | client → helper | 8 + path_len |
+| 23 | `ListDirData` | helper → client | 12 + data_len |
 
 ### `Hello` (client → helper)
 
@@ -78,7 +80,7 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | `protocol` | u16 | `1` |
 | `version_len` | u16 | length of helper version string |
 | `build_len` | u16 | length of build id string |
-| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel, bit 4 = image preview, bit 5 = probe read, bit 6 = stream read |
+| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel, bit 4 = image preview, bit 5 = probe read, bit 6 = stream read, bit 7 = list dir |
 | `uid` | u32 | effective uid; must not be `0` |
 | `cache_enabled` | u8 | 1 if the private cache is usable |
 | `cache_safe` | u8 | 1 if cache passed ownership/permission checks |
@@ -416,3 +418,40 @@ atomic local rename; on helper failure they remove `.part` and leave any
 existing destination untouched. Video range serving uses raw streams through a
 dedicated reader and falls back to an independent main-SFTP read on failure;
 a fatal helper error is dispatched to the UI thread to retire only the helper.
+
+## Extension: `ListDir` (capability bit 7)
+
+`ListDirRequest` is `flags(2) reserved(2) path_len(4)` followed by a canonical
+absolute directory path; flags and reserved are zero. The helper opens the
+directory with `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`, keeps that
+descriptor for the whole listing, and reads entries in batches of at most 128.
+On Linux each entry is inspected with `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`
+so a symlink is reported as a symlink and never followed. Names that are
+empty, `.`, `..`, contain slash/NUL, or are not UTF-8 are skipped, matching the
+normal listing filter. Cancellation is checked before every `readdir` and
+between entries; closing the directory guard closes the descriptor immediately
+with no detached readdir backlog.
+
+`ListDirData` starts with `status(1) flags(1) reserved(2) entry_count(4)
+data_len(4)`. Success batches use `flags=0` and encode exactly `entry_count`
+records, each:
+
+| Size | Field |
+|---:|---|
+| 2 | name length |
+| 1 | kind: 0 file, 1 dir, 2 symlink, 3 other |
+| 1 | reserved zero |
+| 8 | lstat size |
+| 8 | mtime seconds (signed) |
+| 4 | mtime nanoseconds |
+| 4 | permission bits (`st_mode & 07777`) |
+| name_len | UTF-8 name bytes |
+
+The empty header-only frame with `flags=1` (`FINAL`) terminates a successful
+listing. Error frames use `status != 0`, `flags=0`, zero count/length and no
+data. Batches share the original thumbnail credit window and replenish credit
+as each frame is consumed. The client sorts the combined entries, rebuilds
+`remote.Entry` values (including mode/dir/symlink flags), and keeps existing
+`FilterHidden`, selection ownership and navigation cancellation unchanged.
+Per-request errors or a fatal companion error fall back to `sftpfs.List`; in
+the fatal case only the helper session is retired via the UI thread.
