@@ -18,6 +18,7 @@ type callEvent struct {
 	probe   ProbeReadDataPayload
 	stream  StreamDataPayload
 	list    ListDirDataPayload
+	video   VideoProbeDataPayload
 	stats   CacheStats
 	clear   ClearResult
 }
@@ -454,6 +455,29 @@ func (s *stdioSession) readLoop() {
 				continue
 			}
 			if !s.deliver(pc, callEvent{frame: f, list: ld}) {
+				return
+			}
+		case FrameVideoProbeData:
+			vp, derr := DecodeVideoProbeData(f.Payload)
+			if derr != nil {
+				s.fail(derr)
+				return
+			}
+			if werr := s.sendCredit(uint32(len(f.Payload))); werr != nil {
+				s.fail(werr)
+				return
+			}
+			if f.Flags != 0 {
+				s.fail(protoErr("video_probe_data frame flags non-zero"))
+				return
+			}
+			s.mu.Lock()
+			pc := s.pending[f.RequestID]
+			s.mu.Unlock()
+			if pc == nil || pc.kind != FrameVideoProbeData {
+				continue
+			}
+			if !s.deliver(pc, callEvent{frame: f, video: vp}) {
 				return
 			}
 		case FrameCacheStats:
@@ -955,6 +979,61 @@ func (s *stdioSession) ListDir(ctx context.Context, dir string) (ListDirResult, 
 			if ev.list.Final {
 				return ListDirResult{Status: StatusOK, Entries: entries}, nil
 			}
+		}
+	}
+}
+
+// VideoProbe runs the bounded remote container probe and returns metadata.
+func (s *stdioSession) VideoProbe(ctx context.Context, req VideoProbeRequest) (VideoProbeResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.capabilities&CapVideoProbe == 0 {
+		return VideoProbeResult{}, errors.New("helper does not support video probe")
+	}
+	if !ValidCanonicalPath(req.Path) || 24+len(req.Path) > MaxPayloadSize {
+		return VideoProbeResult{Status: StatusInvalidRequest}, nil
+	}
+	id, pc, ok := s.registerNew(FrameVideoProbeData, 1)
+	if !ok {
+		return VideoProbeResult{}, s.fatal()
+	}
+	defer s.unregister(id, pc)
+	if err := s.writeFrame(Frame{
+		Type: FrameVideoProbeReq, RequestID: id,
+		Payload: EncodeVideoProbeRequest(req.Path, req.Size, req.ModTimeSecs),
+	}); err != nil {
+		s.fail(err)
+		return VideoProbeResult{}, s.fatal()
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			s.sendCancel(id)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				s.fail(ctx.Err())
+				return VideoProbeResult{}, &FatalError{Err: ctx.Err()}
+			}
+			return VideoProbeResult{}, context.Canceled
+		case <-s.done:
+			return VideoProbeResult{}, s.fatal()
+		case ev := <-pc.ch:
+			if ev.frame.RequestID != id || ev.frame.Seq != 0 {
+				err := protoErr("video_probe_data unexpected id/seq")
+				s.fail(err)
+				return VideoProbeResult{}, s.fatal()
+			}
+			v := ev.video
+			if v.Status != StatusOK {
+				return VideoProbeResult{Status: v.Status}, nil
+			}
+			return VideoProbeResult{
+				Status: StatusOK, Container: v.Container,
+				CompatibilityRisk: v.Flags&VideoFlagRisk != 0,
+				MoovSeparate:      v.Flags&VideoFlagMoovSeparate != 0,
+				VideoCodec:        v.VideoCodec, AudioCodec: v.AudioCodec,
+				MoovOffset: v.MoovOffset, MoovLength: v.MoovLength,
+			}, nil
 		}
 	}
 }

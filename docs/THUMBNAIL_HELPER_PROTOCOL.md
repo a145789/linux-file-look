@@ -56,6 +56,8 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | 21 | `StreamData` | helper → client | 56 + data_len |
 | 22 | `ListDirRequest` | client → helper | 8 + path_len |
 | 23 | `ListDirData` | helper → client | 12 + data_len |
+| 24 | `VideoProbeRequest` | client → helper | 24 + path_len |
+| 25 | `VideoProbeData` | helper → client | 24 + codec strings |
 
 ### `Hello` (client → helper)
 
@@ -80,7 +82,7 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | `protocol` | u16 | `1` |
 | `version_len` | u16 | length of helper version string |
 | `build_len` | u16 | length of build id string |
-| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel, bit 4 = image preview, bit 5 = probe read, bit 6 = stream read, bit 7 = list dir |
+| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel, bit 4 = image preview, bit 5 = probe read, bit 6 = stream read, bit 7 = list dir, bit 8 = video probe |
 | `uid` | u32 | effective uid; must not be `0` |
 | `cache_enabled` | u8 | 1 if the private cache is usable |
 | `cache_safe` | u8 | 1 if cache passed ownership/permission checks |
@@ -455,3 +457,46 @@ as each frame is consumed. The client sorts the combined entries, rebuilds
 `FilterHidden`, selection ownership and navigation cancellation unchanged.
 Per-request errors or a fatal companion error fall back to `sftpfs.List`; in
 the fatal case only the helper session is retired via the UI thread.
+
+## Extension: `VideoProbe` (capability bit 8)
+
+`VideoProbeRequest` is `flags(2) reserved(2) size(8) mtime_secs(8) path_len(4)`
+plus the canonical path; flags/reserved are zero. The helper opens the regular
+file with the same non-following identity checks, then parses only the
+container header:
+
+- MP4/M4V/MOV: walks at most 512 top-level boxes by seeking to their headers
+  (8/16-byte size/type, including extended size and size 0), reads `ftyp` brand
+  plus at most one `moov` payload of **≤2 MiB**, and never reads `mdat` bytes.
+  Inside `moov` it follows `trak -> mdia -> hdlr/minf -> stbl -> stsd` to
+  label the first video/audio sample-entry fourcc (H.264, HEVC, VP9, AV1,
+  MPEG-4, AAC, Opus, AC-3, etc.). It records `moov_offset/length` and whether
+  `moov` follows `mdat`.
+- MKV/WebM: reads at most the first **256 KiB** of EBML, checks the magic and
+  `DocType` (`webm` vs Matroska), walks bounded nested elements, and maps the
+  first video/audio TrackEntry `CodecID` values (VP8/VP9/AV1/H.264/HEVC,
+  Opus/Vorbis/AAC/FLAC/AC-3). Malformed or oversized structures stop without
+  panics or unbounded allocation.
+
+The result is one `VideoProbeData` frame:
+`status(1) container(1) flags(1) video_len(1) audio_len(1) reserved(1)
+reserved(2) moov_offset(8) moov_length(4) reserved(4)` followed by UTF-8 video
+and audio labels (each ≤64 bytes). Containers are 1 MP4, 2 MOV, 3 Matroska and
+4 WebM. Flags bit 0 marks a compatibility risk (for the built-in player only
+H.264 video with AAC/MP3 audio is treated as low risk; HEVC/VP9/AV1/VP8 or
+other/unknown labels set the risk bit) and bit 1 marks a separated trailing
+`moov`. A `moov` longer than 2 MiB yields `moov_length=0` (no warm-up range).
+Errors carry zero metadata and no strings. Identity is rechecked after probing;
+changes return `source_changed`.
+
+The app runs the probe asynchronously for a ready video viewer. A risk result
+publishes an early UI hint (`该视频编码可能无法在内置播放器播放，建议下载观看`)
+through a separate viewer signal so the existing player is not recreated. When
+`moov_offset/length` is present and `StreamRead` is negotiated, the app
+prefetches that exact raw byte range through the helper stream (digest
+verified) into a tiny bounded in-memory warm-up store (4 entries / 8 MiB,
+keyed by path + size + mtime). `helperRangeReader` serves covered `ReadAt`
+ranges directly from that store, avoiding repeated weak-network Range seeks
+for tail-`moov` MP4s. Probe/prefetch failure is ignored for playback or falls
+back to the main SFTP reader; a fatal helper error retires only the companion
+session.

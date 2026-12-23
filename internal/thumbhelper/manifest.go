@@ -223,6 +223,26 @@ type ListDirResult struct {
 	Entries []DirEntry
 }
 
+// VideoProbeRequest asks for lightweight container/codec metadata.
+type VideoProbeRequest struct {
+	Path        string
+	Size        uint64
+	ModTimeSecs int64
+}
+
+// VideoProbeResult describes compatibility risk and an optional moov byte
+// range suitable for local warm-up.
+type VideoProbeResult struct {
+	Status            Status
+	Container         uint8
+	CompatibilityRisk bool
+	MoovSeparate      bool
+	VideoCodec        string
+	AudioCodec        string
+	MoovOffset        uint64
+	MoovLength        uint32
+}
+
 func (e *StreamStatusError) Error() string {
 	if e == nil {
 		return "<nil>"
@@ -276,6 +296,11 @@ type StreamReader interface {
 // DirLister is the optional Phase 4 streaming directory-listing extension.
 type DirLister interface {
 	ListDir(ctx context.Context, path string) (ListDirResult, error)
+}
+
+// VideoProber is the optional Phase 4 media header probe extension.
+type VideoProber interface {
+	VideoProbe(ctx context.Context, req VideoProbeRequest) (VideoProbeResult, error)
 }
 
 // Provider starts helper sessions and reports the embedded build identity.
@@ -367,7 +392,7 @@ func (p *EmbeddedProvider) validateManifest() error {
 	for _, c := range m.Capabilities {
 		caps[c] = true
 	}
-	for _, want := range []string{"jpeg", "png", "cache", "cancel", "image_preview", "probe_read", "stream_read", "list_dir"} {
+	for _, want := range []string{"jpeg", "png", "cache", "cancel", "image_preview", "probe_read", "stream_read", "list_dir", "video_probe"} {
 		if !caps[want] {
 			return fmt.Errorf("embedded thumbnail manifest lacks capability %q", want)
 		}

@@ -67,7 +67,7 @@ pub const ALL_CAPABILITIES: u32 =
         | CAP_PROBE_READ
         | CAP_STREAM_READ
         | CAP_LIST_DIR
-        ;
+        | CAP_VIDEO_PROBE;
 
 pub const THUMB_FLAG_CACHE_HIT: u16 = 1 << 0;
 pub const PROBE_REQUEST_FLAG_ALLOW_COMPRESSION: u16 = 1 << 0;

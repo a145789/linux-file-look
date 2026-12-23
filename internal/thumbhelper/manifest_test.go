@@ -24,7 +24,7 @@ func TestEmbeddedManifestAndStaticBinaries(t *testing.T) {
 	if p.BuildID() != m.BuildID || p.Version() != m.Version {
 		t.Fatalf("provider identity = %q/%q, manifest = %q/%q", p.Version(), p.BuildID(), m.Version, m.BuildID)
 	}
-	if m.BuildID != "lfl-thumb-1.0.0-r5" || m.Version != "1.0.0" {
+	if m.BuildID != "lfl-thumb-1.0.0-r6" || m.Version != "1.0.0" {
 		t.Fatalf("unexpected embedded helper build: %+v", m)
 	}
 	for arch, machine := range map[string]uint16{"amd64": 62, "arm64": 183} {

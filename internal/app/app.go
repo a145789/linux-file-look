@@ -252,6 +252,7 @@ type thumbnailRuntime struct {
 	thumbNextView   uint64
 	thumbRunning    int
 	thumbRevision   uint64
+	videoWarmups    *videoWarmupStore
 }
 
 type dragRuntime struct {

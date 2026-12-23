@@ -30,13 +30,13 @@ func previewVideoView(c *previewController, m *app.PreviewModel) {
 			})
 			return
 		}
-		previewVideoPlayer(c, p)
+		previewVideoPlayer(c, p, c.v)
 	})
 }
 
 // previewVideoPlayer places the video on a dark rounded stage above a compact
 // media-control card that fits the viewer window.
-func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer) {
+func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer, v *app.Viewer) {
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8), s.Padding(12), s.Background(colPreviewBg),
 	).Children(func() {
@@ -65,6 +65,14 @@ func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer) {
 				mgo.Text("缓冲中…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 		})
+		if v != nil && v.VideoHint != nil {
+			mgo.Show(func() bool { return v.VideoHint.Get() != "" }, func() {
+				mgo.Text(func() string { return v.VideoHint.Get() }).Style(
+					s.Width(s.Fill), s.NoShrink(true), s.FontSize(12), s.LineHeight(1.45),
+					s.TextColor(s.Palette.Warning), s.TextAlign(s.Center),
+				)
+			})
+		}
 		previewVideoControls(c, p)
 	})
 }

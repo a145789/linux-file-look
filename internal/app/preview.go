@@ -68,19 +68,23 @@ func kindName(kind preview.Kind) string {
 // keyed by remote path so activating the same file again focuses the existing
 // window instead of opening a duplicate.
 type Viewer struct {
-	app      *App
-	ID       string
-	order    int
-	entry    remote.Entry
-	ordinary bool
-	kind     preview.Kind
-	Preview  *ui.Signal[*PreviewModel]
+	app       *App
+	ID        string
+	order     int
+	entry     remote.Entry
+	ordinary  bool
+	kind      preview.Kind
+	Preview   *ui.Signal[*PreviewModel]
+	VideoHint *ui.Signal[string]
 
 	req    uint64
 	cancel context.CancelFunc
 	gate   *previewGate
 	token  string
 	closed bool
+
+	videoProbeCancel context.CancelFunc
+	videoProbeSeq    uint64
 }
 
 // Entry returns the remote file this viewer shows. For a symlink target the
@@ -141,13 +145,14 @@ func (a *App) createViewer(entry remote.Entry, ordinary bool) *Viewer {
 func (a *App) createViewerWithKind(entry remote.Entry, ordinary bool, kind preview.Kind) *Viewer {
 	a.viewerSeq++
 	v := &Viewer{
-		app:      a,
-		ID:       a.makeID("viewer"),
-		order:    a.viewerSeq,
-		entry:    entry,
-		ordinary: ordinary,
-		kind:     kind,
-		Preview:  ui.NewSignal(idlePreview()),
+		app:       a,
+		ID:        a.makeID("viewer"),
+		order:     a.viewerSeq,
+		entry:     entry,
+		ordinary:  ordinary,
+		kind:      kind,
+		Preview:   ui.NewSignal(idlePreview()),
+		VideoHint: ui.NewSignal(""),
 	}
 	a.viewers[v.ID] = v
 	a.viewerByPath[entry.Path] = v
@@ -227,9 +232,16 @@ func (v *Viewer) Close() {
 		v.cancel()
 		v.cancel = nil
 	}
+	if v.videoProbeCancel != nil {
+		v.videoProbeCancel()
+		v.videoProbeCancel = nil
+	}
 	if v.token != "" {
 		a.stream.Revoke(v.token)
 		v.token = ""
+	}
+	if v.VideoHint != nil {
+		v.VideoHint.Set("")
 	}
 	delete(a.viewers, v.ID)
 	if a.viewerByPath[v.entry.Path] == v {
@@ -290,9 +302,16 @@ func (v *Viewer) reloadInternal(announce, refreshSize bool) {
 		v.cancel()
 		v.cancel = nil
 	}
+	if v.videoProbeCancel != nil {
+		v.videoProbeCancel()
+		v.videoProbeCancel = nil
+	}
 	if v.token != "" {
 		a.stream.Revoke(v.token)
 		v.token = ""
+	}
+	if v.VideoHint != nil {
+		v.VideoHint.Set("")
 	}
 	gen := a.gen
 	entry := v.entry
@@ -402,6 +421,10 @@ func (v *Viewer) reloadInternal(announce, refreshSize bool) {
 func (v *Viewer) startVideo(fs remote.FS) {
 	a := v.app
 	entry := v.entry
+	if v.videoProbeCancel != nil {
+		v.videoProbeCancel()
+		v.videoProbeCancel = nil
+	}
 	base := previewBase(entry, v.ordinary)
 	token, err := a.stream.Activate(a.videoStreamFS(fs, entry), entry.Path, entry.Size)
 	if err != nil {
@@ -421,6 +444,7 @@ func (v *Viewer) startVideo(fs remote.FS) {
 	m.VideoURL = token.URL
 	m.Token = token.ID
 	v.Preview.Set(&m)
+	v.startVideoProbe(fs)
 	a.logf("viewer video ready id=%s path=%q size=%d", v.ID, entry.Path, entry.Size)
 }
 

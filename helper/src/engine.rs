@@ -17,7 +17,7 @@ use crate::protocol::{
     decode_client_frame, encode_error_payload, write_frame, ClientMessage, Frame, FrameType, Hello,
     HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, ListDirDataInfo, ListDirRequest,
     ProbeDataInfo, ProbeReadRequest, Status, StreamDataInfo, StreamReadRequest, ThumbDataInfo,
-    ALL_CAPABILITIES,
+    VideoProbeDataInfo, VideoProbeRequest, ALL_CAPABILITIES,
     IMAGE_PREVIEW_DATA_HEADER_LEN, IMAGE_PREVIEW_TIMEOUT_MS, MAX_CREDIT, MAX_IMAGE_PREVIEW_SIDE,
     MAX_IMAGE_SOURCE_BYTES, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES, MIN_MAX_SIDE, PROBE_CODEC_LZ4,
     PROBE_CODEC_RAW, PROBE_DATA_HEADER_LEN, PROBE_MAX_BYTES, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION,
@@ -28,6 +28,7 @@ use crate::protocol::{
     THUMB_FLAG_CACHE_HIT,
 };
 use crate::source::{read_directory, DirEntryRecord};
+use crate::video_probe::probe_video;
 use sha2::{Digest, Sha256};
 use crate::source::{current_effective_uid, open_source, validate_path_bytes};
 use crate::{BUILD_ID, HELPER_VERSION};
@@ -90,6 +91,13 @@ struct ListDirJob {
     request: ListDirRequest,
     cancel: Arc<AtomicBool>,
     tx: mpsc::Sender<Event>,
+}
+
+struct VideoProbeJob {
+    rid: u32,
+    request: VideoProbeRequest,
+    cancel: Arc<AtomicBool>,
+    timeout_ms: u32,
 }
 
 struct ListOutFrame {
@@ -247,6 +255,11 @@ enum Event {
         rid: u32,
         cancel: Arc<AtomicBool>,
         status: Status,
+    },
+    VideoProbeDone {
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        outcome: Result<VideoProbeDataInfo, Status>,
     },
 }
 
@@ -973,6 +986,44 @@ fn list_dir_worker_loop(job: ListDirJob) {
     }
 }
 
+fn video_probe_worker_loop(job: VideoProbeJob, tx: mpsc::Sender<Event>) {
+    let outcome = process_video_probe_job(&job);
+    let _ = tx.send(Event::VideoProbeDone {
+        rid: job.rid,
+        cancel: job.cancel,
+        outcome,
+    });
+}
+
+fn process_video_probe_job(job: &VideoProbeJob) -> Result<VideoProbeDataInfo, Status> {
+    let deadline = Instant::now().checked_add(Duration::from_millis(u64::from(job.timeout_ms)));
+    let mut check = || -> Result<(), Status> {
+        if job.cancel.load(Ordering::SeqCst) {
+            return Err(Status::Canceled);
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Status::Timeout);
+        }
+        Ok(())
+    };
+    check()?;
+    let Some(path) = validate_path_bytes(&job.request.path_bytes) else {
+        return Err(Status::InvalidRequest);
+    };
+    let mut opened = open_source(
+        path,
+        job.request.source_size,
+        job.request.source_mtime_secs,
+    )?;
+    let file_size = opened.size();
+    let info = probe_video(&mut opened, file_size, &mut check)?;
+    check()?;
+    if !opened.is_unchanged() {
+        return Err(Status::SourceChanged);
+    }
+    Ok(info)
+}
+
 fn process_job(job: &Job) -> Outcome {
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(job.hello.request_timeout_ms as u64));
@@ -1116,6 +1167,7 @@ enum PreparedHeader {
     Thumb(ThumbDataInfo),
     Image(ImagePreviewDataInfo),
     Probe(ProbeDataInfo),
+    Video(VideoProbeDataInfo),
 }
 
 impl PreparedHeader {
@@ -1124,6 +1176,7 @@ impl PreparedHeader {
             Self::Thumb(info) => info.status,
             Self::Image(info) => info.status,
             Self::Probe(info) => info.status,
+            Self::Video(info) => info.status,
         }
     }
 
@@ -1132,6 +1185,7 @@ impl PreparedHeader {
             Self::Thumb(_) => THUMB_DATA_HEADER_LEN,
             Self::Image(_) => IMAGE_PREVIEW_DATA_HEADER_LEN,
             Self::Probe(_) => PROBE_DATA_HEADER_LEN,
+            Self::Video(info) => info.encode().len(),
         }
     }
 
@@ -1140,6 +1194,7 @@ impl PreparedHeader {
             Self::Thumb(_) => FrameType::ThumbData,
             Self::Image(_) => FrameType::ImagePreviewData,
             Self::Probe(_) => FrameType::ProbeReadData,
+            Self::Video(_) => FrameType::VideoProbeData,
         }
     }
 }
@@ -1253,6 +1308,27 @@ impl PreparedResult {
             next_seq: 0,
         }
     }
+
+    fn video(info: VideoProbeDataInfo) -> Self {
+        Self {
+            header: PreparedHeader::Video(info),
+            data: Vec::new(),
+            offset: 0,
+            next_seq: 0,
+        }
+    }
+
+    fn video_error(status: Status) -> Self {
+        Self::video(VideoProbeDataInfo {
+            status,
+            container: 0,
+            flags: 0,
+            video_codec: String::new(),
+            audio_codec: String::new(),
+            moov_offset: 0,
+            moov_length: 0,
+        })
+    }
 }
 
 struct Connection<W: Write> {
@@ -1274,6 +1350,7 @@ struct Connection<W: Write> {
     lists: HashMap<u32, u32>,
     list_outputs: VecDeque<ListOutFrame>,
     list_handles: Vec<JoinHandle<()>>,
+    video_handles: Vec<JoinHandle<()>>,
 }
 
 impl<W: Write> Connection<W> {
@@ -1305,6 +1382,7 @@ impl<W: Write> Connection<W> {
             lists: HashMap::new(),
             list_outputs: VecDeque::new(),
             list_handles: Vec::new(),
+            video_handles: Vec::new(),
         })
     }
 
@@ -1383,6 +1461,7 @@ impl<W: Write> Connection<W> {
                     info.offset = prep.offset as u32;
                     info.encode().to_vec()
                 }
+                PreparedHeader::Video(info) => info.encode(),
             };
             let mut payload = Vec::with_capacity(payload_len);
             payload.extend_from_slice(&header_bytes);
@@ -1483,6 +1562,20 @@ impl<W: Write> Connection<W> {
             },
         );
         self.prepared.insert(rid, PreparedResult::probe_error(status));
+        self.ready_order.push((rid, 0));
+        self.flush_outputs()
+    }
+
+    fn enqueue_video_error(&mut self, rid: u32, status: Status) -> Result<(), String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active.insert(
+            rid,
+            ActiveRequest {
+                cancel,
+                phase: Phase::Sending,
+            },
+        );
+        self.prepared.insert(rid, PreparedResult::video_error(status));
         self.ready_order.push((rid, 0));
         self.flush_outputs()
     }
@@ -1815,8 +1908,48 @@ impl<W: Write> Connection<W> {
                 self.send_frame(FrameType::Pong, 0, 0, &nonce)?;
                 Ok(false)
             }
-            ClientMessage::VideoProbeRequest(_) => {
-                Err("VideoProbeRequest is not enabled in this helper build".into())
+            ClientMessage::VideoProbeRequest(request) => {
+                let Some(hello) = self.hello.as_ref().map(Arc::clone) else {
+                    return Err("missing handshake".into());
+                };
+                if self.active.contains_key(&rid) {
+                    return Err(format!("duplicate active request id {rid}"));
+                }
+                if self.active.len() >= MAX_ACTIVE_REQUESTS {
+                    return Err(format!(
+                        "too many active requests (> {MAX_ACTIVE_REQUESTS})"
+                    ));
+                }
+                if validate_path_bytes(&request.path_bytes).is_none() {
+                    self.enqueue_video_error(rid, Status::InvalidRequest)?;
+                    return Ok(false);
+                }
+                self.prune_video_handles();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let job = VideoProbeJob {
+                    rid,
+                    request,
+                    cancel: Arc::clone(&cancel),
+                    timeout_ms: hello.request_timeout_ms.max(5000),
+                };
+                let tx = self.tx.clone();
+                match thread::Builder::new()
+                    .name(format!("lfl-video-{rid}"))
+                    .spawn(move || video_probe_worker_loop(job, tx))
+                {
+                    Ok(handle) => {
+                        self.active.insert(
+                            rid,
+                            ActiveRequest {
+                                cancel,
+                                phase: Phase::Pending,
+                            },
+                        );
+                        self.video_handles.push(handle);
+                    }
+                    Err(_) => self.enqueue_video_error(rid, Status::Busy)?,
+                }
+                Ok(false)
             }
             ClientMessage::Shutdown => Ok(true),
         }
@@ -1844,6 +1977,18 @@ impl<W: Write> Connection<W> {
             }
         }
         self.list_handles = still_running;
+    }
+
+    fn prune_video_handles(&mut self) {
+        let mut still_running = Vec::new();
+        for handle in self.video_handles.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                still_running.push(handle);
+            }
+        }
+        self.video_handles = still_running;
     }
 
     fn list_cancelled(&self, rid: u32, cancel: &Arc<AtomicBool>) -> bool {
@@ -1924,6 +2069,34 @@ impl<W: Write> Connection<W> {
             payload: info.encode().to_vec(),
             final_frame: true,
         });
+        self.flush_outputs()
+    }
+
+    fn on_video_probe_done(
+        &mut self,
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        outcome: Result<VideoProbeDataInfo, Status>,
+    ) -> Result<(), String> {
+        let Some(state) = self.active.get(&rid) else {
+            return Ok(());
+        };
+        if state.cancel.load(Ordering::SeqCst)
+            || cancel.load(Ordering::SeqCst)
+            || matches!(outcome, Err(Status::Canceled))
+        {
+            self.active.remove(&rid);
+            return Ok(());
+        }
+        let prepared = match outcome {
+            Ok(info) => PreparedResult::video(info),
+            Err(status) => PreparedResult::video_error(status),
+        };
+        if let Some(state) = self.active.get_mut(&rid) {
+            state.phase = Phase::Sending;
+        }
+        self.prepared.insert(rid, prepared);
+        self.ready_order.push((rid, 0));
         self.flush_outputs()
     }
 
@@ -2071,6 +2244,27 @@ impl<W: Write> Connection<W> {
         }
         let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
         let mut pending = self.list_handles;
+        loop {
+            let mut still_running = Vec::new();
+            for handle in pending {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    still_running.push(handle);
+                }
+            }
+            if still_running.is_empty() {
+                break;
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                drop(still_running);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+            pending = still_running;
+        }
+        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
+        let mut pending = self.video_handles;
         loop {
             let mut still_running = Vec::new();
             for handle in pending {
@@ -2253,6 +2447,17 @@ pub fn run<R: Read + Send + 'static, W: Write>(
                 status,
             } => {
                 if let Err(message) = conn.on_list_error(rid, cancel, status) {
+                    diag!("lfl-thumb-helper: fatal: {message}");
+                    exit_code = 3;
+                    break;
+                }
+            }
+            Event::VideoProbeDone {
+                rid,
+                cancel,
+                outcome,
+            } => {
+                if let Err(message) = conn.on_video_probe_done(rid, cancel, outcome) {
                     diag!("lfl-thumb-helper: fatal: {message}");
                     exit_code = 3;
                     break;

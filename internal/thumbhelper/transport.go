@@ -290,6 +290,11 @@ func (s *embeddedSession) ListDir(ctx context.Context, path string) (ListDirResu
 	return s.stdio.ListDir(ctx, path)
 }
 
+// VideoProbe implements VideoProber.
+func (s *embeddedSession) VideoProbe(ctx context.Context, req VideoProbeRequest) (VideoProbeResult, error) {
+	return s.stdio.VideoProbe(ctx, req)
+}
+
 func (s *embeddedSession) CacheStats(ctx context.Context) (CacheStats, error) {
 	return s.stdio.CacheStats(ctx)
 }

@@ -81,6 +81,8 @@ type helperStreamFS struct {
 	entry   remote.Entry
 	onFatal func(epoch uint64, err error)
 	fatal   sync.Once
+	warmups *videoWarmupStore
+	key     videoWarmupKey
 }
 
 func (h *helperStreamFS) reportFatal(err error) {
@@ -117,6 +119,7 @@ func (a *App) videoStreamFS(fs remote.FS, entry remote.Entry) remote.FS {
 	}
 	return &helperStreamFS{
 		base: fs, sess: sess, epoch: epoch, entry: entry,
+		warmups: a.videoWarmups, key: videoWarmupKeyFor(entry),
 		onFatal: func(epoch uint64, err error) {
 			a.dispatch(func() {
 				if a.closed || epoch != a.thumbEpoch {
@@ -179,6 +182,10 @@ func (r *helperRangeReader) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
+	}
+	if data, ok := r.owner.warmups.get(r.owner.key, uint64(off), len(p)); ok {
+		copy(p, data)
+		return len(p), nil
 	}
 	provider, ok := r.owner.sess.(thumbhelper.StreamReader)
 	if !ok {

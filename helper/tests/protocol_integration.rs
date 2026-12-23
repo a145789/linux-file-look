@@ -9,14 +9,17 @@ use image::{ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
 use lfl_thumb_helper::protocol::{
     encode_frame, encode_hello, encode_image_preview_request, encode_probe_read_request,
     encode_list_dir_request, encode_stream_read_request, encode_thumb_request,
+    encode_video_probe_request,
     parse_cache_cleared, parse_cache_stats, parse_hello_ack, parse_image_preview_data,
-    parse_list_dir_data, parse_probe_data, parse_stream_data, parse_thumb_data, read_frame,
-    Frame, FrameType, Hello, HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, ListDirDataInfo,
+    parse_list_dir_data, parse_probe_data, parse_stream_data, parse_thumb_data,
+    parse_video_probe_data, read_frame,
+    Frame, FrameType, Hello, HelloAck, ImagePreviewDataInfo, ImagePreviewRequest,
     ProbeDataInfo, ProbeReadRequest, Status,
     StreamReadRequest, ThumbDataInfo, ThumbFormat, ALL_CAPABILITIES, MAX_CREDIT, PROBE_CODEC_LZ4,
     PROBE_CODEC_RAW, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, PROBE_RESULT_BINARY,
     PROBE_RESULT_COMPRESSED, PROBE_RESULT_TRUNCATED, STREAM_FLAG_EOF, STREAM_MAX_CREDIT,
     STREAM_REQUEST_FLAG_ADAPTIVE, STREAM_REQUEST_FLAG_READ_TO_EOF, THUMB_FLAG_CACHE_HIT,
+    VIDEO_FLAG_MOOV_SEPARATE, VIDEO_FLAG_RISK,
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -483,11 +486,11 @@ fn handshake_ping_cache_query_shutdown_and_binary_digest() {
     let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
     assert_eq!(ack.protocol, 1);
     assert_eq!(ack.capabilities, ALL_CAPABILITIES);
-    assert_eq!(ack.capabilities, 0b1111_1111);
+    assert_eq!(ack.capabilities, 0b1_1111_1111);
     assert_ne!(ack.uid, 0);
     assert!(ack.cache_enabled && ack.cache_safe);
     assert_eq!(ack.version, "1.0.0");
-    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r5");
+    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r6");
     let exe_digest = sha256(&std::fs::read(BIN).unwrap());
     assert_eq!(ack.binary_sha256, exe_digest);
 
@@ -831,6 +834,60 @@ fn list_dir_streams_batches_and_cancel_stops_without_tail() {
         Ok(None) => {}
         Err(err) => panic!("stdout protocol error after cancel: {err}"),
     }
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+fn mp4_box(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+    out.extend_from_slice(typ);
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn video_probe_reports_tail_moov_risk_and_stale_source() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let path = temp.path().join("clip.mp4");
+    let ftyp = mp4_box(b"ftyp", b"isom\0\0\x02\0isom");
+    let mdat = mp4_box(b"mdat", &vec![0u8; 64]);
+    let moov = mp4_box(b"moov", &[]);
+    let bytes = [ftyp.clone(), mdat.clone(), moov.clone()].concat();
+    let moov_offset = (ftyp.len() + mdat.len()) as u64;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut helper = Helper::spawn(&cache);
+    helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 16 * 1024 * 1024));
+    helper.grant_credit(MAX_CREDIT);
+    let posix = posix_path(&path);
+    let payload = encode_video_probe_request(&lfl_thumb_helper::protocol::VideoProbeRequest {
+        source_size: bytes.len() as u64,
+        source_mtime_secs: mtime_secs(&path),
+        path_bytes: posix.clone().into_bytes(),
+    });
+    helper.send_frame(FrameType::VideoProbeRequest, 91, 0, &payload);
+    let frame = helper.expect_frame(WAIT);
+    assert_eq!(frame.typ, FrameType::VideoProbeData);
+    assert_eq!((frame.request_id, frame.seq), (91, 0));
+    let info = parse_video_probe_data(&frame.payload).unwrap();
+    assert_eq!(info.status, Status::Ok);
+    assert_eq!(info.container, lfl_thumb_helper::protocol::VIDEO_CONTAINER_MP4);
+    assert_ne!(info.flags & VIDEO_FLAG_RISK, 0);
+    assert_ne!(info.flags & VIDEO_FLAG_MOOV_SEPARATE, 0);
+    assert_eq!(info.moov_offset, moov_offset);
+    assert_eq!(u64::from(info.moov_length), moov.len() as u64);
+
+    let stale = encode_video_probe_request(&lfl_thumb_helper::protocol::VideoProbeRequest {
+        source_size: bytes.len() as u64,
+        source_mtime_secs: mtime_secs(&path) + 1,
+        path_bytes: posix.into_bytes(),
+    });
+    helper.send_frame(FrameType::VideoProbeRequest, 92, 0, &stale);
+    let frame = helper.expect_frame(WAIT);
+    let info = parse_video_probe_data(&frame.payload).unwrap();
+    assert_eq!(info.status, Status::SourceChanged);
     helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
     assert!(helper.wait_exit().success());
 }

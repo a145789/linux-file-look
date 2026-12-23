@@ -66,6 +66,8 @@ const (
 	FrameStreamData       FrameType = 21
 	FrameListDirReq       FrameType = 22
 	FrameListDirData      FrameType = 23
+	FrameVideoProbeReq    FrameType = 24
+	FrameVideoProbeData   FrameType = 25
 )
 
 func (t FrameType) String() string {
@@ -116,6 +118,10 @@ func (t FrameType) String() string {
 		return "list_dir_request"
 	case FrameListDirData:
 		return "list_dir_data"
+	case FrameVideoProbeReq:
+		return "video_probe_request"
+	case FrameVideoProbeData:
+		return "video_probe_data"
 	default:
 		return fmt.Sprintf("type(%d)", uint8(t))
 	}
@@ -233,6 +239,7 @@ const (
 	CapProbeRead    uint32 = 1 << 5
 	CapStreamRead   uint32 = 1 << 6
 	CapListDir      uint32 = 1 << 7
+	CapVideoProbe   uint32 = 1 << 8
 
 	RequiredCapabilities = CapJPEG | CapPNG | CapCache | CapCancel
 )
@@ -266,6 +273,14 @@ const (
 	DirKindSymlink         = 2
 	DirKindOther           = 3
 	ListDirMaxBatchEntries = 512
+
+	VideoFlagRisk               = 1 << 0
+	VideoFlagMoovSeparate       = 1 << 1
+	VideoContainerMP4     uint8 = 1
+	VideoContainerMOV     uint8 = 2
+	VideoContainerMKV     uint8 = 3
+	VideoContainerWebM    uint8 = 4
+	VideoMoovMaxPrefetch        = 2 << 20
 )
 
 // Status is a per-request thumbnail result status.
@@ -1057,6 +1072,103 @@ func DecodeListDirData(b []byte) (ListDirDataPayload, error) {
 		return p, protoErr("list_dir_data entry_count mismatch")
 	}
 	p.Entries = entries
+	return p, nil
+}
+
+func EncodeVideoProbeRequest(path string, size uint64, mtimeSecs int64) []byte {
+	b := make([]byte, 24+len(path))
+	binary.LittleEndian.PutUint64(b[4:12], size)
+	binary.LittleEndian.PutUint64(b[12:20], uint64(mtimeSecs))
+	binary.LittleEndian.PutUint32(b[20:24], uint32(len(path)))
+	copy(b[24:], path)
+	return b
+}
+
+func DecodeVideoProbeRequest(b []byte) (path string, size uint64, mtimeSecs int64, err error) {
+	if len(b) < 24 {
+		return "", 0, 0, protoErr("video_probe_request payload too short: %d", len(b))
+	}
+	if binary.LittleEndian.Uint16(b[0:2]) != 0 || binary.LittleEndian.Uint16(b[2:4]) != 0 {
+		return "", 0, 0, protoErr("video_probe_request flags/reserved must be zero")
+	}
+	size = binary.LittleEndian.Uint64(b[4:12])
+	mtimeSecs = int64(binary.LittleEndian.Uint64(b[12:20]))
+	n := binary.LittleEndian.Uint32(b[20:24])
+	if uint64(n) != uint64(len(b)-24) {
+		return "", 0, 0, protoErr("video_probe_request path length mismatch")
+	}
+	path = string(b[24:])
+	if !ValidCanonicalPath(path) {
+		return "", 0, 0, protoErr("video_probe_request path is not canonical absolute POSIX")
+	}
+	return path, size, mtimeSecs, nil
+}
+
+// VideoProbeDataPayload is the single metadata response for a video header
+// probe. MoovOffset/Length identify an optional locally prefetchable range.
+type VideoProbeDataPayload struct {
+	Status     Status
+	Container  uint8
+	Flags      uint8
+	VideoCodec string
+	AudioCodec string
+	MoovOffset uint64
+	MoovLength uint32
+}
+
+func EncodeVideoProbeData(p VideoProbeDataPayload) []byte {
+	b := make([]byte, 24+len(p.VideoCodec)+len(p.AudioCodec))
+	b[0] = byte(p.Status)
+	b[1] = p.Container
+	b[2] = p.Flags
+	b[3] = byte(len(p.VideoCodec))
+	b[4] = byte(len(p.AudioCodec))
+	binary.LittleEndian.PutUint64(b[8:16], p.MoovOffset)
+	binary.LittleEndian.PutUint32(b[16:20], p.MoovLength)
+	copy(b[24:], p.VideoCodec)
+	copy(b[24+len(p.VideoCodec):], p.AudioCodec)
+	return b
+}
+
+func DecodeVideoProbeData(b []byte) (VideoProbeDataPayload, error) {
+	var p VideoProbeDataPayload
+	if len(b) < 24 {
+		return p, protoErr("video_probe_data payload too short: %d", len(b))
+	}
+	p.Status = Status(b[0])
+	p.Container = b[1]
+	p.Flags = b[2]
+	vl, al := int(b[3]), int(b[4])
+	if p.Status > StatusBusy {
+		return p, protoErr("video_probe_data status %d invalid", p.Status)
+	}
+	if b[5] != 0 || binary.LittleEndian.Uint16(b[6:8]) != 0 || binary.LittleEndian.Uint32(b[20:24]) != 0 {
+		return p, protoErr("video_probe_data reserved fields are non-zero")
+	}
+	p.MoovOffset = binary.LittleEndian.Uint64(b[8:16])
+	p.MoovLength = binary.LittleEndian.Uint32(b[16:20])
+	if p.Status != StatusOK {
+		if p.Container != 0 || p.Flags != 0 || vl != 0 || al != 0 || p.MoovOffset != 0 ||
+			p.MoovLength != 0 || len(b) != 24 {
+			return p, protoErr("video_probe_data error frame carries metadata")
+		}
+		return p, nil
+	}
+	if p.Container < VideoContainerMP4 || p.Container > VideoContainerWebM ||
+		p.Flags&^(VideoFlagRisk|VideoFlagMoovSeparate) != 0 {
+		return p, protoErr("video_probe_data container/flags invalid")
+	}
+	if vl > 64 || al > 64 || len(b) != 24+vl+al {
+		return p, protoErr("video_probe_data codec string lengths invalid")
+	}
+	if p.MoovLength > VideoMoovMaxPrefetch {
+		return p, protoErr("video_probe_data moov length exceeds prefetch ceiling")
+	}
+	p.VideoCodec = string(b[24 : 24+vl])
+	p.AudioCodec = string(b[24+vl:])
+	if strings.IndexByte(p.VideoCodec, 0) >= 0 || strings.IndexByte(p.AudioCodec, 0) >= 0 {
+		return p, protoErr("video_probe_data codec contains NUL")
+	}
 	return p, nil
 }
 

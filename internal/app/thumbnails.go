@@ -143,6 +143,9 @@ func (a *App) initThumbnails() {
 	a.thumbJobs = make(map[thumbCacheKey]*thumbJob)
 	a.thumbCache = make(map[thumbCacheKey]*thumbCached)
 	a.thumbFailed = make(map[thumbCacheKey]uint64)
+	if a.videoWarmups == nil {
+		a.videoWarmups = newVideoWarmupStore(4, 8<<20)
+	}
 	if a.thumbSettings == (thumbhelper.Settings{}) {
 		a.thumbSettings = thumbhelper.DefaultSettings()
 	}
