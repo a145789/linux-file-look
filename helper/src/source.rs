@@ -235,11 +235,11 @@ fn identity_from_stat(st: &libc::stat) -> SourceIdentity {
         let total = i128::from(sec) * 1_000_000_000i128 + i128::from(nsec);
         total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
-    let mtime_ns = timespec_to_ns(st.st_mtime as i64, st.st_mtime_nsec as i64);
-    let ctime_ns = timespec_to_ns(st.st_ctime as i64, st.st_ctime_nsec as i64);
+    let mtime_ns = timespec_to_ns(st.st_mtime, st.st_mtime_nsec);
+    let ctime_ns = timespec_to_ns(st.st_ctime, st.st_ctime_nsec);
     SourceIdentity {
-        dev: st.st_dev as u64,
-        ino: st.st_ino as u64,
+        dev: st.st_dev,
+        ino: st.st_ino,
         size: st.st_size.max(0) as u64,
         mtime_ns,
         ctime_ns,
@@ -400,11 +400,8 @@ pub fn open_source(
         use std::os::fd::FromRawFd;
         let cpath = std::ffi::CString::new(path.as_bytes()).map_err(|_| Status::InvalidRequest)?;
         let path_ident = lstat_path(&cpath)?;
-        let flags = libc::O_RDONLY
-            | libc::O_NOFOLLOW
-            | libc::O_CLOEXEC
-            | libc::O_NONBLOCK
-            | libc::O_NOCTTY;
+        let flags =
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
         let fd = loop {
             // SAFETY: cpath is a valid NUL-terminated string for the duration of
             // the call. Opening does not write to the filesystem.
@@ -600,9 +597,9 @@ pub fn read_directory(
                 name: name.to_owned(),
                 kind,
                 size: st.st_size.max(0) as u64,
-                mtime_secs: st.st_mtime as i64,
+                mtime_secs: st.st_mtime,
                 mtime_nsec: st.st_mtime_nsec.max(0) as u32,
-                mode: (st.st_mode & 0o7777) as u32,
+                mode: st.st_mode & 0o7777,
             });
             if batch.len() >= DIR_BATCH_SIZE {
                 check()?;
@@ -660,7 +657,10 @@ pub fn read_directory(
                         if delta.subsec_nanos() == 0 {
                             (-(delta.as_secs() as i64), 0)
                         } else {
-                            (-(delta.as_secs() as i64) - 1, 1_000_000_000 - delta.subsec_nanos())
+                            (
+                                -(delta.as_secs() as i64) - 1,
+                                1_000_000_000 - delta.subsec_nanos(),
+                            )
                         }
                     }
                 },
@@ -672,7 +672,11 @@ pub fn read_directory(
                 info.permissions().mode() & 0o7777
             };
             #[cfg(not(unix))]
-            let mode = if info.permissions().readonly() { 0o444 } else { 0o644 };
+            let mode = if info.permissions().readonly() {
+                0o444
+            } else {
+                0o644
+            };
             batch.push(DirEntryRecord {
                 name,
                 kind,
@@ -809,6 +813,7 @@ mod tests {
         let contents = vec![0x5Au8; 9000];
         std::fs::write(&path, &contents).unwrap();
         let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        let original_perms = perms.clone();
         perms.set_readonly(true);
         std::fs::set_permissions(&path, perms).unwrap();
         let before_mtime = mtime_secs(&path);
@@ -823,17 +828,7 @@ mod tests {
             contents.len() as u64
         );
         drop(source);
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            perms.set_mode(0o600);
-        }
-        #[cfg(not(unix))]
-        {
-            perms.set_readonly(false);
-        }
-        std::fs::set_permissions(&path, perms).unwrap();
+        std::fs::set_permissions(&path, original_perms).unwrap();
     }
 
     #[test]

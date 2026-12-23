@@ -139,12 +139,7 @@ impl Backend {
         })
     }
 
-    pub fn write_atomic(
-        &self,
-        name: &str,
-        bytes: &[u8],
-        mtime: SystemTime,
-    ) -> std::io::Result<()> {
+    pub fn write_atomic(&self, name: &str, bytes: &[u8], mtime: SystemTime) -> std::io::Result<()> {
         let pid = std::process::id();
         for _ in 0..8 {
             let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);

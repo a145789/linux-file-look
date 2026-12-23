@@ -17,21 +17,20 @@ use crate::protocol::{
     decode_client_frame, encode_error_payload, write_frame, ClientMessage, Frame, FrameType, Hello,
     HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, ListDirDataInfo, ListDirRequest,
     ProbeDataInfo, ProbeReadRequest, Status, StreamDataInfo, StreamReadRequest, ThumbDataInfo,
-    VideoProbeDataInfo, VideoProbeRequest, ALL_CAPABILITIES,
-    IMAGE_PREVIEW_DATA_HEADER_LEN, IMAGE_PREVIEW_TIMEOUT_MS, MAX_CREDIT, MAX_IMAGE_PREVIEW_SIDE,
-    MAX_IMAGE_SOURCE_BYTES, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES, MIN_MAX_SIDE, PROBE_CODEC_LZ4,
-    PROBE_CODEC_RAW, PROBE_DATA_HEADER_LEN, PROBE_MAX_BYTES, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION,
-    LIST_DIR_DATA_HEADER_LEN, LIST_DIR_FLAG_FINAL, PROBE_RESULT_BINARY,
-    PROBE_RESULT_COMPRESSED, PROBE_RESULT_TRUNCATED, PROBE_SNIFF_BYTES, STREAM_DATA_HEADER_LEN,
-    STREAM_MAX_CREDIT, STREAM_RAW_CHUNK_BYTES,
-    STREAM_REQUEST_FLAG_ADAPTIVE, STREAM_REQUEST_FLAG_READ_TO_EOF, THUMB_DATA_HEADER_LEN,
-    THUMB_FLAG_CACHE_HIT,
+    VideoProbeDataInfo, VideoProbeRequest, ALL_CAPABILITIES, IMAGE_PREVIEW_DATA_HEADER_LEN,
+    IMAGE_PREVIEW_TIMEOUT_MS, LIST_DIR_DATA_HEADER_LEN, LIST_DIR_FLAG_FINAL, MAX_CREDIT,
+    MAX_IMAGE_PREVIEW_SIDE, MAX_IMAGE_SOURCE_BYTES, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES, MIN_MAX_SIDE,
+    PROBE_CODEC_LZ4, PROBE_CODEC_RAW, PROBE_DATA_HEADER_LEN, PROBE_MAX_BYTES,
+    PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, PROBE_RESULT_BINARY, PROBE_RESULT_COMPRESSED,
+    PROBE_RESULT_TRUNCATED, PROBE_SNIFF_BYTES, STREAM_DATA_HEADER_LEN, STREAM_MAX_CREDIT,
+    STREAM_RAW_CHUNK_BYTES, STREAM_REQUEST_FLAG_ADAPTIVE, STREAM_REQUEST_FLAG_READ_TO_EOF,
+    THUMB_DATA_HEADER_LEN, THUMB_FLAG_CACHE_HIT,
 };
+use crate::source::{current_effective_uid, open_source, validate_path_bytes};
 use crate::source::{read_directory, DirEntryRecord};
 use crate::video_probe::probe_video;
-use sha2::{Digest, Sha256};
-use crate::source::{current_effective_uid, open_source, validate_path_bytes};
 use crate::{BUILD_ID, HELPER_VERSION};
+use sha2::{Digest, Sha256};
 
 const WORKER_COUNT: usize = 2;
 const MAX_QUEUE: usize = 16;
@@ -559,12 +558,7 @@ fn process_preview_job(job: &PreviewJob) -> PreviewOutcome {
     if !opened.is_unchanged() {
         return PreviewOutcome::Error(Status::SourceChanged);
     }
-    let result = process_preview_image(
-        &data,
-        job.request.max_side,
-        job.jpeg_quality,
-        &mut check,
-    );
+    let result = process_preview_image(&data, job.request.max_side, job.jpeg_quality, &mut check);
     drop(data);
     let image = match result {
         Ok(image) => image,
@@ -713,11 +707,7 @@ fn process_probe_job(job: &ProbeJob) -> Result<ProbeOutcome, Status> {
     let Some(path) = validate_path_bytes(&job.request.path_bytes) else {
         return Err(Status::InvalidRequest);
     };
-    let mut opened = open_source(
-        path,
-        job.request.source_size,
-        job.request.source_mtime_secs,
-    )?;
+    let mut opened = open_source(path, job.request.source_size, job.request.source_mtime_secs)?;
     let file_size = opened.size();
     let sniff_len = usize::try_from(file_size.min(PROBE_SNIFF_BYTES as u64)).unwrap_or(0);
     let mut raw = opened.read_prefix_exact(sniff_len, &mut check)?;
@@ -840,17 +830,10 @@ fn stream_copy(job: &StreamJob) -> Result<(), Status> {
     let Some(path) = validate_path_bytes(&job.request.path_bytes) else {
         return Err(Status::InvalidRequest);
     };
-    if job.request.flags
-        & !(STREAM_REQUEST_FLAG_ADAPTIVE | STREAM_REQUEST_FLAG_READ_TO_EOF)
-        != 0
-    {
+    if job.request.flags & !(STREAM_REQUEST_FLAG_ADAPTIVE | STREAM_REQUEST_FLAG_READ_TO_EOF) != 0 {
         return Err(Status::InvalidRequest);
     }
-    let mut opened = open_source(
-        path,
-        job.request.source_size,
-        job.request.source_mtime_secs,
-    )?;
+    let mut opened = open_source(path, job.request.source_size, job.request.source_mtime_secs)?;
     let file_size = opened.size();
     let read_to_eof = job.request.flags & STREAM_REQUEST_FLAG_READ_TO_EOF != 0;
     let mut cursor = job.request.offset;
@@ -1010,11 +993,7 @@ fn process_video_probe_job(job: &VideoProbeJob) -> Result<VideoProbeDataInfo, St
     let Some(path) = validate_path_bytes(&job.request.path_bytes) else {
         return Err(Status::InvalidRequest);
     };
-    let mut opened = open_source(
-        path,
-        job.request.source_size,
-        job.request.source_mtime_secs,
-    )?;
+    let mut opened = open_source(path, job.request.source_size, job.request.source_mtime_secs)?;
     let file_size = opened.size();
     let info = probe_video(&mut opened, file_size, &mut check)?;
     check()?;
@@ -1025,8 +1004,8 @@ fn process_video_probe_job(job: &VideoProbeJob) -> Result<VideoProbeDataInfo, St
 }
 
 fn process_job(job: &Job) -> Outcome {
-    let deadline = Instant::now()
-        .checked_add(Duration::from_millis(job.hello.request_timeout_ms as u64));
+    let deadline =
+        Instant::now().checked_add(Duration::from_millis(job.hello.request_timeout_ms as u64));
     let mut check = || -> Result<(), Status> {
         if job.cancel.load(Ordering::SeqCst) {
             return Err(Status::Canceled);
@@ -1407,16 +1386,13 @@ impl<W: Write> Connection<W> {
     }
 
     fn flush_outputs(&mut self) -> Result<(), String> {
-        loop {
-            let Some(index) = self
-                .ready_order
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (_, priority))| *priority)
-                .map(|(index, _)| index)
-            else {
-                break;
-            };
+        while let Some(index) = self
+            .ready_order
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, priority))| *priority)
+            .map(|(index, _)| index)
+        {
             let (rid, _) = self.ready_order[index];
             let Some(prep) = self.prepared.get(&rid) else {
                 self.ready_order.remove(index);
@@ -1428,8 +1404,7 @@ impl<W: Write> Connection<W> {
             let status = prep.header.status();
             let max_chunk = MAX_PAYLOAD_BYTES - header_len;
             let chunk_len = if status == Status::Ok {
-                let credit_chunk = (self.outstanding_credit as usize)
-                    .saturating_sub(header_len);
+                let credit_chunk = (self.outstanding_credit as usize).saturating_sub(header_len);
                 remaining.min(max_chunk).min(credit_chunk)
             } else {
                 0
@@ -1561,7 +1536,8 @@ impl<W: Write> Connection<W> {
                 phase: Phase::Sending,
             },
         );
-        self.prepared.insert(rid, PreparedResult::probe_error(status));
+        self.prepared
+            .insert(rid, PreparedResult::probe_error(status));
         self.ready_order.push((rid, 0));
         self.flush_outputs()
     }
@@ -1575,7 +1551,8 @@ impl<W: Write> Connection<W> {
                 phase: Phase::Sending,
             },
         );
-        self.prepared.insert(rid, PreparedResult::video_error(status));
+        self.prepared
+            .insert(rid, PreparedResult::video_error(status));
         self.ready_order.push((rid, 0));
         self.flush_outputs()
     }
@@ -1688,7 +1665,8 @@ impl<W: Write> Connection<W> {
                     ));
                 }
                 let valid_path = validate_path_bytes(&request.path_bytes).is_some();
-                if !valid_path || request.max_side == 0 || request.max_side > MAX_IMAGE_PREVIEW_SIDE {
+                if !valid_path || request.max_side == 0 || request.max_side > MAX_IMAGE_PREVIEW_SIDE
+                {
                     self.enqueue_preview_error(rid, Status::InvalidRequest)?;
                     return Ok(false);
                 }
@@ -2296,45 +2274,41 @@ pub fn run<R: Read + Send + 'static, W: Write>(
 ) -> i32 {
     let (tx, rx) = mpsc::channel::<Event>();
     let reader_tx = tx.clone();
-    let _reader_handle = match thread::Builder::new()
-        .name("lfl-thumb-stdin".into())
-        .spawn(move || loop {
-            match crate::protocol::read_frame(&mut reader) {
-                Ok(Some(frame)) => {
-                    if reader_tx.send(Event::Frame(frame)).is_err() {
+    let _reader_handle =
+        match thread::Builder::new()
+            .name("lfl-thumb-stdin".into())
+            .spawn(move || loop {
+                match crate::protocol::read_frame(&mut reader) {
+                    Ok(Some(frame)) => {
+                        if reader_tx.send(Event::Frame(frame)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reader_tx.send(Event::Eof);
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = reader_tx.send(Event::InputError(err.to_string()));
                         break;
                     }
                 }
-                Ok(None) => {
-                    let _ = reader_tx.send(Event::Eof);
-                    break;
-                }
-                Err(err) => {
-                    let _ = reader_tx.send(Event::InputError(err.to_string()));
-                    break;
-                }
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                diag!("lfl-thumb-helper: fatal: failed to spawn stdin reader: {err}");
+                return 3;
             }
-        })
-    {
-        Ok(handle) => handle,
-        Err(err) => {
-            diag!("lfl-thumb-helper: fatal: failed to spawn stdin reader: {err}");
-            return 3;
-        }
-    };
+        };
 
-    let mut conn = match Connection::new(
-        writer,
-        config.binary_sha256,
-        config.cache_base_override,
-        tx,
-    ) {
-        Ok(conn) => conn,
-        Err(message) => {
-            diag!("lfl-thumb-helper: fatal: {message}");
-            return 3;
-        }
-    };
+    let mut conn =
+        match Connection::new(writer, config.binary_sha256, config.cache_base_override, tx) {
+            Ok(conn) => conn,
+            Err(message) => {
+                diag!("lfl-thumb-helper: fatal: {message}");
+                return 3;
+            }
+        };
     let mut exit_code = 0i32;
     loop {
         let event = match rx.recv_timeout(RECV_TICK) {

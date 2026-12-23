@@ -116,7 +116,10 @@ fn cleanup_session_install(running: &RunningExe) {
 
 fn run_installed(running: &RunningExe) -> i32 {
     if is_root_user() {
-        let _ = writeln!(std::io::stderr(), "lfl-thumb-helper: refusing to run as root");
+        let _ = writeln!(
+            std::io::stderr(),
+            "lfl-thumb-helper: refusing to run as root"
+        );
         return 1;
     }
     let binary_sha256 = match sha256_running_executable(&running.path) {
@@ -129,15 +132,14 @@ fn run_installed(running: &RunningExe) -> i32 {
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let code = engine::run(
+    engine::run(
         stdin,
         stdout.lock(),
         EngineConfig {
             binary_sha256,
             cache_base_override: None,
         },
-    );
-    code
+    )
 }
 
 fn real_main() -> i32 {
@@ -212,7 +214,10 @@ mod tests {
         };
         cleanup_session_install(&running);
         assert!(!installed.exists(), "session install should be unlinked");
-        assert!(!session.exists(), "empty session directory should be removed");
+        assert!(
+            !session.exists(),
+            "empty session directory should be removed"
+        );
 
         // A different inode at the same path is never removed.
         let session = temp.path().join("s-deadbeef");

@@ -99,7 +99,9 @@ fn zero_ttl_disables_persistent_cache_without_touching_entries() {
         path.exists(),
         "opening with ttl=0 must not delete existing cache entries"
     );
-    assert!(!entries_dir(temp.path()).join(key_to_name(&key_for(2))).exists());
+    assert!(!entries_dir(temp.path())
+        .join(key_to_name(&key_for(2)))
+        .exists());
 }
 
 #[test]
@@ -192,10 +194,7 @@ fn transient_open_errors_are_classified_as_io_not_unsafe() {
     ] {
         assert_eq!(classify_open_errno(errno), EntryReadError::Io, "{errno}");
     }
-    assert_eq!(
-        classify_open_errno(libc::ENOENT),
-        EntryReadError::Missing
-    );
+    assert_eq!(classify_open_errno(libc::ENOENT), EntryReadError::Missing);
     assert_eq!(classify_open_errno(libc::ELOOP), EntryReadError::Unsafe);
     assert_eq!(classify_open_errno(libc::EACCES), EntryReadError::Unsafe);
 }
@@ -228,9 +227,7 @@ fn negative_entry_mtime_round_trips_with_subsecond_precision() {
     let rc = unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) };
     assert_eq!(rc, 0);
     let backend = super::backend::Backend::open(temp.path()).unwrap();
-    let read = backend
-        .read_exact_entry(&key_to_name(&key), false)
-        .unwrap();
+    let read = backend.read_exact_entry(&key_to_name(&key), false).unwrap();
     let age = UNIX_EPOCH.duration_since(read.mtime).unwrap();
     assert_eq!(age, std::time::Duration::from_millis(500));
 }

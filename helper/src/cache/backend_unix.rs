@@ -97,12 +97,7 @@ fn stat_at(dir: RawFd, name: &CStr) -> Result<libc::stat, i32> {
     }
 }
 
-fn openat_retry(
-    dir: RawFd,
-    name: &CStr,
-    flags: i32,
-    mode: libc::mode_t,
-) -> Result<OwnedFd, i32> {
+fn openat_retry(dir: RawFd, name: &CStr, flags: i32, mode: libc::mode_t) -> Result<OwnedFd, i32> {
     loop {
         // SAFETY: dir/name are valid for this call; mode is only used with O_CREAT.
         let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, mode as libc::c_uint) };
@@ -119,8 +114,8 @@ fn openat_retry(
 }
 
 fn stat_mtime(st: &libc::stat) -> SystemTime {
-    let sec = st.st_mtime as i64;
-    let nsec = (st.st_mtime_nsec as i64).clamp(0, 999_999_999) as u32;
+    let sec = st.st_mtime;
+    let nsec = st.st_mtime_nsec.clamp(0, 999_999_999) as u32;
     if sec >= 0 {
         UNIX_EPOCH
             .checked_add(Duration::new(sec as u64, nsec))
@@ -241,8 +236,8 @@ fn open_or_create_child(parent: RawFd, name: &CStr) -> std::io::Result<OwnedFd> 
             return Err(std::io::Error::from_raw_os_error(errno));
         };
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let owned = openat_retry(parent, name, flags, 0)
-            .map_err(std::io::Error::from_raw_os_error)?;
+        let owned =
+            openat_retry(parent, name, flags, 0).map_err(std::io::Error::from_raw_os_error)?;
         match validate_dir_fd(owned.as_raw_fd(), created) {
             Ok(()) => return Ok(owned),
             Err(err) if !created && attempt == 0 => {
@@ -313,7 +308,10 @@ fn temp_nonce() -> u64 {
 impl Backend {
     pub fn open(base: &Path) -> std::io::Result<Self> {
         let base_fd = open_base(base)?;
-        let look = open_or_create_child(base_fd.as_raw_fd(), &CString::new("linux-file-look").unwrap())?;
+        let look = open_or_create_child(
+            base_fd.as_raw_fd(),
+            &CString::new("linux-file-look").unwrap(),
+        )?;
         let thumbs = open_or_create_child(look.as_raw_fd(), &CString::new("thumbs").unwrap())?;
         let root = open_or_create_child(thumbs.as_raw_fd(), &CString::new("v1").unwrap())?;
         let entries = open_or_create_child(root.as_raw_fd(), &CString::new("entries").unwrap())?;
@@ -448,12 +446,7 @@ impl Backend {
         })
     }
 
-    pub fn write_atomic(
-        &self,
-        name: &str,
-        bytes: &[u8],
-        mtime: SystemTime,
-    ) -> std::io::Result<()> {
+    pub fn write_atomic(&self, name: &str, bytes: &[u8], mtime: SystemTime) -> std::io::Result<()> {
         let final_name = CString::new(name)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL name"))?;
         let pid = std::process::id();
@@ -461,11 +454,8 @@ impl Backend {
         for _ in 0..8 {
             let tmp_name = format!(".tmp-{pid:x}-{:016x}", temp_nonce());
             let ctmp = CString::new(tmp_name.clone()).unwrap();
-            let flags = libc::O_WRONLY
-                | libc::O_CREAT
-                | libc::O_EXCL
-                | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC;
+            let flags =
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
             let owned = match openat_retry(self.entries.as_raw_fd(), &ctmp, flags, 0o600) {
                 Ok(owned) => owned,
                 Err(libc::EEXIST) | Err(libc::EINTR) => continue,
@@ -556,11 +546,7 @@ impl Backend {
                 loop {
                     // SAFETY: same name, AT_REMOVEDIR prevents following links.
                     let rc2 = unsafe {
-                        libc::unlinkat(
-                            self.entries.as_raw_fd(),
-                            cname.as_ptr(),
-                            libc::AT_REMOVEDIR,
-                        )
+                        libc::unlinkat(self.entries.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR)
                     };
                     if rc2 == 0 {
                         return Ok(());

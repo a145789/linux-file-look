@@ -310,7 +310,10 @@ pub(super) fn validate_full<'a>(
     Ok((header, payload))
 }
 
-pub(super) fn validate_basic_header(bytes: &[u8], filename_key: &[u8; 32]) -> Result<CacheHeader, ()> {
+pub(super) fn validate_basic_header(
+    bytes: &[u8],
+    filename_key: &[u8; 32],
+) -> Result<CacheHeader, ()> {
     let header = parse_header(bytes)?;
     if &header.key_digest != filename_key {
         return Err(());

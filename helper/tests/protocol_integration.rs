@@ -7,14 +7,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
 use lfl_thumb_helper::protocol::{
-    encode_frame, encode_hello, encode_image_preview_request, encode_probe_read_request,
-    encode_list_dir_request, encode_stream_read_request, encode_thumb_request,
-    encode_video_probe_request,
-    parse_cache_cleared, parse_cache_stats, parse_hello_ack, parse_image_preview_data,
-    parse_list_dir_data, parse_probe_data, parse_stream_data, parse_thumb_data,
-    parse_video_probe_data, read_frame,
-    Frame, FrameType, Hello, HelloAck, ImagePreviewDataInfo, ImagePreviewRequest,
-    ProbeDataInfo, ProbeReadRequest, Status,
+    encode_frame, encode_hello, encode_image_preview_request, encode_list_dir_request,
+    encode_probe_read_request, encode_stream_read_request, encode_thumb_request,
+    encode_video_probe_request, parse_cache_cleared, parse_cache_stats, parse_hello_ack,
+    parse_image_preview_data, parse_list_dir_data, parse_probe_data, parse_stream_data,
+    parse_thumb_data, parse_video_probe_data, read_frame, Frame, FrameType, Hello, HelloAck,
+    ImagePreviewDataInfo, ImagePreviewRequest, ProbeDataInfo, ProbeReadRequest, Status,
     StreamReadRequest, ThumbDataInfo, ThumbFormat, ALL_CAPABILITIES, MAX_CREDIT, PROBE_CODEC_LZ4,
     PROBE_CODEC_RAW, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, PROBE_RESULT_BINARY,
     PROBE_RESULT_COMPRESSED, PROBE_RESULT_TRUNCATED, STREAM_FLAG_EOF, STREAM_MAX_CREDIT,
@@ -31,6 +29,9 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 const BIN: &str = env!("CARGO_BIN_EXE_lfl-thumb-helper");
 const WAIT: Duration = Duration::from_secs(8);
 const QUIET: Duration = Duration::from_millis(220);
+
+type StreamChunk = (u64, u8, Vec<u8>);
+type StreamReadResult = (Vec<StreamChunk>, [u8; 32]);
 
 fn posix_path(path: &Path) -> String {
     #[cfg(unix)]
@@ -357,13 +358,7 @@ impl Helper {
         }
     }
 
-    fn send_probe(
-        &mut self,
-        rid: u32,
-        path: &Path,
-        flags: u16,
-        override_mtime: Option<i64>,
-    ) {
+    fn send_probe(&mut self, rid: u32, path: &Path, flags: u16, override_mtime: Option<i64>) {
         let metadata = std::fs::metadata(path).unwrap();
         let request = ProbeReadRequest {
             flags,
@@ -433,7 +428,7 @@ impl Helper {
         self.send_frame(FrameType::StreamCredit, rid, 0, &bytes.to_le_bytes());
     }
 
-    fn recv_stream_all(&mut self, rid: u32) -> (Vec<(u64, u8, Vec<u8>)>, [u8; 32]) {
+    fn recv_stream_all(&mut self, rid: u32) -> StreamReadResult {
         let mut chunks = Vec::new();
         let mut next_seq = 0u32;
         loop {
@@ -448,11 +443,16 @@ impl Helper {
                 assert!(data.is_empty());
                 return (chunks, info.sha256);
             }
-            chunks.push((info.raw_offset, info.codec, if info.codec == PROBE_CODEC_LZ4 {
-                lfl_thumb_helper::codec::lz4_decompress(data, info.raw_len as usize, 256 * 1024).unwrap()
-            } else {
-                data.to_vec()
-            }));
+            chunks.push((
+                info.raw_offset,
+                info.codec,
+                if info.codec == PROBE_CODEC_LZ4 {
+                    lfl_thumb_helper::codec::lz4_decompress(data, info.raw_len as usize, 256 * 1024)
+                        .unwrap()
+                } else {
+                    data.to_vec()
+                },
+            ));
         }
     }
 
@@ -528,7 +528,10 @@ fn image_preview_downscales_keeps_original_size_and_skips_cache() {
     png_rgb(&source, 800, 400);
     let mut helper = Helper::spawn(&cache);
     let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 32 * 1024 * 1024));
-    assert_eq!(ack.capabilities & lfl_thumb_helper::protocol::CAP_IMAGE_PREVIEW, lfl_thumb_helper::protocol::CAP_IMAGE_PREVIEW);
+    assert_eq!(
+        ack.capabilities & lfl_thumb_helper::protocol::CAP_IMAGE_PREVIEW,
+        lfl_thumb_helper::protocol::CAP_IMAGE_PREVIEW
+    );
     helper.grant_credit(MAX_CREDIT);
     helper.send_preview(41, &source, 512, None, None);
     let (info, data) = helper.recv_preview_all(41);
@@ -596,12 +599,9 @@ fn probe_read_returns_compressed_text_prefix_and_zero_body_binary() {
     assert_eq!(info.raw_len, info.bytes_read);
     assert_eq!(info.total_len as usize, encoded.len());
     assert!(encoded.len() < info.raw_len as usize);
-    let decoded = lfl_thumb_helper::codec::lz4_decompress(
-        &encoded,
-        info.raw_len as usize,
-        256 * 1024,
-    )
-    .unwrap();
+    let decoded =
+        lfl_thumb_helper::codec::lz4_decompress(&encoded, info.raw_len as usize, 256 * 1024)
+            .unwrap();
     assert_eq!(decoded, text_bytes[..256 * 1024]);
 
     helper.send_probe(52, &binary, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, None);
@@ -628,7 +628,12 @@ fn probe_read_returns_compressed_text_prefix_and_zero_body_binary() {
     assert_eq!(info.flags & PROBE_RESULT_COMPRESSED, 0);
     assert_eq!(encoded, text_bytes[..256 * 1024]);
 
-    helper.send_probe(55, &text, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, Some(mtime_secs(&text) + 1));
+    helper.send_probe(
+        55,
+        &text,
+        PROBE_REQUEST_FLAG_ALLOW_COMPRESSION,
+        Some(mtime_secs(&text) + 1),
+    );
     let (info, _) = helper.recv_probe_all(55);
     assert_eq!(info.status, Status::SourceChanged);
     helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
@@ -655,7 +660,10 @@ fn stream_read_compresses_adaptively_ranges_and_digests() {
 
     let mut helper = Helper::spawn(&cache);
     let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 16 * 1024 * 1024));
-    assert_ne!(ack.capabilities & lfl_thumb_helper::protocol::CAP_STREAM_READ, 0);
+    assert_ne!(
+        ack.capabilities & lfl_thumb_helper::protocol::CAP_STREAM_READ,
+        0
+    );
 
     // Offset/length range of compressible text: adaptively compressed and
     // the EOF digest covers exactly the raw requested bytes.
@@ -757,7 +765,9 @@ fn decode_dir_names(data: &[u8]) -> Vec<(String, u8, u32)> {
         let n = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
         let kind = data[pos + 2];
         let mode = u32::from_le_bytes(data[pos + 24..pos + 28].try_into().unwrap());
-        let name = std::str::from_utf8(&data[pos + 28..pos + 28 + n]).unwrap().to_owned();
+        let name = std::str::from_utf8(&data[pos + 28..pos + 28 + n])
+            .unwrap()
+            .to_owned();
         out.push((name, kind, mode));
         pos += 28 + n;
     }
@@ -802,10 +812,15 @@ fn list_dir_streams_batches_and_cancel_stops_without_tail() {
         assert_eq!(decoded.len() as u32, info.entry_count);
         names.extend(decoded);
     }
-    assert!(batches >= 3, "300 entries should span multiple 128-entry batches");
+    assert!(
+        batches >= 3,
+        "300 entries should span multiple 128-entry batches"
+    );
     assert_eq!(names.len(), 302);
     assert!(names.iter().any(|(n, kind, _)| n == "subdir" && *kind == 1));
-    assert!(names.iter().any(|(n, kind, _)| n == "file-0000.txt" && *kind == 0));
+    assert!(names
+        .iter()
+        .any(|(n, kind, _)| n == "file-0000.txt" && *kind == 0));
     assert!(names.iter().any(|(n, _, _)| n == ".hidden"));
     assert!(!names.iter().any(|(n, _, _)| n == "." || n == ".."));
 
@@ -852,7 +867,7 @@ fn video_probe_reports_tail_moov_risk_and_stale_source() {
     let cache = temp.path().join("cache");
     let path = temp.path().join("clip.mp4");
     let ftyp = mp4_box(b"ftyp", b"isom\0\0\x02\0isom");
-    let mdat = mp4_box(b"mdat", &vec![0u8; 64]);
+    let mdat = mp4_box(b"mdat", &[0u8; 64]);
     let moov = mp4_box(b"moov", &[]);
     let bytes = [ftyp.clone(), mdat.clone(), moov.clone()].concat();
     let moov_offset = (ftyp.len() + mdat.len()) as u64;
@@ -873,7 +888,10 @@ fn video_probe_reports_tail_moov_risk_and_stale_source() {
     assert_eq!((frame.request_id, frame.seq), (91, 0));
     let info = parse_video_probe_data(&frame.payload).unwrap();
     assert_eq!(info.status, Status::Ok);
-    assert_eq!(info.container, lfl_thumb_helper::protocol::VIDEO_CONTAINER_MP4);
+    assert_eq!(
+        info.container,
+        lfl_thumb_helper::protocol::VIDEO_CONTAINER_MP4
+    );
     assert_ne!(info.flags & VIDEO_FLAG_RISK, 0);
     assert_ne!(info.flags & VIDEO_FLAG_MOOV_SEPARATE, 0);
     assert_eq!(info.moov_offset, moov_offset);
@@ -1435,10 +1453,7 @@ fn hello_max_side_bounds_thumbnail_requests() {
     assert!(ack.cache_enabled);
     helper.grant_credit(MAX_CREDIT);
     helper.send_thumb(1, &image_path, 128, None, None);
-    assert_eq!(
-        helper.recv_error_status(1).0.status,
-        Status::InvalidRequest
-    );
+    assert_eq!(helper.recv_error_status(1).0.status, Status::InvalidRequest);
     helper.send_thumb(2, &image_path, 96, None, None);
     let (ok, data) = helper.recv_thumb_all(2);
     assert_eq!(ok.status, Status::Ok);

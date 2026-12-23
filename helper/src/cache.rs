@@ -12,16 +12,16 @@
 //! - `store`: inventory, LRU/TTL eviction, startup/periodic reconcile and the
 //!   public `Cache` handle
 
-#[path = "cache/format.rs"]
-mod format;
-#[path = "cache/store.rs"]
-mod store;
 #[cfg(unix)]
 #[path = "cache/backend_unix.rs"]
 mod backend;
 #[cfg(not(unix))]
 #[path = "cache/backend_win.rs"]
 mod backend;
+#[path = "cache/format.rs"]
+mod format;
+#[path = "cache/store.rs"]
+mod store;
 
 use format::*;
 
@@ -32,6 +32,6 @@ pub use format::{
 pub use store::Cache;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod extra_tests;
+#[cfg(test)]
+mod tests;

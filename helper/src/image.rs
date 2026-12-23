@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 
 use crate::protocol::{
     Status, ThumbFormat, MAX_IMAGE_PREVIEW_BYTES, MAX_IMAGE_PREVIEW_SIDE, MAX_IMAGE_SOURCE_BYTES,
-    MAX_IMAGE_SOURCE_PIXELS, MAX_IMAGE_SOURCE_SIDE, MAX_MAX_SIDE, MAX_SOURCE_PIXELS,
-    MAX_SOURCE_BYTES, MAX_THUMB_BYTES, MIN_MAX_SIDE,
+    MAX_IMAGE_SOURCE_PIXELS, MAX_IMAGE_SOURCE_SIDE, MAX_MAX_SIDE, MAX_SOURCE_BYTES,
+    MAX_SOURCE_PIXELS, MAX_THUMB_BYTES, MIN_MAX_SIDE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,14 +549,14 @@ fn process_image_inner(
         }
         OwnedPixels::Rgb(rgb) => {
             let thumbnail = encode_rgb_thumbnail(
-            rgb,
-            needs_resize,
-            (pre_width, pre_height),
-            (out_width, out_height),
-            orientation,
-            jpeg_quality,
+                rgb,
+                needs_resize,
+                (pre_width, pre_height),
+                (out_width, out_height),
+                orientation,
+                jpeg_quality,
                 config.max_output_bytes,
-            check,
+                check,
             )?;
             Ok(PreviewImage {
                 thumbnail,
@@ -591,10 +591,7 @@ impl<'a> CheckedReader<'a> {
             Ok(()) => Ok(()),
             Err(status) => {
                 *self.stop = Some(status);
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "image decode interrupted",
-                ))
+                Err(io::Error::other("image decode interrupted"))
             }
         }
     }
@@ -643,11 +640,7 @@ fn strict_limits(max_pixels: u64, max_side: u32) -> Limits {
     let max_dimension = max_side.min(max_pixels.min(u64::from(u32::MAX)) as u32);
     limits.max_image_width = Some(max_dimension);
     limits.max_image_height = Some(max_dimension);
-    limits.max_alloc = Some(
-        max_pixels
-            .saturating_mul(8)
-            .saturating_add(4 * 1024 * 1024),
-    );
+    limits.max_alloc = Some(max_pixels.saturating_mul(8).saturating_add(4 * 1024 * 1024));
     limits
 }
 
@@ -772,36 +765,38 @@ fn decode_png_bounded(
     }
     let byte_limit = usize::try_from(max_alloc).unwrap_or(usize::MAX);
     let mut stop: Option<Status> = None;
-    let decoded = (|| -> Result<(Vec<u8>, png::ColorType, png::BitDepth, u32, u32), png::DecodingError> {
-        let mut decoder = png::Decoder::new_with_limits(
-            CheckedReader::new(data, check, &mut stop),
-            png::Limits { bytes: byte_limit },
-        );
-        // Thumbnails never need embedded ICC profiles or text metadata. Skip
-        // those chunks entirely instead of letting the decoder inflate them
-        // before the dimension check, and strip 16-bit samples to 8-bit so
-        // 16-bit RGBA cannot double the decode allocation.
-        decoder.set_ignore_iccp_chunk(true);
-        decoder.set_ignore_text_chunk(true);
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info()?;
-        let buffer_size = reader
-            .output_buffer_size()
-            .ok_or(png::DecodingError::LimitsExceeded)?;
-        if buffer_size > byte_limit {
-            return Err(png::DecodingError::LimitsExceeded);
-        }
-        let mut buffer = vec![0u8; buffer_size];
-        let info = reader.next_frame(&mut buffer)?;
-        buffer.truncate(info.buffer_size());
-        Ok((
-            buffer,
-            info.color_type,
-            info.bit_depth,
-            info.width,
-            info.height,
-        ))
-    })();
+    let decoded =
+        (|| -> Result<(Vec<u8>, png::ColorType, png::BitDepth, u32, u32), png::DecodingError> {
+            let mut decoder = png::Decoder::new_with_limits(
+                CheckedReader::new(data, check, &mut stop),
+                png::Limits { bytes: byte_limit },
+            );
+            // Thumbnails never need embedded ICC profiles or text metadata. Skip
+            // those chunks entirely instead of letting the decoder inflate them
+            // before the dimension check, and strip 16-bit samples to 8-bit so
+            // 16-bit RGBA cannot double the decode allocation.
+            decoder.set_ignore_iccp_chunk(true);
+            decoder.set_ignore_text_chunk(true);
+            decoder
+                .set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+            let mut reader = decoder.read_info()?;
+            let buffer_size = reader
+                .output_buffer_size()
+                .ok_or(png::DecodingError::LimitsExceeded)?;
+            if buffer_size > byte_limit {
+                return Err(png::DecodingError::LimitsExceeded);
+            }
+            let mut buffer = vec![0u8; buffer_size];
+            let info = reader.next_frame(&mut buffer)?;
+            buffer.truncate(info.buffer_size());
+            Ok((
+                buffer,
+                info.color_type,
+                info.bit_depth,
+                info.width,
+                info.height,
+            ))
+        })();
     let (buffer, color_type, bit_depth, width, height) = match decoded {
         Ok(value) => value,
         Err(err) => {
@@ -825,7 +820,8 @@ fn decode_png_bounded(
     if bit_depth != png::BitDepth::Eight {
         return Err(Status::Corrupt);
     }
-    let pixels = usize::try_from(u64::from(width) * u64::from(height)).map_err(|_| Status::TooLarge)?;
+    let pixels =
+        usize::try_from(u64::from(width) * u64::from(height)).map_err(|_| Status::TooLarge)?;
     let owned = match color_type {
         png::ColorType::Rgb => {
             if buffer.len() != pixels * 3 {
@@ -890,9 +886,7 @@ fn gif_dimensions(data: &[u8]) -> Result<(u32, u32, Option<u32>, Option<u32>), S
     let mut pos = 13usize;
     if packed & 0x80 != 0 {
         let entries = 1usize << ((packed & 0x07) + 1);
-        pos = pos
-            .checked_add(entries * 3)
-            .ok_or(Status::Corrupt)?;
+        pos = pos.checked_add(entries * 3).ok_or(Status::Corrupt)?;
         if pos > data.len() {
             return Err(Status::Corrupt);
         }
@@ -1600,8 +1594,8 @@ mod tests {
             let mut writer = encoder.write_header().unwrap();
             // Two opaque pixels and two semi-transparent pixels, big-endian u16.
             let samples: [u16; 16] = [
-                0xFFFF, 0x0000, 0x0000, 0xFFFF, 0x0000, 0xFFFF, 0x0000, 0xFFFF,
-                0x0000, 0x0000, 0xFFFF, 0x8000, 0xFFFF, 0xFFFF, 0xFFFF, 0x8000,
+                0xFFFF, 0x0000, 0x0000, 0xFFFF, 0x0000, 0xFFFF, 0x0000, 0xFFFF, 0x0000, 0x0000,
+                0xFFFF, 0x8000, 0xFFFF, 0xFFFF, 0xFFFF, 0x8000,
             ];
             let mut raw = Vec::with_capacity(samples.len() * 2);
             for sample in samples {
@@ -1736,10 +1730,7 @@ mod tests {
         let downscaled = process_preview_image(&wide_bytes, 4096, 88, &mut || Ok(())).unwrap();
         assert_eq!((downscaled.orig_width, downscaled.orig_height), (4200, 64));
         assert_eq!(
-            (
-                downscaled.thumbnail.width,
-                downscaled.thumbnail.height
-            ),
+            (downscaled.thumbnail.width, downscaled.thumbnail.height),
             (4096, 62)
         );
         assert!(downscaled.thumbnail.data.len() <= MAX_IMAGE_PREVIEW_BYTES);

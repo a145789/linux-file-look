@@ -501,10 +501,7 @@ impl Cache {
         if config.ttl_secs == 0 {
             return Self::unavailable(config, clock);
         }
-        let backend = match backend::Backend::open(&base) {
-            Ok(backend) => Some(backend),
-            Err(_) => None,
-        };
+        let backend = backend::Backend::open(&base).ok();
         let now = clock.now();
         let mut inner = CacheInner {
             backend,

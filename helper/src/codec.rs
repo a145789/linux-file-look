@@ -27,12 +27,8 @@ pub fn lz4_compress(input: &[u8]) -> Vec<u8> {
         let mflimit = input.len() - 12;
         let match_limit = input.len() - 5;
         while pos < mflimit {
-            let seq = u32::from_le_bytes([
-                input[pos],
-                input[pos + 1],
-                input[pos + 2],
-                input[pos + 3],
-            ]);
+            let seq =
+                u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
             let hash = (seq.wrapping_mul(2_654_435_761) >> (32 - HASH_LOG)) as usize;
             let candidate = table[hash] as usize;
             table[hash] = (pos + 1) as u32;
@@ -51,9 +47,7 @@ pub fn lz4_compress(input: &[u8]) -> Vec<u8> {
             }
             let mut match_len = 4usize;
             let max_match = match_limit - pos;
-            while match_len < max_match
-                && input[candidate + match_len] == input[pos + match_len]
-            {
+            while match_len < max_match && input[candidate + match_len] == input[pos + match_len] {
                 match_len += 1;
             }
             let literals = &input[anchor..pos];

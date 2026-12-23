@@ -58,16 +58,15 @@ pub const CAP_PROBE_READ: u32 = 1 << 5;
 pub const CAP_STREAM_READ: u32 = 1 << 6;
 pub const CAP_LIST_DIR: u32 = 1 << 7;
 pub const CAP_VIDEO_PROBE: u32 = 1 << 8;
-pub const ALL_CAPABILITIES: u32 =
-    CAP_JPEG
-        | CAP_PNG
-        | CAP_CACHE
-        | CAP_CANCEL
-        | CAP_IMAGE_PREVIEW
-        | CAP_PROBE_READ
-        | CAP_STREAM_READ
-        | CAP_LIST_DIR
-        | CAP_VIDEO_PROBE;
+pub const ALL_CAPABILITIES: u32 = CAP_JPEG
+    | CAP_PNG
+    | CAP_CACHE
+    | CAP_CANCEL
+    | CAP_IMAGE_PREVIEW
+    | CAP_PROBE_READ
+    | CAP_STREAM_READ
+    | CAP_LIST_DIR
+    | CAP_VIDEO_PROBE;
 
 pub const THUMB_FLAG_CACHE_HIT: u16 = 1 << 0;
 pub const PROBE_REQUEST_FLAG_ALLOW_COMPRESSION: u16 = 1 << 0;
@@ -699,8 +698,7 @@ pub fn parse_image_preview_request(payload: &[u8]) -> Result<ImagePreviewRequest
 }
 
 pub fn encode_image_preview_request(request: &ImagePreviewRequest) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(IMAGE_PREVIEW_REQUEST_PREFIX_LEN + request.path_bytes.len());
+    let mut out = Vec::with_capacity(IMAGE_PREVIEW_REQUEST_PREFIX_LEN + request.path_bytes.len());
     push_u16(&mut out, request.max_side);
     push_u16(&mut out, 0);
     push_u64(&mut out, request.source_size);
@@ -987,7 +985,9 @@ pub struct ProbeDataInfo {
 impl ProbeDataInfo {
     pub fn error(status: Status) -> Result<Self, ProtocolError> {
         if status == Status::Ok {
-            return Err(ProtocolError::new("ProbeReadData error cannot use status ok"));
+            return Err(ProtocolError::new(
+                "ProbeReadData error cannot use status ok",
+            ));
         }
         Ok(Self {
             status,
@@ -1022,8 +1022,9 @@ pub fn parse_probe_data(payload: &[u8]) -> Result<(ProbeDataInfo, &[u8]), Protoc
             payload.len()
         )));
     }
-    let status = Status::from_u8(payload[0])
-        .ok_or_else(|| ProtocolError::new(format!("unknown ProbeReadData status {}", payload[0])))?;
+    let status = Status::from_u8(payload[0]).ok_or_else(|| {
+        ProtocolError::new(format!("unknown ProbeReadData status {}", payload[0]))
+    })?;
     let flags = payload[1];
     let codec = payload[2];
     if payload[3] != 0 {
@@ -1062,9 +1063,7 @@ pub fn parse_probe_data(payload: &[u8]) -> Result<(ProbeDataInfo, &[u8]), Protoc
             || offset != 0
             || !data.is_empty()
         {
-            return Err(ProtocolError::new(
-                "ProbeReadData error frame carries data",
-            ));
+            return Err(ProtocolError::new("ProbeReadData error frame carries data"));
         }
         return Ok((info, data));
     }
@@ -1081,13 +1080,19 @@ pub fn parse_probe_data(payload: &[u8]) -> Result<(ProbeDataInfo, &[u8]), Protoc
         ));
     }
     if bytes_read as usize > PROBE_MAX_BYTES || raw_len as usize > PROBE_MAX_BYTES {
-        return Err(ProtocolError::new("ProbeReadData text lengths exceed limit"));
+        return Err(ProtocolError::new(
+            "ProbeReadData text lengths exceed limit",
+        ));
     }
     if total_len as usize > PROBE_MAX_BYTES {
-        return Err(ProtocolError::new("ProbeReadData total length exceeds limit"));
+        return Err(ProtocolError::new(
+            "ProbeReadData total length exceeds limit",
+        ));
     }
     if offset > total_len || (offset as usize).saturating_add(data.len()) > total_len as usize {
-        return Err(ProtocolError::new("ProbeReadData chunk range out of bounds"));
+        return Err(ProtocolError::new(
+            "ProbeReadData chunk range out of bounds",
+        ));
     }
     if binary {
         if compressed || raw_len != 0 || total_len != 0 || !data.is_empty() {
@@ -1185,12 +1190,7 @@ pub struct StreamDataInfo {
 }
 
 impl StreamDataInfo {
-    pub fn data(
-        codec: u8,
-        raw_offset: u64,
-        raw_len: u32,
-        data_len: u32,
-    ) -> Self {
+    pub fn data(codec: u8, raw_offset: u64, raw_len: u32, data_len: u32) -> Self {
         Self {
             status: Status::Ok,
             codec,
@@ -1257,9 +1257,7 @@ pub fn parse_stream_data(payload: &[u8]) -> Result<(StreamDataInfo, &[u8]), Prot
     let raw_len = read_u32(payload, 12);
     let data_len = read_u32(payload, 16);
     if payload[20..24] != [0, 0, 0, 0] {
-        return Err(ProtocolError::new(
-            "StreamData reserved field is non-zero",
-        ));
+        return Err(ProtocolError::new("StreamData reserved field is non-zero"));
     }
     let mut sha256 = [0u8; 32];
     sha256.copy_from_slice(&payload[24..56]);
@@ -1322,9 +1320,7 @@ pub fn parse_stream_data(payload: &[u8]) -> Result<(StreamDataInfo, &[u8]), Prot
         ));
     }
     if codec == PROBE_CODEC_RAW && data_len != raw_len {
-        return Err(ProtocolError::new(
-            "StreamData raw chunk length mismatch",
-        ));
+        return Err(ProtocolError::new("StreamData raw chunk length mismatch"));
     }
     if codec == PROBE_CODEC_LZ4 && data_len as usize >= raw_len as usize {
         return Err(ProtocolError::new(
@@ -1405,9 +1401,7 @@ pub fn parse_list_dir_data(payload: &[u8]) -> Result<(ListDirDataInfo, &[u8]), P
         .ok_or_else(|| ProtocolError::new(format!("unknown ListDirData status {}", payload[0])))?;
     let flags = payload[1];
     if read_u16(payload, 2) != 0 {
-        return Err(ProtocolError::new(
-            "ListDirData reserved field is non-zero",
-        ));
+        return Err(ProtocolError::new("ListDirData reserved field is non-zero"));
     }
     let entry_count = read_u32(payload, 4);
     let data_len = read_u32(payload, 8);
@@ -1433,9 +1427,7 @@ pub fn parse_list_dir_data(payload: &[u8]) -> Result<(ListDirDataInfo, &[u8]), P
         return Err(ProtocolError::new("ListDirData reserved flags set"));
     }
     if flags & LIST_DIR_FLAG_FINAL != 0 && (entry_count != 0 || data_len != 0) {
-        return Err(ProtocolError::new(
-            "ListDirData final frame must be empty",
-        ));
+        return Err(ProtocolError::new("ListDirData final frame must be empty"));
     }
     if !(0..=512).contains(&entry_count) {
         return Err(ProtocolError::new("ListDirData entry_count out of range"));
@@ -1515,8 +1507,7 @@ impl VideoProbeDataInfo {
     pub fn encode(&self) -> Vec<u8> {
         let video = self.video_codec.as_bytes();
         let audio = self.audio_codec.as_bytes();
-        let mut out =
-            Vec::with_capacity(VIDEO_PROBE_DATA_HEADER_LEN + video.len() + audio.len());
+        let mut out = Vec::with_capacity(VIDEO_PROBE_DATA_HEADER_LEN + video.len() + audio.len());
         out.resize(VIDEO_PROBE_DATA_HEADER_LEN, 0);
         out[0] = self.status as u8;
         out[1] = self.container;
@@ -1538,8 +1529,9 @@ pub fn parse_video_probe_data(payload: &[u8]) -> Result<VideoProbeDataInfo, Prot
             payload.len()
         )));
     }
-    let status = Status::from_u8(payload[0])
-        .ok_or_else(|| ProtocolError::new(format!("unknown VideoProbeData status {}", payload[0])))?;
+    let status = Status::from_u8(payload[0]).ok_or_else(|| {
+        ProtocolError::new(format!("unknown VideoProbeData status {}", payload[0]))
+    })?;
     let container = payload[1];
     let flags = payload[2];
     let video_len = payload[3] as usize;
@@ -1574,15 +1566,16 @@ pub fn parse_video_probe_data(payload: &[u8]) -> Result<VideoProbeDataInfo, Prot
             moov_length,
         });
     }
-    if container > VIDEO_CONTAINER_WEBM || flags & !(VIDEO_FLAG_RISK | VIDEO_FLAG_MOOV_SEPARATE) != 0 {
-        return Err(ProtocolError::new(
-            "VideoProbeData container/flags invalid",
-        ));
+    if container > VIDEO_CONTAINER_WEBM
+        || flags & !(VIDEO_FLAG_RISK | VIDEO_FLAG_MOOV_SEPARATE) != 0
+    {
+        return Err(ProtocolError::new("VideoProbeData container/flags invalid"));
     }
-    if video_len > 64 || audio_len > 64 || payload.len() != VIDEO_PROBE_DATA_HEADER_LEN + video_len + audio_len {
-        return Err(ProtocolError::new(
-            "VideoProbeData codec strings invalid",
-        ));
+    if video_len > 64
+        || audio_len > 64
+        || payload.len() != VIDEO_PROBE_DATA_HEADER_LEN + video_len + audio_len
+    {
+        return Err(ProtocolError::new("VideoProbeData codec strings invalid"));
     }
     let video_codec = std::str::from_utf8(&payload[24..24 + video_len])
         .map_err(|_| ProtocolError::new("VideoProbeData video codec is not UTF-8"))?
@@ -1824,9 +1817,9 @@ pub fn decode_client_frame(frame: Frame) -> Result<ClientMessage, ProtocolError>
                     "StreamReadRequest request_id must be non-zero",
                 ));
             }
-            Ok(ClientMessage::StreamReadRequest(
-                parse_stream_read_request(&payload)?,
-            ))
+            Ok(ClientMessage::StreamReadRequest(parse_stream_read_request(
+                &payload,
+            )?))
         }
         FrameType::StreamCredit => {
             require_seq_zero(seq, "StreamCredit")?;
@@ -1867,9 +1860,9 @@ pub fn decode_client_frame(frame: Frame) -> Result<ClientMessage, ProtocolError>
                     "VideoProbeRequest request_id must be non-zero",
                 ));
             }
-            Ok(ClientMessage::VideoProbeRequest(
-                parse_video_probe_request(&payload)?,
-            ))
+            Ok(ClientMessage::VideoProbeRequest(parse_video_probe_request(
+                &payload,
+            )?))
         }
         FrameType::Cancel => {
             require_zero_payload(&payload, "Cancel")?;

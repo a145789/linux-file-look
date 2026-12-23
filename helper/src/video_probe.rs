@@ -119,7 +119,10 @@ fn parse_moov_tracks(moov: &[u8]) -> (String, String) {
                 } else {
                     0
                 };
-                if track_type != 0 && ((track_type == 1 && video.is_empty()) || (track_type == 2 && audio.is_empty())) {
+                if track_type != 0
+                    && ((track_type == 1 && video.is_empty())
+                        || (track_type == 2 && audio.is_empty()))
+                {
                     let codec = child_payload(mdia, b"minf")
                         .and_then(|minf| child_payload(minf, b"stbl"))
                         .and_then(|stbl| child_payload(stbl, b"stsd"))
@@ -166,10 +169,7 @@ fn probe_mp4(
             if hdr.len() < 16 {
                 return Err(Status::Corrupt);
             }
-            (
-                u64::from_be_bytes(hdr[8..16].try_into().unwrap()),
-                16u64,
-            )
+            (u64::from_be_bytes(hdr[8..16].try_into().unwrap()), 16u64)
         } else if size32 == 0 {
             (file_size - pos, 8u64)
         } else {
@@ -405,7 +405,10 @@ pub fn probe_video(
     }
     opened.seek_to(0, &mut *check)?;
     let signature = opened.read_prefix_exact(8, &mut *check)?;
-    let raw = if &signature[4..8] == b"ftyp" || &signature[4..8] == b"moov" || &signature[4..8] == b"mdat" {
+    let raw = if &signature[4..8] == b"ftyp"
+        || &signature[4..8] == b"moov"
+        || &signature[4..8] == b"mdat"
+    {
         probe_mp4(opened, file_size, check)?
     } else if signature[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         probe_mkv(opened, file_size, check)?
@@ -462,7 +465,15 @@ mod tests {
         let stsd = bx(b"stsd", &stsd_body);
         let stbl = bx(b"stbl", &stsd);
         let minf = bx(b"minf", &stbl);
-        let hdlr = full_box(b"hdlr", &[0u8; 4].iter().copied().chain(*b"vide").chain([0u8; 12]).collect::<Vec<_>>());
+        let hdlr = full_box(
+            b"hdlr",
+            &[0u8; 4]
+                .iter()
+                .copied()
+                .chain(*b"vide")
+                .chain([0u8; 12])
+                .collect::<Vec<_>>(),
+        );
         let mdia = bx(b"mdia", &[hdlr.clone(), minf].concat());
         let mut video_trak = bx(b"trak", &mdia);
         // Audio track.
@@ -475,7 +486,15 @@ mod tests {
         astsd_body.extend_from_slice(&aentry);
         let astsd = bx(b"stsd", &astsd_body);
         let aminf = bx(b"minf", &bx(b"stbl", &astsd));
-        let ahdlr = full_box(b"hdlr", &[0u8; 4].iter().copied().chain(*b"soun").chain([0u8; 12]).collect::<Vec<_>>());
+        let ahdlr = full_box(
+            b"hdlr",
+            &[0u8; 4]
+                .iter()
+                .copied()
+                .chain(*b"soun")
+                .chain([0u8; 12])
+                .collect::<Vec<_>>(),
+        );
         let amdia = bx(b"mdia", &[ahdlr, aminf].concat());
         let audio_trak = bx(b"trak", &amdia);
         video_trak.extend_from_slice(&audio_trak);
@@ -509,7 +528,12 @@ mod tests {
 
     fn mtime_secs(path: &std::path::Path) -> i64 {
         use std::time::UNIX_EPOCH;
-        match std::fs::metadata(path).unwrap().modified().unwrap().duration_since(UNIX_EPOCH) {
+        match std::fs::metadata(path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+        {
             Ok(delta) => delta.as_secs() as i64,
             Err(err) => -(err.duration().as_secs() as i64),
         }
@@ -528,7 +552,10 @@ mod tests {
         assert_ne!(info.flags & VIDEO_FLAG_RISK, 0);
         assert_ne!(info.flags & VIDEO_FLAG_MOOV_SEPARATE, 0);
         assert!(info.moov_offset > 0 && info.moov_length > 0);
-        assert_eq!(info.moov_offset + u64::from(info.moov_length), bytes.len() as u64);
+        assert_eq!(
+            info.moov_offset + u64::from(info.moov_length),
+            bytes.len() as u64
+        );
     }
 
     #[test]
@@ -545,7 +572,8 @@ mod tests {
 
         let bad = [0, 0, 0, 20, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0];
         let (_t, p2, posix2) = pod("bad.mp4", &bad);
-        let mut opened = crate::source::open_source(&posix2, bad.len() as u64, mtime_secs(&p2)).unwrap();
+        let mut opened =
+            crate::source::open_source(&posix2, bad.len() as u64, mtime_secs(&p2)).unwrap();
         assert!(probe_video(&mut opened, bad.len() as u64, &mut || Ok(())).is_err());
     }
 
@@ -565,13 +593,29 @@ mod tests {
             out
         }
         let ebml = el(&[0x1A, 0x45, 0xDF, 0xA3], &el(&[0x42, 0x82], b"webm"));
-        let video_track = el(&[0xAE], &[el(&[0x83], &[1]), el(&[0x86], b"V_VP9")].concat());
-        let audio_track = el(&[0xAE], &[el(&[0x83], &[2]), el(&[0x86], b"A_OPUS")].concat());
-        let tracks = el(&[0x16, 0x54, 0xAE, 0x6B], &[video_track, audio_track].concat());
-        let segment = el(&[0x18, 0x53, 0x80, 0x67], &el(&[0x15, 0x49, 0xA9, 0x66], &[]).into_iter().chain(tracks).collect::<Vec<_>>());
+        let video_track = el(
+            &[0xAE],
+            &[el(&[0x83], &[1]), el(&[0x86], b"V_VP9")].concat(),
+        );
+        let audio_track = el(
+            &[0xAE],
+            &[el(&[0x83], &[2]), el(&[0x86], b"A_OPUS")].concat(),
+        );
+        let tracks = el(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &[video_track, audio_track].concat(),
+        );
+        let segment = el(
+            &[0x18, 0x53, 0x80, 0x67],
+            &el(&[0x15, 0x49, 0xA9, 0x66], &[])
+                .into_iter()
+                .chain(tracks)
+                .collect::<Vec<_>>(),
+        );
         let bytes = [ebml, segment].concat();
         let (_t, path, posix) = pod("clip.webm", &bytes);
-        let mut opened = crate::source::open_source(&posix, bytes.len() as u64, mtime_secs(&path)).unwrap();
+        let mut opened =
+            crate::source::open_source(&posix, bytes.len() as u64, mtime_secs(&path)).unwrap();
         let info = probe_video(&mut opened, bytes.len() as u64, &mut || Ok(())).unwrap();
         assert_eq!(info.container, VIDEO_CONTAINER_WEBM);
         assert_eq!(info.video_codec, "VP9");
