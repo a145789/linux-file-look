@@ -296,7 +296,7 @@ func (a *App) stageDragFile(ctx context.Context, fs remote.FS, item *dragStageIt
 		}
 		return nil
 	}
-	if item.streamSess != nil {
+	if item.streamSess != nil && item.entry.Size >= 0 {
 		req := thumbhelper.StreamReadRequest{
 			Path: item.entry.Path, Size: uint64(max64(item.entry.Size, 0)),
 			ModTimeSecs: item.entry.ModTime.Unix(), ReadToEOF: true, AdaptiveCompression: true,

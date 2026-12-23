@@ -222,6 +222,9 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 		return errors.New("连接已断开")
 	}
 	streamSess, streamEpoch, haveStream := a.streamReadHelper()
+	if entry.Size < 0 {
+		haveStream = false
+	}
 
 	partPath := dest + ".part"
 	localFile, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
