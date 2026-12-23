@@ -33,6 +33,12 @@ var (
 		s.Background(s.Transparent),
 		s.Hover(s.Background(colNavPressed)),
 	)
+	styleTabActive = s.Of(
+		s.Background(colTabActive), s.TextColor(s.Palette.Text),
+		s.FontWeight(s.Medium),
+		s.Hover(s.Background(colTabActive)),
+	)
+	styleTabInactive = s.Of(s.TextColor(s.Palette.TextMuted))
 )
 
 // tabTitle returns the short title of a tab: the base name of its current
@@ -73,7 +79,10 @@ func tabPathTooltip(t *app.BrowserTab) string {
 
 // browserWindowTitle is the native window title derived from the active tab.
 func browserWindowTitle(win *app.BrowserWindow) string {
-	t := win.ActiveTab()
+	return browserWindowTitleFor(win.ActiveTab())
+}
+
+func browserWindowTitleFor(t *app.BrowserTab) string {
 	if t == nil {
 		return "Linux File Look"
 	}
@@ -88,7 +97,7 @@ func browserWindowTitle(win *app.BrowserWindow) string {
 // a close button on each tab, a "+" button for a new tab, drag to reorder
 // within the strip, drag a tab out of the window to open it in a new browser
 // window, and a per-tab context menu for copying, moving and closing tabs.
-func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
+func browserTabBar(a *app.App, win *app.BrowserWindow, activeTab *mgo.Memo[*app.BrowserTab], mgr *windowManager) {
 	var strip mgo.Element
 	mgo.Row().Ref(&strip).Style(styleTabStrip).Children(func() {
 		// TabsBase adds its List to the current parent, so it must be made
@@ -115,14 +124,10 @@ func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 					Label(func() string { return tabTitle(tab) }).
 					Tooltip(func() string { return tabPathTooltip(tab) }).
 					Style(styleTab, s.Dynamic(func() s.Attr {
-						if win.ActiveTab() == tab {
-							return s.Of(
-								s.Background(colTabActive), s.TextColor(s.Palette.Text),
-								s.FontWeight(s.Medium),
-								s.Hover(s.Background(colTabActive)),
-							)
+						if activeTab.Get() == tab {
+							return styleTabActive
 						}
-						return s.Of(s.TextColor(s.Palette.TextMuted))
+						return styleTabInactive
 					})).
 					ContextMenu(tabMenuBuilder(a, win, tab, mgr)).
 					OnDragMissed(func(at mgo.Point) {
@@ -154,7 +159,7 @@ func browserTabBar(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 				// With more tabs than fit, adding one appends the chosen tab
 				// past the right edge: bring it into the list's viewport so
 				// the new tab (and its close button) is visible at once.
-				mgo.Watch(func() bool { return win.ActiveTab() == tab }, func(active, _ bool) {
+				mgo.Watch(func() bool { return activeTab.Get() == tab }, func(active, _ bool) {
 					if active {
 						tabEl.ScrollIntoView(mgo.ScrollIntoViewOptions{NearestContainer: true})
 					}

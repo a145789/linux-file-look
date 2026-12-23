@@ -58,9 +58,11 @@ func previewSourceArea(name, text string, markdown bool) mgo.Element {
 // surface (folding marks, the active line, whitespace dots, carets) are off.
 func previewSourceState(name, text string, markdown bool) *editor.State {
 	buf := editor.NewBuffer(text)
-	lang := previewSourceLanguage(name, text)
+	var lang *editor.Language
 	if markdown {
 		lang = editor.LanguageNamed("Markdown")
+	} else {
+		lang = previewSourceLanguage(name, text)
 	}
 	buf.SetLanguage(lang)
 	return &editor.State{

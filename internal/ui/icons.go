@@ -110,16 +110,25 @@ const (
 )
 
 func fileVisualForName(name string) fileVisualKind {
-	base := strings.ToLower(path.Base(name))
-	ext := strings.ToLower(path.Ext(base))
-	if strings.HasPrefix(base, ".") {
+	base := path.Base(name)
+	if strings.HasPrefix(base, ".") && strings.IndexByte(base[1:], '.') < 0 {
 		// Dotfiles such as .bashrc have no real extension; present them as
 		// configuration rather than as "basename.bashrc".
-		if strings.Count(base, ".") == 1 {
-			return fileVisualConfig
-		}
+		return fileVisualConfig
 	}
-	switch ext {
+	ext := path.Ext(base)
+	if len(ext) <= 1 || len(ext) > 16 {
+		return fileVisualGeneric
+	}
+	var buf [16]byte
+	for i := 0; i < len(ext); i++ {
+		c := ext[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	switch string(buf[:len(ext)]) {
 	case ".txt", ".md", ".markdown", ".mdown", ".mkd", ".mkdn", ".rst", ".nfo", ".text":
 		return fileVisualText
 	case ".log", ".out", ".err":

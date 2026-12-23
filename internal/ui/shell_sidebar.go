@@ -16,7 +16,7 @@ import (
 // Navigation commands act on the window's current active tab; the sidebar is
 // built once per window so switching tabs keeps its scroll position and
 // element identity.
-func shellSidebar(a *app.App, win *app.BrowserWindow, connUI *connectionUI, settingsUI *settingsUI) {
+func shellSidebar(a *app.App, win *app.BrowserWindow, activeTab *mgo.Memo[*app.BrowserTab], connUI *connectionUI, settingsUI *settingsUI) {
 	mgo.Column().Style(
 		s.Width(200), s.Shrink(0), s.Height(s.Fill),
 		s.Background(colNavPane),
@@ -47,13 +47,22 @@ func shellSidebar(a *app.App, win *app.BrowserWindow, connUI *connectionUI, sett
 		// any number of pinned directories stays reachable without pushing
 		// the profile list or 管理连接… out of the window.
 		mgo.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
-			shellQuickAccessSection(a, win)
+			shellQuickAccessSection(a, win, activeTab)
 			sectionLabel("已保存的连接")
 			mgo.Show(func() bool { return len(a.Profiles.Get()) == 0 }, func() {
 				mgo.Text("还没有保存的连接").Style(
 					s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(4, 8),
 				)
 			})
+			disconnectedDisabled := func() bool { return a.Phase.Get() != app.PhaseDisconnected }
+			disconnectedTooltip := func(summary string) func() string {
+				return func() string {
+					if a.Phase.Get() != app.PhaseDisconnected {
+						return connNeedDisconnectMsg
+					}
+					return summary
+				}
+			}
 			mgo.For(a.Profiles, func(p config.Connection) string { return p.ID }, func(p config.Connection) {
 				profile := p
 				name := config.DisplayName(profile)
@@ -63,20 +72,12 @@ func shellSidebar(a *app.App, win *app.BrowserWindow, connUI *connectionUI, sett
 					return ap != nil && ap.ID == profile.ID
 				}
 				mgo.Button("").Label(name).Checked(active).
-					Tooltip(func() string {
-						if a.Phase.Get() != app.PhaseDisconnected {
-							return connNeedDisconnectMsg
-						}
-						return summary
-					}).
-					Disabled(func() bool { return a.Phase.Get() != app.PhaseDisconnected }).
+					Tooltip(disconnectedTooltip(summary)).
+					Disabled(disconnectedDisabled).
 					OnClick(func() { connUI.openProfile(profile) }).
 					Style(styleNavRow, s.Dynamic(func() s.Attr {
 						if active() {
-							return s.Of(
-								s.Background(colAccentSoft), s.TextColor(s.Palette.Accent),
-								s.Hover(s.Background(colAccentSoftHover)), s.Pressed(s.Background(colAccentSoftPress)),
-							)
+							return styleAccentActive
 						}
 						return s.Attr{}
 					})).Children(func() {
@@ -153,10 +154,7 @@ func sidebarConnectButton(a *app.App, connUI *connectionUI) {
 			}
 		}).Style(styleNavRow, s.Dynamic(func() s.Attr {
 		if a.Phase.Get() == app.PhaseDisconnected {
-			return s.Of(
-				s.Background(colAccentSoft), s.TextColor(s.Palette.Accent),
-				s.Hover(s.Background(colAccentSoftHover)), s.Pressed(s.Background(colAccentSoftPress)),
-			)
+			return styleAccentActive
 		}
 		return s.Attr{}
 	})).Children(func() {

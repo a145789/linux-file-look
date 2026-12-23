@@ -47,7 +47,42 @@ var (
 		s.Background(colInputBg), s.BorderWidth(1), s.BorderColor(colDivider),
 		s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
 	)
+	styleAccentActive = s.Of(
+		s.Background(colAccentSoft), s.TextColor(s.Palette.Accent),
+		s.Hover(s.Background(colAccentSoftHover)), s.Pressed(s.Background(colAccentSoftPress)),
+	)
+	styleDialogPanel = s.Of(
+		s.Padding(0), s.Gap(0), s.Radius(12), s.Overflow(s.Clip),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider),
+	)
 )
+
+func inlineErrorRow(message *mgo.Signal[string]) {
+	mgo.Row().Role(mgo.RoleAlert).Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Start)).Children(func() {
+		mgo.Icon(icoAlertCircle).Style(s.FontSize(14), s.TextColor(s.Palette.Danger), s.NoShrink(true))
+		mgo.Text(message).Style(s.FontSize(12), s.TextColor(s.Palette.Danger), s.LineHeight(1.4), s.Grow(1), s.MinWidth(0))
+	})
+}
+
+func dialogHeader(icon *mgo.SVG, title, subtitle, closeLabel string, onClose func()) {
+	mgo.Row().Style(
+		s.Width(s.Fill), s.NoShrink(true), s.Padding(14, 20), s.Gap(12), s.Align(s.Center),
+		s.Background(s.Palette.Surface), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+	).Children(func() {
+		mgo.Box().Style(
+			s.Width(38), s.Height(38), s.Radius(9), s.Background(colAccentSoft),
+			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		).Children(func() {
+			mgo.Icon(icon).Style(s.FontSize(20), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+		})
+		mgo.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+			mgo.Text(title).Style(s.FontSize(18), s.FontWeight(s.Semibold), s.SingleLine(true))
+			mgo.Text(subtitle).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+		})
+		ghostIconButton(icoClose, closeLabel, "关闭", nil, onClose).
+			Style(s.Width(30), s.Height(30))
+	})
+}
 
 func ghostIconButton(icon *mgo.SVG, label, tip string, disabled func() bool, click func()) mgo.Element {
 	btn := mgo.Button("").Label(label).Tooltip(tip).OnClick(click).Style(styleGhostIconButton)
@@ -74,10 +109,7 @@ func toolbarToggleButton(icon *mgo.SVG, label, tip string, checked func() bool, 
 	return mgo.Button("").Label(label).Tooltip(tip).Checked(checked).OnClick(click).
 		Style(styleCommandButton, s.Dynamic(func() s.Attr {
 			if checked() {
-				return s.Of(
-					s.Background(colAccentSoft), s.TextColor(s.Palette.Accent),
-					s.Hover(s.Background(colAccentSoftHover)), s.Pressed(s.Background(colAccentSoftPress)),
-				)
+				return styleAccentActive
 			}
 			return s.Attr{}
 		})).Children(func() {
@@ -92,10 +124,7 @@ func viewModeButton(icon *mgo.SVG, label, tip string, checked func() bool, click
 	return mgo.Button("").Label(label).Tooltip(tip).Checked(checked).OnClick(click).
 		Style(styleViewModeButton, s.Dynamic(func() s.Attr {
 			if checked() {
-				return s.Of(
-					s.Background(colAccentSoft), s.TextColor(s.Palette.Accent),
-					s.Hover(s.Background(colAccentSoftHover)), s.Pressed(s.Background(colAccentSoftPress)),
-				)
+				return styleAccentActive
 			}
 			return s.Attr{}
 		})).Children(func() {

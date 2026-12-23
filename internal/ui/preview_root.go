@@ -76,15 +76,14 @@ func previewHeader(a *app.App, v *app.Viewer) {
 			}
 			return previewHeaderKey{hasEntry: true, name: p.Name}
 		}, func(k previewHeaderKey) {
+			bg := colAccentSoft
+			if k.hasEntry {
+				bg = colTileBg
+			}
 			mgo.Box().Style(
 				s.Width(36), s.Height(36), s.Radius(9), s.NoShrink(true),
 				s.Align(s.Center), s.Justify(s.Center),
-				s.Background(func() s.Color {
-					if k.hasEntry {
-						return colTileBg
-					}
-					return colAccentSoft
-				}),
+				s.Background(bg),
 			).Children(func() {
 				if !k.hasEntry {
 					mgo.Icon(icoPanelRight).Style(s.FontSize(18), s.TextColor(s.Palette.Accent), s.NoShrink(true))

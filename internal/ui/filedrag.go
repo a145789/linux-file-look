@@ -253,7 +253,12 @@ func (d *fileDragController) immediateDone(result transfer.Result) {
 		return
 	}
 	rec := d.immediate[0]
-	d.immediate = d.immediate[1:]
+	d.immediate[0] = nil
+	if len(d.immediate) == 1 {
+		d.immediate = d.immediate[:0]
+	} else {
+		d.immediate = d.immediate[1:]
+	}
 	rec.finish()
 	if d.closed || rec.empty {
 		// The placeholder drag carried no data on purpose; staging continues.
@@ -292,7 +297,7 @@ func dragOutEntries(tab *app.BrowserTab, entry remote.Entry) []remote.Entry {
 		return nil
 	}
 	keys := tab.Selected.PeekKeys()
-	if len(keys) == 0 {
+	if len(keys) <= 1 {
 		return []remote.Entry{entry}
 	}
 	selected := make(map[string]struct{}, len(keys))

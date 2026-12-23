@@ -34,8 +34,9 @@ func (u *uploadUI) Dialogs() {
 			u.open.Set(true)
 			return
 		}
+		u.open.Set(false)
 		if req == nil {
-			u.open.Set(false)
+			u.prompt.Set(nil)
 		}
 	})
 	mgo.Watch(u.open.Get, func(open, prev bool) {
@@ -47,6 +48,7 @@ func (u *uploadUI) Dialogs() {
 		if req := u.prompt.Peek(); req != nil && u.a.UploadPrompt.Peek() == req {
 			u.a.AnswerUploadPrompt(false)
 		}
+		u.prompt.Set(nil)
 	})
 	mgo.Dialog(u.open, u.dialog)
 }
@@ -60,16 +62,13 @@ func (u *uploadUI) close() {
 	if req := u.prompt.Peek(); req != nil && req.WindowID == u.windowID && u.a.UploadPrompt.Peek() == req {
 		u.a.AnswerUploadPrompt(false)
 	}
+	u.prompt.Set(nil)
 	u.open.Set(false)
 }
 
 func (u *uploadUI) dialog(panel mgo.Element) {
 	panel.Label("覆盖远端文件")
-	panel.Style(
-		s.Width(540), s.MaxWidth(s.Percent(94)), s.Padding(0), s.Gap(0),
-		s.Radius(12), s.Overflow(s.Clip), s.Background(s.Palette.Surface),
-		s.BorderWidth(1), s.BorderColor(colDivider),
-	)
+	panel.Style(s.Width(540), s.MaxWidth(s.Percent(94)), styleDialogPanel)
 	mgo.Column().Style(s.Width(s.Fill), s.Gap(0), s.Background(s.Palette.Surface)).Children(func() {
 		mgo.DynamicOn(func() *app.UploadPrompt { return u.prompt.Get() }, func(req *app.UploadPrompt) {
 			if req == nil {

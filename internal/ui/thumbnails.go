@@ -16,6 +16,14 @@ func fileVisualForCell(a *app.App, tab *app.BrowserTab, e remote.Entry) {
 	fileVisualForSlot(a, tab, e, 22, 19, 4, false)
 }
 
+var (
+	styleThumbSlotBase = s.Of(
+		s.NoShrink(true), s.Background(colThumbSlotBg),
+		s.Align(s.Center), s.Justify(s.Center), s.Overflow(s.Clip),
+	)
+	styleThumbFrameBorder = s.Of(s.BorderWidth(1), s.BorderColor(colDivider))
+)
+
 // fileVisualForSlot renders either the prepared thumbnail or the original
 // flat file/folder icon inside a fixed square slot. framed adds the subtle
 // card edge used by the large-icon grid; the 22 DIP list slot keeps its
@@ -32,15 +40,11 @@ func fileVisualForSlot(a *app.App, tab *app.BrowserTab, e remote.Entry, slotSize
 		return a.ThumbnailFor(tab, e)
 	}, func(v app.ThumbnailView) {
 		if v.Bitmap != nil {
-			attrs := []s.Attr{
-				s.Width(slotSize), s.Height(slotSize), s.NoShrink(true), s.Radius(radius),
-				s.Background(colThumbSlotBg), s.Align(s.Center), s.Justify(s.Center),
-				s.Overflow(s.Clip),
-			}
+			box := mgo.Box().Style(styleThumbSlotBase, s.Width(slotSize), s.Height(slotSize), s.Radius(radius))
 			if framed {
-				attrs = append(attrs, s.BorderWidth(1), s.BorderColor(colDivider))
+				box = box.Style(styleThumbFrameBorder)
 			}
-			mgo.Box().Style(attrs...).AccessHidden(true).Children(func() {
+			box.AccessHidden(true).Children(func() {
 				mgo.Image(v.Bitmap).Fit(mgo.Contain).Style(s.Width(slotSize), s.Height(slotSize))
 			})
 			return

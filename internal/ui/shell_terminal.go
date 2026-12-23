@@ -32,33 +32,10 @@ func shellWindowRoot(sess *app.ShellSession, term *terminal.Terminal, onClosed f
 // tears the session down. In a ui.Tester there is no native window, so only
 // the app model is updated.
 func (m *windowManager) onShellOpened(sess *app.ShellSession) {
-	if m == nil || sess == nil {
+	if m == nil || sess == nil || !m.focusOrPrepare(m.shells, sess.ID) {
 		return
 	}
-	m.mu.Lock()
-	if !m.native {
-		m.mu.Unlock()
-		return
-	}
-	existing := m.shells[sess.ID]
-	m.mu.Unlock()
-	if existing != nil {
-		if !existing.IsDestroyed() {
-			focusNative(existing)
-			return
-		}
-		m.mu.Lock()
-		if m.shells[sess.ID] == existing {
-			delete(m.shells, sess.ID)
-		}
-		m.mu.Unlock()
-	}
-
-	bx, by := m.originPosition()
-	m.mu.Lock()
-	m.cascade++
-	off := 26 * ((m.cascade-1)%6 + 1)
-	m.mu.Unlock()
+	pos := m.nextCascadePoint()
 
 	// OnExit runs on the terminal's goroutine. Wait until the native window
 	// exists before closing it, and let the root cleanup close the session on
@@ -86,7 +63,7 @@ func (m *windowManager) onShellOpened(sess *app.ShellSession) {
 		Height:    560,
 		MinWidth:  480,
 		MinHeight: 300,
-		Position:  &mygo.Point{X: bx + off, Y: by + off},
+		Position:  &pos,
 		Content:   mgo.View(shellWindowRoot(sess, term, func() { m.forgetShell(sess.ID) })),
 	}
 	win = mygo.NewWindow(opts)
@@ -105,9 +82,7 @@ func (m *windowManager) onShellOpened(sess *app.ShellSession) {
 // forgetShell removes a shell window from the manager table without closing
 // it. Called from the terminal root's cleanup first.
 func (m *windowManager) forgetShell(id string) {
-	m.mu.Lock()
-	delete(m.shells, id)
-	m.mu.Unlock()
+	m.forgetWindowEntry(m.shells, id)
 }
 
 // onShellClosed is the app's shell-closed hook: the app closed a shell
@@ -117,11 +92,5 @@ func (m *windowManager) onShellClosed(sess *app.ShellSession) {
 	if m == nil || sess == nil {
 		return
 	}
-	m.mu.Lock()
-	win := m.shells[sess.ID]
-	delete(m.shells, sess.ID)
-	m.mu.Unlock()
-	if win != nil {
-		win.Close()
-	}
+	m.closeWindowEntry(m.shells, sess.ID)
 }

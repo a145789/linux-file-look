@@ -3,11 +3,24 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
+)
+
+var (
+	styleStatusCard = s.Of(
+		s.Height(24), s.Padding(0, 8), s.Gap(7), s.Align(s.Center), s.NoShrink(true),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(6),
+	)
+	styleStatusCancelButton = s.Of(
+		s.NoWrap(true), s.Shrink(0), s.Height(20), s.Padding(0, 7), s.Radius(5),
+		s.Background(s.Transparent), s.BorderWidth(0),
+		s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
+	)
 )
 
 // shellStatusBar is the quiet footer: a status dot and connection text at the
@@ -36,49 +49,50 @@ func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 				}
 			}),
 		).AccessHidden(true)
-		mgo.Text(func() string { return shellConnectionStatusText(a) }).
-			Tooltip(func() string { return shellConnectionStatusText(a) }).
+		connStatus := mgo.NewMemo(func() string { return shellConnectionStatusText(a) })
+		mgo.Text(connStatus.Get).
+			Tooltip(connStatus.Get).
 			Style(s.NoWrap(true), s.SingleLine(true), s.MaxWidth(260), s.TextColor(s.Palette.TextMuted))
 		mgo.Box().Style(s.Width(1), s.Height(12), s.NoShrink(true), s.Background(colDivider)).AccessHidden(true)
 		mgo.Text(func() string { return shellCountsText(a, tab) }).
 			Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
 		mgo.Row().Style(s.Grow(1), s.Justify(s.End), s.Align(s.Center), s.Gap(8)).Children(func() {
 			mgo.Show(func() bool { return a.Upload.Get() != nil }, func() {
-				mgo.Row().Style(
-					s.Height(24), s.Padding(0, 8), s.Gap(7), s.Align(s.Center), s.NoShrink(true),
-					s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(6),
-				).Children(func() {
+				uploadName := mgo.NewMemo(func() string {
+					if u := a.Upload.Get(); u != nil {
+						if u.Name == "" {
+							return "正在准备上传…"
+						}
+						return shellEllipsizeMiddle(u.Name, 18)
+					}
+					return ""
+				})
+				uploadTip := mgo.NewMemo(func() string {
+					if u := a.Upload.Get(); u != nil {
+						if u.Dest != "" {
+							return u.Dest
+						}
+						return "上传到 " + u.Dir
+					}
+					return ""
+				})
+				uploadCount := mgo.NewMemo(func() string {
+					if u := a.Upload.Get(); u != nil && u.Name != "" && u.Count > 1 {
+						return fmt.Sprintf("%d/%d", u.Index, u.Count)
+					}
+					return ""
+				})
+				uploadCanceling := mgo.NewMemo(func() bool {
+					u := a.Upload.Get()
+					return u == nil || u.Canceling
+				})
+				mgo.Row().Style(styleStatusCard).Children(func() {
 					mgo.Icon(icoUpload).Style(s.FontSize(13), s.TextColor(s.Palette.Accent), s.NoShrink(true))
-					mgo.Text(func() string {
-						if u := a.Upload.Get(); u != nil {
-							if u.Name == "" {
-								return "正在准备上传…"
-							}
-							return shellEllipsizeMiddle(u.Name, 18)
-						}
-						return ""
-					}).Style(
+					mgo.Text(uploadName.Get).Style(
 						s.NoShrink(true), s.NoWrap(true), s.SingleLine(true), s.FontWeight(s.Medium),
-					).Tooltip(func() string {
-						if u := a.Upload.Get(); u != nil {
-							if u.Dest != "" {
-								return u.Dest
-							}
-							return "上传到 " + u.Dir
-						}
-						return ""
-					})
-					mgo.Show(func() bool {
-						u := a.Upload.Get()
-						return u != nil && u.Name != "" && u.Count > 1
-					}, func() {
-						mgo.Text(func() string {
-							u := a.Upload.Get()
-							if u == nil {
-								return ""
-							}
-							return fmt.Sprintf("%d/%d", u.Index, u.Count)
-						}).Style(s.NoShrink(true), s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
+					).Tooltip(uploadTip.Get)
+					mgo.Show(func() bool { return uploadCount.Get() != "" }, func() {
+						mgo.Text(uploadCount.Get).Style(s.NoShrink(true), s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
 					})
 					mgo.Text(func() string {
 						u := a.Upload.Get()
@@ -100,37 +114,32 @@ func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 						}
 						return "取消上传"
 					}).Tooltip("取消当前上传").
-						Disabled(func() bool {
-							u := a.Upload.Get()
-							return u == nil || u.Canceling
-						}).
+						Disabled(uploadCanceling.Get).
 						OnClick(a.CancelUpload).
-						Style(
-							s.NoWrap(true), s.Shrink(0), s.Height(20), s.Padding(0, 7), s.Radius(5),
-							s.Background(s.Transparent), s.BorderWidth(0),
-							s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
-						)
+						Style(styleStatusCancelButton)
 				})
 			})
 			mgo.Show(func() bool { return a.Download.Get() != nil }, func() {
-				mgo.Row().Style(
-					s.Height(24), s.Padding(0, 8), s.Gap(7), s.Align(s.Center), s.NoShrink(true),
-					s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(6),
-				).Children(func() {
-					mgo.Text(func() string {
-						if d := a.Download.Get(); d != nil {
-							return shellEllipsizeMiddle(d.Name, 18)
-						}
-						return ""
-					}).Style(
+				downloadName := mgo.NewMemo(func() string {
+					if d := a.Download.Get(); d != nil {
+						return shellEllipsizeMiddle(d.Name, 18)
+					}
+					return ""
+				})
+				downloadTip := mgo.NewMemo(func() string {
+					if d := a.Download.Get(); d != nil {
+						return d.Dest
+					}
+					return ""
+				})
+				downloadCanceling := mgo.NewMemo(func() bool {
+					d := a.Download.Get()
+					return d == nil || d.Canceling
+				})
+				mgo.Row().Style(styleStatusCard).Children(func() {
+					mgo.Text(downloadName.Get).Style(
 						s.NoShrink(true), s.NoWrap(true), s.SingleLine(true), s.FontWeight(s.Medium),
-					).
-						Tooltip(func() string {
-							if d := a.Download.Get(); d != nil {
-								return d.Dest
-							}
-							return ""
-						})
+					).Tooltip(downloadTip.Get)
 					mgo.Text(func() string {
 						d := a.Download.Get()
 						if d != nil {
@@ -150,16 +159,9 @@ func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 						}
 						return "取消"
 					}).Tooltip("取消当前下载").
-						Disabled(func() bool {
-							d := a.Download.Get()
-							return d == nil || d.Canceling
-						}).
+						Disabled(downloadCanceling.Get).
 						OnClick(a.CancelDownload).
-						Style(
-							s.NoWrap(true), s.Shrink(0), s.Height(20), s.Padding(0, 7), s.Radius(5),
-							s.Background(s.Transparent), s.BorderWidth(0),
-							s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
-						)
+						Style(styleStatusCancelButton)
 				})
 			})
 		})
@@ -222,10 +224,10 @@ func shellByteAmount(written, total int64, unknown bool) string {
 // beginning and the extension visible. The full name is still available as
 // the tooltip.
 func shellEllipsizeMiddle(text string, maxRunes int) string {
-	runes := []rune(text)
-	if len(runes) <= maxRunes || maxRunes < 3 {
+	if maxRunes < 3 || len(text) <= maxRunes || utf8.RuneCountInString(text) <= maxRunes {
 		return text
 	}
+	runes := []rune(text)
 	head := (maxRunes - 1) / 2
 	tail := maxRunes - 1 - head
 	return string(runes[:head]) + "…" + string(runes[len(runes)-tail:])

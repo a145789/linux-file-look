@@ -35,20 +35,20 @@ func quickAccessRowMenu(a *app.App, dir string) func(m *mgo.Menu) {
 // never listed. Each row navigates the window's active tab; rows are disabled
 // whenever the app is not connected. It follows the active tab through
 // bindings, so it is not rebuilt when another tab becomes active.
-func shellQuickAccessSection(a *app.App, win *app.BrowserWindow) {
+func shellQuickAccessSection(a *app.App, win *app.BrowserWindow, activeTab *mgo.Memo[*app.BrowserTab]) {
 	mgo.Show(func() bool { return len(a.QuickAccessPaths.Get()) > 0 }, func() {
 		mgo.Text("快速访问").Style(
 			s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
 			s.Padding(6, 8, 4, 8), s.NoWrap(true),
 		)
+		disabled := func() bool { return a.Phase.Get() != app.PhaseConnected }
 		mgo.For(a.QuickAccessPaths, func(p string) string { return p }, func(p string) {
 			dir := p
 			name := quickAccessLabel(dir)
 			current := func() bool {
-				tab := win.ActiveTab()
+				tab := activeTab.Get()
 				return tab != nil && tab.CurrentPath.Get() == dir
 			}
-			disabled := func() bool { return a.Phase.Get() != app.PhaseConnected }
 			mgo.Button("").Label(name).Tooltip(dir).Checked(current).Disabled(disabled).
 				OnClick(func() {
 					if tab := win.ActiveTabPeek(); tab != nil {
@@ -58,10 +58,7 @@ func shellQuickAccessSection(a *app.App, win *app.BrowserWindow) {
 				ContextMenu(quickAccessRowMenu(a, dir)).
 				Style(styleNavRow, s.Dynamic(func() s.Attr {
 					if current() {
-						return s.Of(
-							s.Background(colAccentSoft), s.TextColor(s.Palette.Accent),
-							s.Hover(s.Background(colAccentSoftHover)), s.Pressed(s.Background(colAccentSoftPress)),
-						)
+						return styleAccentActive
 					}
 					return s.Attr{}
 				})).Children(func() {
@@ -96,6 +93,32 @@ func quickAccessMenuTarget(a *app.App, tab *app.BrowserTab, target *remote.Entry
 		return "", false
 	}
 	keys := tab.Selected.PeekKeys()
+	var single remote.Entry
+	hasSingle := false
+	if len(keys) == 1 {
+		for _, e := range tab.Entries.Peek() {
+			if e.Path == keys[0] {
+				single, hasSingle = e, true
+				break
+			}
+		}
+	}
+	return quickAccessMenuTargetWith(a, tab, target, keys, single, hasSingle)
+}
+
+func quickAccessMenuTargetWith(a *app.App, tab *app.BrowserTab, target *remote.Entry, keys []string, single remote.Entry, hasSingle bool) (dir string, show bool) {
+	if target != nil {
+		if target.IsDir && target.Path != "" {
+			return target.Path, true
+		}
+		return "", false
+	}
+	if a.Phase.Peek() != app.PhaseConnected {
+		return "", true
+	}
+	if tab.NavPhase.Peek() != app.NavReady {
+		return "", false
+	}
 	switch len(keys) {
 	case 0:
 		if current := tab.CurrentPath.Peek(); current != "" {
@@ -103,14 +126,8 @@ func quickAccessMenuTarget(a *app.App, tab *app.BrowserTab, target *remote.Entry
 		}
 		return "", false
 	case 1:
-		for _, e := range tab.Entries.Peek() {
-			if e.Path != keys[0] {
-				continue
-			}
-			if e.IsDir {
-				return e.Path, true
-			}
-			return "", false
+		if hasSingle && single.IsDir {
+			return single.Path, true
 		}
 		return "", false
 	default:
@@ -123,8 +140,8 @@ func quickAccessMenuTarget(a *app.App, tab *app.BrowserTab, target *remote.Entry
 // are built once as they open and do not follow signals. It is called from
 // one short paragraph in shellMenuBuilder so other menu items can be added or
 // reordered independently.
-func shellQuickAccessMenuItem(a *app.App, tab *app.BrowserTab, m *mgo.Menu, target *remote.Entry) {
-	dir, show := quickAccessMenuTarget(a, tab, target)
+func shellQuickAccessMenuItem(a *app.App, tab *app.BrowserTab, m *mgo.Menu, target *remote.Entry, keys []string, single remote.Entry, hasSingle bool) {
+	dir, show := quickAccessMenuTargetWith(a, tab, target, keys, single, hasSingle)
 	if !show {
 		return
 	}

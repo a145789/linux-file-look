@@ -37,6 +37,13 @@ func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dropOv
 		tab.SyncSelection(keys)
 	}, nil)
 
+	// Hoist the sorted listing memo outside the view-mode switch so toggling
+	// between Details and Large Icons shares one immutable sorted snapshot
+	// without re-sorting or re-allocating.
+	sorted := mgo.NewMemoFunc(func() []remote.Entry {
+		return app.SortEntries(tab.Entries.Get(), tab.SortOrder.Get())
+	}, slices.Equal)
+
 	pane := mgo.Column().Style(
 		s.Width(s.Fill), s.Height(s.Fill),
 		s.Background(s.Palette.Surface),
@@ -70,9 +77,9 @@ func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dropOv
 					if st.empty {
 						shellEmptyFolderPane()
 					} else if st.view == app.ViewLargeIcons {
-						shellFileGrid(a, tab, connUI, dragCtl)
+						shellFileGrid(a, tab, sorted, connUI, dragCtl)
 					} else {
-						shellFileTable(a, tab, connUI, dragCtl)
+						shellFileTable(a, tab, sorted, connUI, dragCtl)
 					}
 				default:
 					// Idle and Loading: never keep the old folder's rows.
@@ -187,69 +194,87 @@ func shellNavErrorPane(a *app.App, tab *app.BrowserTab) {
 		})
 }
 
+var (
+	shellFileTableColumns = []mgo.TableColumn{
+		{ID: "name", Title: "名称", Width: 0, MinWidth: 150, Sortable: true},
+		{ID: "modified", Title: "修改时间", Width: 148, MinWidth: 112, Sortable: true},
+		{ID: "type", Title: "类型", Width: 92, MinWidth: 68, Sortable: true},
+		{ID: "size", Title: "大小", Width: 88, MinWidth: 64, Align: s.End, Sortable: true},
+	}
+	styleListCellRow = s.Of(
+		s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Align(s.Center), s.Gap(4),
+	)
+	styleListCellIconBox = s.Of(
+		s.Padding(2), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center),
+	)
+	styleListCellName = s.Of(
+		s.MinWidth(0), s.Shrink(1), s.NoWrap(true), s.SingleLine(true),
+	)
+	styleListCellMuted = s.Of(
+		s.NoWrap(true), s.SingleLine(true), s.Opacity(0.82),
+	)
+	styleDragHandle = s.Cursor(s.CursorGrab)
+)
+
+const (
+	dragHandleIconTooltip = "按住拖动到资源管理器或桌面可复制"
+	dragHandleNameSuffix  = "（按住拖动可复制到本地）"
+)
+
+func attachFileDrag(el mgo.Element, dragData func() transfer.Data, opts transfer.DragOptions) mgo.Element {
+	if dragData == nil {
+		return el
+	}
+	return el.Style(styleDragHandle).DragDataFrom(dragData, opts)
+}
+
+func fileDragHandle(dragCtl *fileDragController, tab *app.BrowserTab, entry remote.Entry, opts transfer.DragOptions) (draggable bool, attach func(mgo.Element) mgo.Element, nameTip string) {
+	if dragCtl == nil || !app.IsOrdinaryFile(entry) {
+		return false, func(el mgo.Element) mgo.Element { return el }, entry.Name
+	}
+	// Allocate one drag-data closure per mounted row/cell and share it across
+	// both the icon and filename handles.
+	dragData := dragCtl.dragDataFor(tab, entry)
+	return true, func(el mgo.Element) mgo.Element {
+		return attachFileDrag(el, dragData, opts)
+	}, entry.Name + dragHandleNameSuffix
+}
+
 // shellFileTable is the virtualized details table for the active tab's folder.
 // Pressing and sliding over rows selects a range (DragSelect). The file icon
 // and file name of an ordinary file row are the drag handles for dragging
 // files out to Windows Explorer or the desktop; the name text hugs short
 // names and shrinks only when it is too long for the column, so the blank
 // space after a short name still drag-selects.
-func shellFileTable(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dragCtl *fileDragController) {
-	sorted := mgo.NewMemoFunc(func() []remote.Entry {
-		return app.SortEntries(tab.Entries.Get(), tab.SortOrder.Get())
-	}, slices.Equal)
-
-	cols := []mgo.TableColumn{
-		{ID: "name", Title: "名称", Width: 0, MinWidth: 150, Sortable: true},
-		{ID: "modified", Title: "修改时间", Width: 148, MinWidth: 112, Sortable: true},
-		{ID: "type", Title: "类型", Width: 92, MinWidth: 68, Sortable: true},
-		{ID: "size", Title: "大小", Width: 88, MinWidth: 64, Align: s.End, Sortable: true},
+func shellFileTable(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.Entry], connUI *connectionUI, dragCtl *fileDragController) {
+	var dragOpts transfer.DragOptions
+	if dragCtl != nil {
+		dragOpts = transfer.DragOptions{
+			Operations: transfer.Copy,
+			Done:       dragCtl.immediateDone,
+		}
 	}
 
 	cell := func(e remote.Entry, col int) {
 		switch col {
 		case 0:
-			// The file icon and the file name are drag handles for dragging
-			// ordinary files out to Explorer or the desktop. The rest of the
-			// row keeps the table's drag-select gesture for choosing a range;
-			// the name text hugs short names and shrinks only when the name
-			// is too long for the column.
-			draggable := dragCtl != nil && app.IsOrdinaryFile(e)
-			asHandle := func(el mgo.Element) mgo.Element {
-				if !draggable {
-					return el
-				}
-				return el.Style(s.Cursor(s.CursorGrab)).
-					DragDataFrom(dragCtl.dragDataFor(tab, e), transfer.DragOptions{
-						Operations: transfer.Copy,
-						Done:       dragCtl.immediateDone,
-					})
-			}
-			mgo.Row().Style(
-				s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Align(s.Center), s.Gap(4),
-			).Children(func() {
-				icon := mgo.Box().Style(
-					s.Padding(2), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center),
-				)
+			draggable, asHandle, nameTip := fileDragHandle(dragCtl, tab, e, dragOpts)
+			mgo.Row().Style(styleListCellRow).Children(func() {
+				icon := mgo.Box().Style(styleListCellIconBox)
 				if draggable {
-					icon = icon.Tooltip("按住拖动到资源管理器或桌面可复制")
+					icon = icon.Tooltip(dragHandleIconTooltip)
 				}
 				icon = asHandle(icon)
 				icon.Children(func() { fileVisualForCell(a, tab, e) })
-				name := mgo.Text(e.Name).
-					Style(s.MinWidth(0), s.Shrink(1), s.NoWrap(true), s.SingleLine(true))
-				if draggable {
-					name = name.Tooltip(e.Name + "（按住拖动可复制到本地）")
-				} else {
-					name = name.Tooltip(e.Name)
-				}
+				name := mgo.Text(e.Name).Style(styleListCellName).Tooltip(nameTip)
 				asHandle(name)
 			})
 		case 1:
-			mgo.Text(app.FormatModified(e.ModTime)).Style(s.NoWrap(true), s.SingleLine(true), s.Opacity(0.82))
+			mgo.Text(app.FormatModified(e.ModTime)).Style(styleListCellMuted)
 		case 2:
-			mgo.Text(app.EntryTypeLabel(e)).Style(s.NoWrap(true), s.SingleLine(true), s.Opacity(0.82))
+			mgo.Text(app.EntryTypeLabel(e)).Style(styleListCellMuted)
 		case 3:
-			mgo.Text(app.FormatSize(e.Size, e.IsDir)).Style(s.NoWrap(true), s.SingleLine(true), s.Opacity(0.82))
+			mgo.Text(app.FormatSize(e.Size, e.IsDir)).Style(styleListCellMuted)
 		}
 	}
 
@@ -257,7 +282,7 @@ func shellFileTable(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dragC
 		s.Width(s.Fill), s.Height(s.Fill), s.Padding(6, 8, 0, 8),
 		s.Background(s.Palette.Surface),
 	).Children(func() {
-		tb := mgo.Table(sorted, func(e remote.Entry) string { return e.Path }, cols, cell).
+		tb := mgo.Table(sorted, func(e remote.Entry) string { return e.Path }, shellFileTableColumns, cell).
 			Sort(tab.SortOrder).
 			SelectMany(tab.Selected).
 			DragSelect().

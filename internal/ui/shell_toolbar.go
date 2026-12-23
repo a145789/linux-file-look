@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"unicode/utf8"
+
 	s "github.com/egoist/mygo/style"
 	mgo "github.com/egoist/mygo/ui"
 
@@ -40,6 +42,7 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 		editing.Set(false)
 		draft.Set("")
 		editErr.Set("")
+		addressInput = nil
 	}
 
 	startEdit := func() {
@@ -52,7 +55,7 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 		mgo.Flush()
 		if addressInput != nil {
 			addressInput.Focus()
-			addressInput.SetTextSelection(0, len([]rune(draft.Peek())))
+			addressInput.SetTextSelection(0, utf8.RuneCountInString(draft.Peek()))
 		}
 	}
 
@@ -134,6 +137,11 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 						s.Padding(0, 5), s.Background(s.Transparent), s.BorderWidth(0), s.Radius(6),
 					)
 					addressInput = input
+					mgo.OnCleanup(func() {
+						if addressInput == input {
+							addressInput = nil
+						}
+					})
 				}, func() {
 					mgo.Row().OnClick(startEdit).Style(
 						s.Width(s.Fill), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(1),

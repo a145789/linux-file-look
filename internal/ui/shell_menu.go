@@ -13,8 +13,7 @@ import (
 // selectedPreviewEntries returns the selected ordinary files of tab in listing
 // order. Known-binary names stay in the list so the opener can skip them and
 // report one notice with their count.
-func selectedPreviewEntries(tab *app.BrowserTab) []remote.Entry {
-	keys := tab.Selected.PeekKeys()
+func selectedPreviewEntries(tab *app.BrowserTab, keys []string) []remote.Entry {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -43,19 +42,17 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 		phase := a.Phase.Peek()
 		nav := tab.NavPhase.Peek()
 		connected := phase == app.PhaseConnected
+		keys := tab.Selected.PeekKeys()
 
 		entry := remote.Entry{}
 		hasTarget := false
 		if target != nil {
 			entry, hasTarget = *target, true
-		} else if connected && nav == app.NavReady {
-			keys := tab.Selected.PeekKeys()
-			if len(keys) == 1 {
-				for _, e := range tab.Entries.Peek() {
-					if e.Path == keys[0] {
-						entry, hasTarget = e, true
-						break
-					}
+		} else if connected && nav == app.NavReady && len(keys) == 1 {
+			for _, e := range tab.Entries.Peek() {
+				if e.Path == keys[0] {
+					entry, hasTarget = e, true
+					break
 				}
 			}
 		}
@@ -115,21 +112,32 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 				})
 		}
 		// Quick Access pin/unpin for directory targets (shell_quickaccess.go).
-		shellQuickAccessMenuItem(a, tab, m, target)
+		shellQuickAccessMenuItem(a, tab, m, target, keys, entry, hasTarget)
 
-		if connected && nav == app.NavReady {
-			if entries := selectedPreviewEntries(tab); len(entries) > 1 {
+		if connected && nav == app.NavReady && len(keys) > 1 {
+			if entries := selectedPreviewEntries(tab, keys); len(entries) > 1 {
 				m.Item(fmt.Sprintf("在新窗口预览所选（%d 个）", len(entries))).
 					OnClick(func() { a.OpenPreviewEntriesForTab(tab, entries) })
 			}
 		}
 
+		canDownload := false
+		if connected && a.Download.Peek() == nil && len(keys) == 1 {
+			switch {
+			case target != nil && target.Path == keys[0]:
+				canDownload = app.IsOrdinaryFile(*target)
+			case target == nil && nav == app.NavReady && hasTarget:
+				canDownload = app.IsOrdinaryFile(entry)
+			default:
+				_, canDownload = tab.DownloadCandidate()
+			}
+		}
 		m.Item("下载到本地…").
-			Disabled(!tab.CanDownload()).
+			Disabled(!canDownload).
 			OnClick(func() { startDownloadDialogForTab(a, tab) })
 
 		m.Item("复制远程路径").
-			Disabled(!connected || len(tab.Selected.PeekKeys()) == 0).
+			Disabled(!connected || len(keys) == 0).
 			OnClick(func() { copySelectedPaths(a, tab) })
 
 		m.Item("刷新").

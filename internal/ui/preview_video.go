@@ -225,13 +225,29 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 					OnPress(onPress).
 					OnKey(onKey)
 			})
-			mgo.Text(func() string {
-				pos := p.Position()
-				posText := "00:00"
-				if pos > 0 {
-					posText = formatDuration(pos)
+			type videoClockKey struct{ posSec, durSec int64 }
+			clock := mgo.NewMemo(func() videoClockKey {
+				posSec := int64(0)
+				if pos := p.Position(); pos > 0 {
+					posSec = int64(pos / time.Second)
 				}
-				return posText + " / " + formatDuration(p.Duration())
+				durSec := int64(-1)
+				if dur := p.Duration(); dur > 0 {
+					durSec = int64(dur / time.Second)
+				}
+				return videoClockKey{posSec: posSec, durSec: durSec}
+			})
+			mgo.Text(func() string {
+				k := clock.Get()
+				posText := "00:00"
+				if k.posSec > 0 {
+					posText = formatDuration(time.Duration(k.posSec) * time.Second)
+				}
+				dur := time.Duration(0)
+				if k.durSec > 0 {
+					dur = time.Duration(k.durSec) * time.Second
+				}
+				return posText + " / " + formatDuration(dur)
 			}).Style(
 				s.Font("monospace"), s.FontSize(12), s.TextColor(s.Palette.TextMuted),
 				s.NoWrap(true), s.NoShrink(true),
