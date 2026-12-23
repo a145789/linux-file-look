@@ -3,11 +3,27 @@ package thumbhelper
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"testing"
 	"time"
 )
 
 func TestLZ4RoundTripAndBombCeiling(t *testing.T) {
+	// Reference block emitted by the Rust helper's pure-Rust compressor.
+	// Decoding it here proves the Go decompressor accepts real helper output.
+	vector, err := hex.DecodeString("6f68656c6c6f2006000c50656c6c6f21")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("hello hello hello hello hello hello hello!")
+	got, err := lz4Decompress(vector, len(want), ProbeMaxBytes)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("Rust LZ4 vector decode = %q, %v", got, err)
+	}
+	if encoded := lz4Compress(want); !bytes.Equal(encoded, vector) {
+		t.Fatalf("Go LZ4 output = %x, want Rust reference %x", encoded, vector)
+	}
+
 	samples := [][]byte{
 		nil,
 		[]byte("a"),
@@ -160,5 +176,19 @@ func TestProbeReadLZ4BombIsFatalProtocolError(t *testing.T) {
 	// rejected as a fatal protocol violation, never returned as text.
 	if _, err := s.ProbeRead(ctx, ProbeReadRequest{Path: "/home/viewer/x"}); err == nil {
 		t.Fatal("ProbeRead accepted corrupted compressed body")
+	}
+}
+
+func BenchmarkProbeLZ4Codec256K(b *testing.B) {
+	raw := bytes.Repeat([]byte("export const 提示 = '你好'; // repeated line\n"), 6000)
+	raw = raw[:ProbeMaxBytes]
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		wire := lz4Compress(raw)
+		if _, err := lz4Decompress(wire, len(raw), ProbeMaxBytes); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

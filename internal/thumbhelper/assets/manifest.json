@@ -17,13 +17,13 @@
   "targets": {
     "amd64": {
       "file": "lfl-thumb-helper-linux-amd64",
-      "sha256": "7214331e6c2009858a9ea181b351c85c11c88f153a84ca72d9dce590739b0f1c",
-      "size": 1187104
+      "sha256": "0bf338651c341eb001d46a3b9c974d6d4fbd8a103163123ee8a7b8c41b6e5e46",
+      "size": 1187040
     },
     "arm64": {
       "file": "lfl-thumb-helper-linux-arm64",
-      "sha256": "b5a740fe65cb8cd37fecc51c85f1e7d299a57bd21b09d8e4506f3b6a494a243e",
-      "size": 1055552
+      "sha256": "3b7e79c53f247d7dfa3158c6423c4a59457ebbaa303341d814e7a70349a122cf",
+      "size": 1055392
     }
   }
 }

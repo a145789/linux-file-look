@@ -38,11 +38,7 @@ fn fourcc_label(codec: &str) -> String {
         "A_MPEG/L3" => "MP3".into(),
         other => {
             let trimmed = other.trim_end_matches('\0');
-            if trimmed.len() > 64 {
-                trimmed[..64].to_owned()
-            } else {
-                trimmed.to_owned()
-            }
+            trimmed.chars().take(64).collect()
         }
     }
 }

@@ -106,3 +106,33 @@ func TestListDirCancelAndDecodeValidation(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkListDirCodec10k(b *testing.B) {
+	entries := make([]DirEntry, 10_000)
+	for i := range entries {
+		entries[i] = DirEntry{
+			Name: "entry-" + string(rune('a'+i%26)) + "-" + time.Unix(int64(i), 0).Format("150405"),
+			Kind: DirKindFile, Size: uint64(i), MtimeSecs: 1700000000 + int64(i), Mode: 0o644,
+		}
+	}
+	batches := make([][]byte, 0, 80)
+	for start := 0; start < len(entries); start += 128 {
+		end := min(start+128, len(entries))
+		batches = append(batches, EncodeListDirData(StatusOK, false, entries[start:end]))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		total := 0
+		for _, batch := range batches {
+			payload, err := DecodeListDirData(batch)
+			if err != nil {
+				b.Fatal(err)
+			}
+			total += len(payload.Entries)
+		}
+		if total != len(entries) {
+			b.Fatalf("decoded %d", total)
+		}
+	}
+}

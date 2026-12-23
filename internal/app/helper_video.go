@@ -48,6 +48,13 @@ func (s *videoWarmupStore) put(key videoWarmupKey, offset uint64, data []byte) {
 	defer s.mu.Unlock()
 	if old := s.entries[key]; old != nil {
 		s.bytes -= int64(len(old.data))
+		filtered := s.order[:0]
+		for _, queued := range s.order {
+			if queued != key {
+				filtered = append(filtered, queued)
+			}
+		}
+		s.order = filtered
 	}
 	s.entries[key] = &videoWarmup{offset: offset, data: data}
 	s.bytes += int64(len(data))
