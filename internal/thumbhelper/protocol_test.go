@@ -219,7 +219,7 @@ func TestThumbnailOversizedPathReturnsInvalidRequestWithoutClosingSession(t *tes
 
 func (h *fakeHelper) sendAck(t *testing.T) {
 	t.Helper()
-	ack := HelloAckPayload{Protocol: 1, Capabilities: RequiredCapabilities, UID: 1000, CacheEnabled: true, CacheSafe: true, BinarySHA256: h.ackSHA, Version: h.manifest.Version, BuildID: h.manifest.BuildID}
+	ack := HelloAckPayload{Protocol: 1, Capabilities: RequiredCapabilities | CapImagePreview, UID: 1000, CacheEnabled: true, CacheSafe: true, BinarySHA256: h.ackSHA, Version: h.manifest.Version, BuildID: h.manifest.BuildID}
 	if err := WriteFrame(h.out, Frame{Type: FrameHelloAck, Payload: EncodeHelloAck(ack)}); err != nil {
 		t.Errorf("write hello_ack: %v", err)
 	}

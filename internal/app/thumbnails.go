@@ -709,7 +709,7 @@ func (a *App) startThumbnailHelper(gen uint64) {
 				st.Starting = false
 				st.RemoteVersion = remoteVersion
 				st.RemoteBuildID = remoteBuildID
-				st.Message = "缩略图助手已启用；只请求当前可见的图片。"
+				st.Message = "helper 已启用；缩略图仅请求当前可见图片，大图预览在远端只读降采样。"
 			})
 			a.logf("thumbnail helper active build=%s remote_version=%s", remoteBuildID, remoteVersion)
 			a.scheduleThumbnails()

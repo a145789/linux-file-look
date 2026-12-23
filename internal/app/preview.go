@@ -13,6 +13,7 @@ import (
 
 	"linux-file-look/internal/preview"
 	"linux-file-look/internal/remote"
+	"linux-file-look/internal/thumbhelper"
 )
 
 type previewTaskResult struct {
@@ -21,6 +22,8 @@ type previewTaskResult struct {
 	imageWidth  int
 	imageHeight int
 	markdown    *richtext.Text
+	helperEpoch uint64
+	helperFatal error
 }
 
 func previewBase(entry remote.Entry, ordinary bool) PreviewModel {
@@ -379,7 +382,8 @@ func (v *Viewer) reloadInternal(announce, refreshSize bool) {
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		result, err := a.runPreviewTask(ctx, gate, epoch, fs, entry, kind)
+		helper, helperEpoch, _ := a.imagePreviewHelper()
+		result, err := a.runPreviewTaskWithHelper(ctx, gate, epoch, fs, entry, kind, helper, helperEpoch)
 		cancel()
 		a.dispatch(func() {
 			if a.closed || v.closed || gen != a.gen || req != v.req || a.Phase.Peek() != PhaseConnected {
@@ -478,6 +482,10 @@ func (a *App) acquirePreviewSlot(ctx context.Context, gate *previewGate, epoch u
 }
 
 func (a *App) runPreviewTask(ctx context.Context, gate *previewGate, epoch uint64, fs remote.FS, entry remote.Entry, kind preview.Kind) (*previewTaskResult, error) {
+	return a.runPreviewTaskWithHelper(ctx, gate, epoch, fs, entry, kind, nil, 0)
+}
+
+func (a *App) runPreviewTaskWithHelper(ctx context.Context, gate *previewGate, epoch uint64, fs remote.FS, entry remote.Entry, kind preview.Kind, helper thumbhelper.Session, helperEpoch uint64) (*previewTaskResult, error) {
 	release, ok := a.acquirePreviewSlot(ctx, gate, epoch)
 	if !ok {
 		if err := ctx.Err(); err != nil {
@@ -490,6 +498,24 @@ func (a *App) runPreviewTask(ctx context.Context, gate *previewGate, epoch uint6
 	if kind == preview.KindImage && entry.Size > preview.ImageMaxBytes {
 		return nil, preview.ErrImageTooLarge
 	}
+	if kind == preview.KindImage && helper != nil {
+		if res, fallback, fatal, err := previewImageViaHelper(ctx, helper, entry, helperEpoch); !fallback {
+			return res, err
+		} else {
+			// Fall through to the existing pure-SFTP path. The fatal helper
+			// error, if any, is attached to the result so the UI thread can
+			// close only the companion helper session after this fallback read.
+			var helperFatal error
+			helperFatal = fatal
+			sfResult, sfErr := a.runImageSftp(ctx, fs, entry)
+			if sfResult == nil {
+				sfResult = &previewTaskResult{}
+			}
+			sfResult.helperFatal = helperFatal
+			sfResult.helperEpoch = helperEpoch
+			return sfResult, sfErr
+		}
+	}
 	reader, err := fs.Open(ctx, entry.Path)
 	if err != nil {
 		return nil, err
@@ -497,35 +523,7 @@ func (a *App) runPreviewTask(ctx context.Context, gate *previewGate, epoch uint6
 	defer reader.Close()
 
 	if kind == preview.KindImage {
-		if entry.Size < 0 {
-			return nil, errors.New("invalid image size")
-		}
-		buf := make([]byte, entry.Size)
-		if err := readAtFull(ctx, reader, buf); err != nil {
-			return nil, err
-		}
-		decoded, err := preview.DecodeImage(buf)
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		// Downscale and bitmap conversion are CPU-bound; doing both here keeps
-		// them off the UI thread. finish only publishes the prepared bitmap.
-		display := preview.DownscaleImage(decoded.Image, preview.ImageDisplayMaxSide)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		bitmap := ui.NewBitmap(display)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return &previewTaskResult{
-			bitmap:      bitmap,
-			imageWidth:  decoded.Width,
-			imageHeight: decoded.Height,
-		}, nil
+		return a.runImageSftpOpened(ctx, reader, entry)
 	}
 
 	text, err := preview.ReadText(reader, entry.Size)
@@ -546,6 +544,47 @@ func (a *App) runPreviewTask(ctx context.Context, gate *previewGate, epoch uint6
 		result.markdown = &parsed
 	}
 	return result, nil
+}
+
+func (a *App) runImageSftp(ctx context.Context, fs remote.FS, entry remote.Entry) (*previewTaskResult, error) {
+	reader, err := fs.Open(ctx, entry.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	return a.runImageSftpOpened(ctx, reader, entry)
+}
+
+func (a *App) runImageSftpOpened(ctx context.Context, reader remote.Reader, entry remote.Entry) (*previewTaskResult, error) {
+	if entry.Size < 0 {
+		return nil, errors.New("invalid image size")
+	}
+	buf := make([]byte, entry.Size)
+	if err := readAtFull(ctx, reader, buf); err != nil {
+		return nil, err
+	}
+	decoded, err := preview.DecodeImage(buf)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Downscale and bitmap conversion are CPU-bound; doing both here keeps
+	// them off the UI thread. finish only publishes the prepared bitmap.
+	display := preview.DownscaleImage(decoded.Image, preview.ImageDisplayMaxSide)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	bitmap := ui.NewBitmap(display)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &previewTaskResult{
+		bitmap:      bitmap,
+		imageWidth:  decoded.Width,
+		imageHeight: decoded.Height,
+	}, nil
 }
 
 // readAtFullChunk bounds how much of buf each ReadAt asks for. Large image
@@ -613,6 +652,10 @@ func (v *Viewer) finish(kind preview.Kind, result *previewTaskResult, err error)
 	a := v.app
 	entry := v.entry
 	ordinary := v.ordinary
+	if result != nil && result.helperFatal != nil {
+		a.handleThumbnailFatal(result.helperEpoch, result.helperFatal)
+		result.helperFatal = nil
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || remote.IsCanceled(err) {
 			return

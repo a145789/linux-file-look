@@ -12,10 +12,11 @@ import (
 )
 
 type callEvent struct {
-	frame Frame
-	thumb ThumbDataPayload
-	stats CacheStats
-	clear ClearResult
+	frame   Frame
+	thumb   ThumbDataPayload
+	preview ImagePreviewDataPayload
+	stats   CacheStats
+	clear   ClearResult
 }
 
 type pendingCall struct {
@@ -38,6 +39,7 @@ type stdioSession struct {
 	settings      Settings
 	remoteVersion string
 	remoteBuildID string
+	capabilities  uint32
 	stdin         io.WriteCloser
 	stdout        io.Reader
 
@@ -120,6 +122,7 @@ func newStdioSession(ctx context.Context, stdin io.WriteCloser, stdout io.Reader
 	}
 	s.remoteVersion = ack.Version
 	s.remoteBuildID = ack.BuildID
+	s.capabilities = ack.Capabilities
 	go s.writerLoop()
 	go s.readLoop()
 	return s, nil
@@ -130,6 +133,9 @@ func (s *stdioSession) RemoteVersion() string { return s.remoteVersion }
 
 // RemoteBuildID returns the helper build id reported in hello_ack.
 func (s *stdioSession) RemoteBuildID() string { return s.remoteBuildID }
+
+// Capabilities returns the HelloAck capability bitmap negotiated at startup.
+func (s *stdioSession) Capabilities() uint32 { return s.capabilities }
 
 func readFrameWithContext(ctx context.Context, r io.Reader) (Frame, error) {
 	type result struct {
@@ -351,6 +357,29 @@ func (s *stdioSession) readLoop() {
 			if !s.deliver(pc, callEvent{frame: f, thumb: tp}) {
 				return
 			}
+		case FrameImagePreviewData:
+			tp, derr := DecodeImagePreviewData(f.Payload)
+			if derr != nil {
+				s.fail(derr)
+				return
+			}
+			if werr := s.sendCredit(uint32(len(f.Payload))); werr != nil {
+				s.fail(werr)
+				return
+			}
+			if f.Flags != 0 {
+				s.fail(protoErr("image_preview_data flags non-zero"))
+				return
+			}
+			s.mu.Lock()
+			pc := s.pending[f.RequestID]
+			s.mu.Unlock()
+			if pc == nil || pc.kind != FrameImagePreviewData {
+				continue
+			}
+			if !s.deliver(pc, callEvent{frame: f, preview: tp}) {
+				return
+			}
 		case FrameCacheStats:
 			stats, derr := DecodeCacheStats(f.Payload)
 			if derr != nil || f.Seq != 0 {
@@ -518,6 +547,121 @@ func (s *stdioSession) Thumbnail(ctx context.Context, req Request) (Result, erro
 					err := protoErr("thumbnail digest mismatch")
 					s.fail(err)
 					return Result{}, s.fatal()
+				}
+				meta.Data = data
+				return meta, nil
+			}
+		}
+	}
+}
+
+// ImagePreview asks the helper for a bounded downscale of a large image. The
+// result carries the original orientation-corrected dimensions and is checked
+// for chunk ordering, size limits and digest before being returned.
+func (s *stdioSession) ImagePreview(ctx context.Context, req ImagePreviewRequest) (ImagePreviewResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.capabilities&CapImagePreview == 0 {
+		return ImagePreviewResult{}, errors.New("helper does not support image preview")
+	}
+	if !ValidCanonicalPath(req.Path) || req.MaxSide <= 0 || req.MaxSide > MaxImagePreviewSide {
+		return ImagePreviewResult{Status: StatusInvalidRequest}, nil
+	}
+	if 24+len(req.Path) > MaxPayloadSize {
+		return ImagePreviewResult{Status: StatusInvalidRequest}, nil
+	}
+	id, pc, ok := s.registerNew(FrameImagePreviewData, 16)
+	if !ok {
+		return ImagePreviewResult{}, s.fatal()
+	}
+	defer s.unregister(id, pc)
+	payload := EncodeImagePreviewRequest(ImagePreviewRequestPayload{
+		MaxSide:         uint16(req.MaxSide),
+		SourceSize:      req.Size,
+		SourceMtimeSecs: req.ModTimeSecs,
+		Path:            req.Path,
+	})
+	if err := s.writeFrame(Frame{Type: FrameImagePreviewReq, RequestID: id, Payload: payload}); err != nil {
+		s.fail(err)
+		return ImagePreviewResult{}, s.fatal()
+	}
+
+	var data []byte
+	var meta ImagePreviewResult
+	var wantSHA [32]byte
+	var totalLen uint32
+	var nextSeq uint32
+	var received uint32
+	for {
+		select {
+		case <-ctx.Done():
+			s.sendCancel(id)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				s.fail(ctx.Err())
+				return ImagePreviewResult{}, &FatalError{Err: ctx.Err()}
+			}
+			return ImagePreviewResult{}, context.Canceled
+		case <-s.done:
+			return ImagePreviewResult{}, s.fatal()
+		case ev := <-pc.ch:
+			if ev.frame.RequestID != id || ev.frame.Seq != nextSeq {
+				err := protoErr("image_preview_data out of order for id=%d: seq=%d want=%d", id, ev.frame.Seq, nextSeq)
+				s.fail(err)
+				return ImagePreviewResult{}, s.fatal()
+			}
+			tp := ev.preview
+			if tp.Status != StatusOK {
+				if nextSeq != 0 {
+					err := protoErr("error status after image_preview_data chunks")
+					s.fail(err)
+					return ImagePreviewResult{}, s.fatal()
+				}
+				return ImagePreviewResult{Status: tp.Status}, nil
+			}
+			if nextSeq == 0 {
+				if tp.Offset != 0 || len(tp.Data) == 0 {
+					err := protoErr("first image_preview_data chunk must start at offset 0 with data")
+					s.fail(err)
+					return ImagePreviewResult{}, s.fatal()
+				}
+				data = make([]byte, int(tp.TotalLen))
+				totalLen = tp.TotalLen
+				meta = ImagePreviewResult{
+					Status:     StatusOK,
+					Format:     tp.Format,
+					Width:      int(tp.Width),
+					Height:     int(tp.Height),
+					OrigWidth:  int(tp.OrigWidth),
+					OrigHeight: int(tp.OrigHeight),
+				}
+				wantSHA = tp.SHA256
+			} else {
+				if tp.Offset != received ||
+					tp.Format != meta.Format ||
+					int(tp.Width) != meta.Width || int(tp.Height) != meta.Height ||
+					int(tp.OrigWidth) != meta.OrigWidth || int(tp.OrigHeight) != meta.OrigHeight ||
+					tp.SHA256 != wantSHA ||
+					tp.TotalLen != totalLen {
+					err := protoErr("image_preview_data chunk metadata changed mid-result")
+					s.fail(err)
+					return ImagePreviewResult{}, s.fatal()
+				}
+			}
+			if uint64(tp.Offset)+uint64(len(tp.Data)) > uint64(len(data)) {
+				err := protoErr("image_preview_data chunk overruns allocated result")
+				s.fail(err)
+				return ImagePreviewResult{}, s.fatal()
+			}
+			copy(data[tp.Offset:], tp.Data)
+			received += uint32(len(tp.Data))
+			nextSeq++
+			if received == totalLen {
+				sum := sha256.Sum256(data)
+				if !bytes.Equal(sum[:], wantSHA[:]) {
+					err := protoErr("image preview digest mismatch")
+					s.fail(err)
+					return ImagePreviewResult{}, s.fatal()
 				}
 				meta.Data = data
 				return meta, nil

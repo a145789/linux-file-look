@@ -155,6 +155,27 @@ type Result struct {
 	Data     []byte
 }
 
+// ImagePreviewRequest asks the helper to decode a large image on the remote
+// host and return a bounded, aspect-preserving downscale.
+type ImagePreviewRequest struct {
+	Path        string
+	Size        uint64
+	ModTimeSecs int64
+	MaxSide     int
+}
+
+// ImagePreviewResult is one encoded downscaled image plus its original
+// orientation-corrected dimensions.
+type ImagePreviewResult struct {
+	Status     Status
+	Format     uint8
+	Width      int
+	Height     int
+	OrigWidth  int
+	OrigHeight int
+	Data       []byte
+}
+
 // Session is one running helper process on its own SSH connection.
 type Session interface {
 	Thumbnail(ctx context.Context, req Request) (Result, error)
@@ -165,6 +186,19 @@ type Session interface {
 	RemoteVersion() string
 	RemoteBuildID() string
 	Close() error
+}
+
+// CapabilitySession is implemented by helper sessions that can report the
+// negotiated HelloAck capability bitmap. Older/fake sessions without it are
+// treated as lacking every optional capability.
+type CapabilitySession interface {
+	Capabilities() uint32
+}
+
+// ImagePreviewer is the optional Phase 1 extension. Callers must also check
+// that CapabilitySession reports CapImagePreview.
+type ImagePreviewer interface {
+	ImagePreview(ctx context.Context, req ImagePreviewRequest) (ImagePreviewResult, error)
 }
 
 // Provider starts helper sessions and reports the embedded build identity.
@@ -256,7 +290,7 @@ func (p *EmbeddedProvider) validateManifest() error {
 	for _, c := range m.Capabilities {
 		caps[c] = true
 	}
-	for _, want := range []string{"jpeg", "png", "cache", "cancel"} {
+	for _, want := range []string{"jpeg", "png", "cache", "cancel", "image_preview"} {
 		if !caps[want] {
 			return fmt.Errorf("embedded thumbnail manifest lacks capability %q", want)
 		}

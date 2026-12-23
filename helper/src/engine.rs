@@ -10,17 +10,21 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cache::{cache_key, Cache, CacheConfig, CACHE_SPEC_VERSION};
-use crate::image::{process_image, Thumbnail};
+use crate::image::{process_image, process_preview_image, PreviewImage, Thumbnail};
 use crate::protocol::{
     decode_client_frame, encode_error_payload, write_frame, ClientMessage, Frame, FrameType, Hello,
-    HelloAck, Status, ThumbDataInfo, ALL_CAPABILITIES, MAX_CREDIT, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES,
-    MIN_MAX_SIDE, THUMB_DATA_HEADER_LEN, THUMB_FLAG_CACHE_HIT,
+    HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, Status, ThumbDataInfo, ALL_CAPABILITIES,
+    IMAGE_PREVIEW_DATA_HEADER_LEN, IMAGE_PREVIEW_TIMEOUT_MS, MAX_CREDIT, MAX_IMAGE_PREVIEW_SIDE,
+    MAX_IMAGE_SOURCE_BYTES, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES, MIN_MAX_SIDE, THUMB_DATA_HEADER_LEN,
+    THUMB_FLAG_CACHE_HIT,
 };
 use crate::source::{current_effective_uid, open_source, validate_path_bytes};
 use crate::{BUILD_ID, HELPER_VERSION};
 
 const WORKER_COUNT: usize = 2;
 const MAX_QUEUE: usize = 16;
+const PREVIEW_WORKER_COUNT: usize = 2;
+const PREVIEW_MAX_QUEUE: usize = 4;
 const MAX_ACTIVE_REQUESTS: usize = 128;
 const RECV_TICK: Duration = Duration::from_millis(500);
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
@@ -46,9 +50,22 @@ struct Job {
     cache: Arc<Cache>,
 }
 
+struct PreviewJob {
+    rid: u32,
+    request: ImagePreviewRequest,
+    cancel: Arc<AtomicBool>,
+    jpeg_quality: u8,
+}
+
 #[derive(Debug)]
 enum Outcome {
     Thumb(Thumbnail, bool),
+    Error(Status),
+}
+
+#[derive(Debug)]
+enum PreviewOutcome {
+    Image(PreviewImage),
     Error(Status),
 }
 
@@ -60,6 +77,11 @@ enum Event {
         rid: u32,
         cancel: Arc<AtomicBool>,
         outcome: Outcome,
+    },
+    PreviewDone {
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        outcome: PreviewOutcome,
     },
 }
 
@@ -189,6 +211,194 @@ fn worker_loop(shared: Arc<PoolShared>) {
             outcome,
         });
     }
+}
+
+struct PreviewPoolShared {
+    queue: Mutex<VecDeque<PreviewJob>>,
+    ready: Condvar,
+    stop: AtomicBool,
+    tx: mpsc::Sender<Event>,
+}
+
+struct PreviewPool {
+    shared: Arc<PreviewPoolShared>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl PreviewPool {
+    fn new(tx: mpsc::Sender<Event>) -> Result<Self, String> {
+        let shared = Arc::new(PreviewPoolShared {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            tx,
+        });
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(PREVIEW_WORKER_COUNT);
+        for index in 0..PREVIEW_WORKER_COUNT {
+            let worker_shared = Arc::clone(&shared);
+            let handle = match thread::Builder::new()
+                .name(format!("lfl-preview-worker-{index}"))
+                .spawn(move || preview_worker_loop(worker_shared))
+            {
+                Ok(handle) => handle,
+                Err(err) => {
+                    shared.stop.store(true, Ordering::SeqCst);
+                    shared.ready.notify_all();
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("failed to spawn preview worker: {err}"));
+                }
+            };
+            handles.push(handle);
+        }
+        Ok(Self { shared, handles })
+    }
+
+    fn try_submit(&self, job: PreviewJob) -> bool {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= PREVIEW_MAX_QUEUE {
+            return false;
+        }
+        queue.push_back(job);
+        self.shared.ready.notify_one();
+        true
+    }
+
+    fn cancel_queued(&self, rid: u32) -> bool {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(position) = queue.iter().position(|job| job.rid == rid) {
+            queue.remove(position);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn shutdown(self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.ready.notify_all();
+        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
+        let mut pending = self.handles;
+        loop {
+            let mut still_running = Vec::new();
+            for handle in pending {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    still_running.push(handle);
+                }
+            }
+            if still_running.is_empty() {
+                break;
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                drop(still_running);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+            pending = still_running;
+        }
+    }
+}
+
+fn preview_worker_loop(shared: Arc<PreviewPoolShared>) {
+    loop {
+        let job = {
+            let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if shared.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(job) = queue.pop_front() {
+                    break job;
+                }
+                queue = shared.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if job.cancel.load(Ordering::SeqCst) {
+            let _ = shared.tx.send(Event::PreviewDone {
+                rid: job.rid,
+                cancel: Arc::clone(&job.cancel),
+                outcome: PreviewOutcome::Error(Status::Canceled),
+            });
+            continue;
+        }
+        let outcome = process_preview_job(&job);
+        let _ = shared.tx.send(Event::PreviewDone {
+            rid: job.rid,
+            cancel: Arc::clone(&job.cancel),
+            outcome,
+        });
+    }
+}
+
+fn process_preview_job(job: &PreviewJob) -> PreviewOutcome {
+    let deadline =
+        Instant::now().checked_add(Duration::from_millis(u64::from(IMAGE_PREVIEW_TIMEOUT_MS)));
+    let mut check = || -> Result<(), Status> {
+        if job.cancel.load(Ordering::SeqCst) {
+            return Err(Status::Canceled);
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Status::Timeout);
+        }
+        Ok(())
+    };
+    if let Err(status) = check() {
+        return PreviewOutcome::Error(status);
+    }
+    let Some(path) = crate::source::validate_path_bytes(&job.request.path_bytes) else {
+        return PreviewOutcome::Error(Status::InvalidRequest);
+    };
+    if job.request.max_side == 0 || job.request.max_side > MAX_IMAGE_PREVIEW_SIDE {
+        return PreviewOutcome::Error(Status::InvalidRequest);
+    }
+    let mut opened = match crate::source::open_source(
+        path,
+        job.request.source_size,
+        job.request.source_mtime_secs,
+    ) {
+        Ok(opened) => opened,
+        Err(status) => return PreviewOutcome::Error(status),
+    };
+    if let Err(status) = check() {
+        return PreviewOutcome::Error(status);
+    }
+    if opened.size() > MAX_IMAGE_SOURCE_BYTES as u64 {
+        return PreviewOutcome::Error(Status::TooLarge);
+    }
+    let data = match opened.read_bounded(MAX_IMAGE_SOURCE_BYTES as u64, &mut check) {
+        Ok(data) => data,
+        Err(status) => return PreviewOutcome::Error(status),
+    };
+    if let Err(status) = check() {
+        return PreviewOutcome::Error(status);
+    }
+    if !opened.is_unchanged() {
+        return PreviewOutcome::Error(Status::SourceChanged);
+    }
+    let result = process_preview_image(
+        &data,
+        job.request.max_side,
+        job.jpeg_quality,
+        &mut check,
+    );
+    drop(data);
+    let image = match result {
+        Ok(image) => image,
+        Err(status) => return PreviewOutcome::Error(status),
+    };
+    if !opened.is_unchanged() {
+        return PreviewOutcome::Error(Status::SourceChanged);
+    }
+    if let Err(status) = check() {
+        return PreviewOutcome::Error(status);
+    }
+    PreviewOutcome::Image(image)
 }
 
 fn process_job(job: &Job) -> Outcome {
@@ -324,10 +534,38 @@ struct ActiveRequest {
 }
 
 struct PreparedResult {
-    info: ThumbDataInfo,
+    header: PreparedHeader,
     data: Vec<u8>,
     offset: usize,
     next_seq: u32,
+}
+
+enum PreparedHeader {
+    Thumb(ThumbDataInfo),
+    Image(ImagePreviewDataInfo),
+}
+
+impl PreparedHeader {
+    fn status(&self) -> Status {
+        match self {
+            Self::Thumb(info) => info.status,
+            Self::Image(info) => info.status,
+        }
+    }
+
+    fn header_len(&self) -> usize {
+        match self {
+            Self::Thumb(_) => THUMB_DATA_HEADER_LEN,
+            Self::Image(_) => IMAGE_PREVIEW_DATA_HEADER_LEN,
+        }
+    }
+
+    fn frame_type(&self) -> FrameType {
+        match self {
+            Self::Thumb(_) => FrameType::ThumbData,
+            Self::Image(_) => FrameType::ImagePreviewData,
+        }
+    }
 }
 
 impl PreparedResult {
@@ -343,7 +581,7 @@ impl PreparedResult {
             sha256: thumb.sha256,
         };
         Self {
-            info,
+            header: PreparedHeader::Thumb(info),
             data: thumb.data,
             offset: 0,
             next_seq: 0,
@@ -362,7 +600,50 @@ impl PreparedResult {
             sha256: [0u8; 32],
         });
         Self {
-            info,
+            header: PreparedHeader::Thumb(info),
+            data: Vec::new(),
+            offset: 0,
+            next_seq: 0,
+        }
+    }
+
+    fn preview(image: PreviewImage) -> Self {
+        let thumb = image.thumbnail;
+        let info = ImagePreviewDataInfo {
+            status: Status::Ok,
+            format: thumb.format,
+            width: thumb.width,
+            height: thumb.height,
+            flags: 0,
+            orig_width: image.orig_width,
+            orig_height: image.orig_height,
+            total_len: thumb.data.len() as u32,
+            offset: 0,
+            sha256: thumb.sha256,
+        };
+        Self {
+            header: PreparedHeader::Image(info),
+            data: thumb.data,
+            offset: 0,
+            next_seq: 0,
+        }
+    }
+
+    fn preview_error(status: Status) -> Self {
+        let info = ImagePreviewDataInfo::error(status).unwrap_or(ImagePreviewDataInfo {
+            status: Status::IoError,
+            format: crate::protocol::ThumbFormat::None,
+            width: 0,
+            height: 0,
+            flags: 0,
+            orig_width: 0,
+            orig_height: 0,
+            total_len: 0,
+            offset: 0,
+            sha256: [0u8; 32],
+        });
+        Self {
+            header: PreparedHeader::Image(info),
             data: Vec::new(),
             offset: 0,
             next_seq: 0,
@@ -379,8 +660,9 @@ struct Connection<W: Write> {
     outstanding_credit: u64,
     active: HashMap<u32, ActiveRequest>,
     prepared: HashMap<u32, PreparedResult>,
-    ready_order: VecDeque<u32>,
+    ready_order: Vec<(u32, u8)>,
     pool: WorkerPool,
+    preview_pool: PreviewPool,
 }
 
 impl<W: Write> Connection<W> {
@@ -390,7 +672,8 @@ impl<W: Write> Connection<W> {
         cache_base_override: Option<PathBuf>,
         tx: mpsc::Sender<Event>,
     ) -> Result<Self, String> {
-        let pool = WorkerPool::new(tx)?;
+        let pool = WorkerPool::new(tx.clone())?;
+        let preview_pool = PreviewPool::new(tx)?;
         Ok(Self {
             writer,
             binary_sha256,
@@ -400,8 +683,9 @@ impl<W: Write> Connection<W> {
             outstanding_credit: 0,
             active: HashMap::new(),
             prepared: HashMap::new(),
-            ready_order: VecDeque::new(),
+            ready_order: Vec::new(),
             pool,
+            preview_pool,
         })
     }
 
@@ -427,18 +711,28 @@ impl<W: Write> Connection<W> {
 
     fn flush_outputs(&mut self) -> Result<(), String> {
         loop {
-            let Some(&rid) = self.ready_order.front() else {
+            let Some(index) = self
+                .ready_order
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, priority))| *priority)
+                .map(|(index, _)| index)
+            else {
                 break;
             };
+            let (rid, _) = self.ready_order[index];
             let Some(prep) = self.prepared.get(&rid) else {
-                self.ready_order.pop_front();
+                self.ready_order.remove(index);
                 continue;
             };
             let remaining = prep.data.len().saturating_sub(prep.offset);
-            let max_chunk = MAX_PAYLOAD_BYTES - THUMB_DATA_HEADER_LEN;
-            let chunk_len = if prep.info.status == Status::Ok {
+            let header_len = prep.header.header_len();
+            let frame_type = prep.header.frame_type();
+            let status = prep.header.status();
+            let max_chunk = MAX_PAYLOAD_BYTES - header_len;
+            let chunk_len = if status == Status::Ok {
                 let credit_chunk = (self.outstanding_credit as usize)
-                    .saturating_sub(THUMB_DATA_HEADER_LEN);
+                    .saturating_sub(header_len);
                 remaining.min(max_chunk).min(credit_chunk)
             } else {
                 0
@@ -446,36 +740,46 @@ impl<W: Write> Connection<W> {
             // A success frame must carry at least one byte of payload; an
             // empty chunk would make no progress and loop forever. Error
             // frames still need their 48-byte header covered by credit.
-            if prep.info.status == Status::Ok && chunk_len == 0 {
+            if status == Status::Ok && chunk_len == 0 {
                 break;
             }
-            let payload_len = THUMB_DATA_HEADER_LEN + chunk_len;
+            let payload_len = header_len + chunk_len;
             if payload_len as u64 > self.outstanding_credit {
                 break;
             }
             let seq = prep.next_seq;
-            let mut info = prep.info;
-            info.offset = prep.offset as u32;
+            let header_bytes: Vec<u8> = match &prep.header {
+                PreparedHeader::Thumb(info) => {
+                    let mut info = *info;
+                    info.offset = prep.offset as u32;
+                    info.encode().to_vec()
+                }
+                PreparedHeader::Image(info) => {
+                    let mut info = *info;
+                    info.offset = prep.offset as u32;
+                    info.encode().to_vec()
+                }
+            };
             let mut payload = Vec::with_capacity(payload_len);
-            payload.extend_from_slice(&info.encode());
+            payload.extend_from_slice(&header_bytes);
             if chunk_len > 0 {
                 payload.extend_from_slice(&prep.data[prep.offset..prep.offset + chunk_len]);
             }
             debug_assert_eq!(payload.len(), payload_len);
-            self.send_frame(FrameType::ThumbData, rid, seq, &payload)?;
+            self.send_frame(frame_type, rid, seq, &payload)?;
             self.outstanding_credit -= payload_len as u64;
 
             let finished = {
                 let Some(prep) = self.prepared.get_mut(&rid) else {
-                    self.ready_order.pop_front();
+                    self.ready_order.remove(index);
                     break;
                 };
                 prep.offset += chunk_len;
                 prep.next_seq = prep.next_seq.wrapping_add(1);
-                prep.info.status != Status::Ok || prep.offset >= prep.data.len()
+                prep.header.status() != Status::Ok || prep.offset >= prep.data.len()
             };
             if finished {
-                self.ready_order.pop_front();
+                self.ready_order.remove(index);
                 self.prepared.remove(&rid);
                 self.active.remove(&rid);
             }
@@ -493,7 +797,22 @@ impl<W: Write> Connection<W> {
             },
         );
         self.prepared.insert(rid, PreparedResult::error(status));
-        self.ready_order.push_back(rid);
+        self.ready_order.push((rid, 0));
+        self.flush_outputs()
+    }
+
+    fn enqueue_preview_error(&mut self, rid: u32, status: Status) -> Result<(), String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active.insert(
+            rid,
+            ActiveRequest {
+                cancel,
+                phase: Phase::Sending,
+            },
+        );
+        self.prepared
+            .insert(rid, PreparedResult::preview_error(status));
+        self.ready_order.push((rid, 1));
         self.flush_outputs()
     }
 
@@ -592,13 +911,50 @@ impl<W: Write> Connection<W> {
                 }
                 Ok(false)
             }
+            ClientMessage::ImagePreviewRequest(request) => {
+                let Some(hello) = self.hello.as_ref().map(Arc::clone) else {
+                    return Err("missing handshake".into());
+                };
+                if self.active.contains_key(&rid) {
+                    return Err(format!("duplicate active request id {rid}"));
+                }
+                if self.active.len() >= MAX_ACTIVE_REQUESTS {
+                    return Err(format!(
+                        "too many active requests (> {MAX_ACTIVE_REQUESTS})"
+                    ));
+                }
+                let valid_path = validate_path_bytes(&request.path_bytes).is_some();
+                if !valid_path || request.max_side == 0 || request.max_side > MAX_IMAGE_PREVIEW_SIDE {
+                    self.enqueue_preview_error(rid, Status::InvalidRequest)?;
+                    return Ok(false);
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                let job = PreviewJob {
+                    rid,
+                    request,
+                    cancel: Arc::clone(&cancel),
+                    jpeg_quality: hello.jpeg_quality,
+                };
+                if self.preview_pool.try_submit(job) {
+                    self.active.insert(
+                        rid,
+                        ActiveRequest {
+                            cancel,
+                            phase: Phase::Pending,
+                        },
+                    );
+                } else {
+                    self.enqueue_preview_error(rid, Status::Busy)?;
+                }
+                Ok(false)
+            }
             ClientMessage::Cancel => {
                 if let Some(state) = self.active.get(&rid) {
                     state.cancel.store(true, Ordering::SeqCst);
                     if self.prepared.remove(&rid).is_some() {
-                        self.ready_order.retain(|queued| *queued != rid);
+                        self.ready_order.retain(|(queued, _)| *queued != rid);
                         self.active.remove(&rid);
-                    } else if self.pool.cancel_queued(rid) {
+                    } else if self.pool.cancel_queued(rid) || self.preview_pool.cancel_queued(rid) {
                         self.active.remove(&rid);
                     }
                     // A running job keeps its active entry until WorkerDone;
@@ -665,7 +1021,35 @@ impl<W: Write> Connection<W> {
             state.phase = Phase::Sending;
         }
         self.prepared.insert(rid, prepared);
-        self.ready_order.push_back(rid);
+        self.ready_order.push((rid, 0));
+        self.flush_outputs()
+    }
+
+    fn on_preview_done(
+        &mut self,
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        outcome: PreviewOutcome,
+    ) -> Result<(), String> {
+        let Some(state) = self.active.get(&rid) else {
+            return Ok(());
+        };
+        if state.cancel.load(Ordering::SeqCst)
+            || cancel.load(Ordering::SeqCst)
+            || matches!(outcome, PreviewOutcome::Error(Status::Canceled))
+        {
+            self.active.remove(&rid);
+            return Ok(());
+        }
+        let prepared = match outcome {
+            PreviewOutcome::Image(image) => PreparedResult::preview(image),
+            PreviewOutcome::Error(status) => PreparedResult::preview_error(status),
+        };
+        if let Some(state) = self.active.get_mut(&rid) {
+            state.phase = Phase::Sending;
+        }
+        self.prepared.insert(rid, prepared);
+        self.ready_order.push((rid, 1));
         self.flush_outputs()
     }
 
@@ -674,6 +1058,7 @@ impl<W: Write> Connection<W> {
             state.cancel.store(true, Ordering::SeqCst);
         }
         self.pool.shutdown();
+        self.preview_pool.shutdown();
     }
 }
 
@@ -770,6 +1155,17 @@ pub fn run<R: Read + Send + 'static, W: Write>(
                 outcome,
             } => {
                 if let Err(message) = conn.on_worker_done(rid, cancel, outcome) {
+                    diag!("lfl-thumb-helper: fatal: {message}");
+                    exit_code = 3;
+                    break;
+                }
+            }
+            Event::PreviewDone {
+                rid,
+                cancel,
+                outcome,
+            } => {
+                if let Err(message) = conn.on_preview_done(rid, cancel, outcome) {
                     diag!("lfl-thumb-helper: fatal: {message}");
                     exit_code = 3;
                     break;

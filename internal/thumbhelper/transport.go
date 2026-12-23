@@ -263,8 +263,16 @@ func (s *embeddedSession) RemoteVersion() string { return s.stdio.RemoteVersion(
 // RemoteBuildID implements Session using the identity confirmed in hello_ack.
 func (s *embeddedSession) RemoteBuildID() string { return s.stdio.RemoteBuildID() }
 
+// Capabilities implements CapabilitySession.
+func (s *embeddedSession) Capabilities() uint32 { return s.stdio.Capabilities() }
+
 func (s *embeddedSession) Thumbnail(ctx context.Context, req Request) (Result, error) {
 	return s.stdio.Thumbnail(ctx, req)
+}
+
+// ImagePreview implements ImagePreviewer.
+func (s *embeddedSession) ImagePreview(ctx context.Context, req ImagePreviewRequest) (ImagePreviewResult, error) {
+	return s.stdio.ImagePreview(ctx, req)
 }
 
 func (s *embeddedSession) CacheStats(ctx context.Context) (CacheStats, error) {

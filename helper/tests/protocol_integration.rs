@@ -7,9 +7,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
 use lfl_thumb_helper::protocol::{
-    encode_frame, encode_hello, encode_thumb_request, parse_cache_cleared, parse_cache_stats,
-    parse_hello_ack, parse_thumb_data, read_frame, Frame, FrameType, Hello, HelloAck, Status,
-    ThumbDataInfo, ThumbFormat, ALL_CAPABILITIES, MAX_CREDIT, THUMB_FLAG_CACHE_HIT,
+    encode_frame, encode_hello, encode_image_preview_request, encode_thumb_request,
+    parse_cache_cleared, parse_cache_stats, parse_hello_ack, parse_image_preview_data,
+    parse_thumb_data, read_frame, Frame, FrameType, Hello, HelloAck, ImagePreviewDataInfo,
+    ImagePreviewRequest, Status, ThumbDataInfo, ThumbFormat, ALL_CAPABILITIES, MAX_CREDIT,
+    THUMB_FLAG_CACHE_HIT,
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -289,6 +291,59 @@ impl Helper {
         (info, data)
     }
 
+    fn send_preview(
+        &mut self,
+        rid: u32,
+        path: &Path,
+        max_side: u16,
+        override_size: Option<u64>,
+        override_mtime: Option<i64>,
+    ) {
+        let metadata = std::fs::metadata(path).unwrap();
+        let request = ImagePreviewRequest {
+            max_side,
+            source_size: override_size.unwrap_or(metadata.len()),
+            source_mtime_secs: override_mtime.unwrap_or_else(|| mtime_secs(path)),
+            path_bytes: posix_path(path).into_bytes(),
+        };
+        let payload = encode_image_preview_request(&request);
+        self.send_frame(FrameType::ImagePreviewRequest, rid, 0, &payload);
+    }
+
+    fn recv_preview_all(&mut self, rid: u32) -> (ImagePreviewDataInfo, Vec<u8>) {
+        let mut data = Vec::new();
+        let mut expected_seq = 0u32;
+        let mut result_info: Option<ImagePreviewDataInfo> = None;
+        loop {
+            let frame = self.expect_frame(WAIT);
+            assert_eq!(frame.typ, FrameType::ImagePreviewData);
+            assert_eq!(frame.request_id, rid);
+            assert_eq!(frame.seq, expected_seq);
+            let (info, chunk) = parse_image_preview_data(&frame.payload).unwrap();
+            expected_seq += 1;
+            if let Some(previous) = result_info {
+                assert_eq!(info.status, previous.status);
+                assert_eq!(info.format, previous.format);
+                assert_eq!((info.width, info.height), (previous.width, previous.height));
+                assert_eq!(
+                    (info.orig_width, info.orig_height),
+                    (previous.orig_width, previous.orig_height)
+                );
+                assert_eq!(info.total_len, previous.total_len);
+                assert_eq!(info.sha256, previous.sha256);
+                assert_eq!(info.offset as usize, data.len());
+            } else {
+                assert_eq!(info.offset, 0);
+                result_info = Some(info);
+            }
+            data.extend_from_slice(chunk);
+            if info.status != Status::Ok || data.len() == info.total_len as usize {
+                return (info, data);
+            }
+            assert!(data.len() < info.total_len as usize);
+        }
+    }
+
     fn wait_exit(mut self) -> ExitStatus {
         self.stdin.take();
         let status = self.child.wait().unwrap();
@@ -319,11 +374,11 @@ fn handshake_ping_cache_query_shutdown_and_binary_digest() {
     let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
     assert_eq!(ack.protocol, 1);
     assert_eq!(ack.capabilities, ALL_CAPABILITIES);
-    assert_eq!(ack.capabilities, 0b1111);
+    assert_eq!(ack.capabilities, 0b1_1111);
     assert_ne!(ack.uid, 0);
     assert!(ack.cache_enabled && ack.cache_safe);
     assert_eq!(ack.version, "1.0.0");
-    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r1");
+    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r2");
     let exe_digest = sha256(&std::fs::read(BIN).unwrap());
     assert_eq!(ack.binary_sha256, exe_digest);
 
@@ -351,6 +406,47 @@ fn handshake_ping_cache_query_shutdown_and_binary_digest() {
     helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
     let status = helper.wait_exit();
     assert!(status.success(), "Shutdown should exit cleanly: {status:?}");
+}
+
+#[test]
+fn image_preview_downscales_keeps_original_size_and_skips_cache() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let source = temp.path().join("large.png");
+    png_rgb(&source, 800, 400);
+    let mut helper = Helper::spawn(&cache);
+    let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 32 * 1024 * 1024));
+    assert_eq!(ack.capabilities & lfl_thumb_helper::protocol::CAP_IMAGE_PREVIEW, lfl_thumb_helper::protocol::CAP_IMAGE_PREVIEW);
+    helper.grant_credit(MAX_CREDIT);
+    helper.send_preview(41, &source, 512, None, None);
+    let (info, data) = helper.recv_preview_all(41);
+    assert_eq!(info.status, Status::Ok);
+    assert_eq!((info.width, info.height), (512, 256));
+    assert_eq!((info.orig_width, info.orig_height), (800, 400));
+    assert_eq!(data.len(), info.total_len as usize);
+    assert_eq!(sha256(&data), info.sha256);
+    assert!(data.len() < std::fs::metadata(&source).unwrap().len() as usize);
+
+    // Preview processing must not populate or evict the persistent thumbnail cache.
+    helper.send_frame(FrameType::CacheQuery, 42, 0, &[]);
+    let stats_frame = helper.expect_frame(WAIT);
+    assert_eq!(stats_frame.typ, FrameType::CacheStats);
+    let stats = parse_cache_stats(&stats_frame.payload).unwrap();
+    assert_eq!((stats.entries, stats.used_bytes), (0, 0));
+
+    // Stale listing metadata is rejected as source_changed.
+    helper.send_preview(43, &source, 512, None, Some(mtime_secs(&source) + 1));
+    let (stale, stale_data) = helper.recv_preview_all(43);
+    assert_eq!(stale.status, Status::SourceChanged);
+    assert_eq!(stale.format, ThumbFormat::None);
+    assert!(stale_data.is_empty());
+
+    // The size cap is enforced per request without killing the helper.
+    helper.send_preview(44, &source, 4097, None, None);
+    let (too_big, _) = helper.recv_preview_all(44);
+    assert_eq!(too_big.status, Status::InvalidRequest);
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
 }
 
 #[test]

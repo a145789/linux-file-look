@@ -67,6 +67,7 @@ tools/testsftp/          只读 SFTP 验收夹具
 - **交互式 Shell**（`sftpfs/shell.go`、`app/shell.go`、`ui/shell_terminal.go`）：仅目录或空白处右键触发（普通文件无此项）。复用已校验主 SSH Client 开独立 PTY channel（`xterm-256color`, 24×80）；固定 `exec /bin/sh -c` 执行单引号转义的 `cd -- <abs> && exec "${SHELL:-/bin/sh}" -l`（无 NUL 绝对路径，禁插值），缩放走 `WindowChange`。无任意命令 API；关窗只关该 channel，`teardownSession` 统一关闭全部 Shell。
 - **可选缩略图 helper**（`thumbhelper`、`helper/`）：默认关闭、按连接显式同意后启用；客户端与 `geteuid()==0` 双重拒 `root`。伴随 SSH 钉定主连接 `ServerKey()`；向新建 `0700` 私有会话目录 `O_EXCL` 上传内嵌二进制并回读校验 SHA-256，固定 `--stdio` 执行（架构探测仅 `/bin/uname -m` 或 `/usr/bin/uname -m`）。不装服务、不监听、不 fork 其他程序、不联网、不改用户文件；停用 / 断线 / 退出精确清理本次会话目录。
   - 协议 v1（`docs/THUMBNAIL_HELPER_PROTOCOL.md`）：帧 ≤65536 B、信用流控（≤2 MiB）、`O_NOFOLLOW|O_CLOEXEC` 并核对 `dev/ino/size/mtime_ns/ctime_ns`；异常只关伴随会话并退回原图标，不影响主 SFTP，重连最多自动重试一次。
+  - 协商扩展（`HelloAck.capabilities`）：`ImagePreview`（bit 4，帧 15/16）复用安全解码/EXIF/透明 PNG 管线，但使用独立 64 MiB / 16384 px / 1 亿像素 / 12 s 预算，`max_side ≤4096`，回传输出尺寸与方向校正后的原始宽高，不读写持久缩略图缓存。仅向当前查看窗提供降采样图；损坏/超限直接提示且不二次拉原图，超时/I/O 或伴随故障只关 helper 并退回纯 SFTP。设置同意文案必须随能力与 build_id 同步更新。
   - 服务端私有缓存：`${XDG_CACHE_HOME:-$HOME/.cache}/linux-file-look/thumbs/v1/`（目录 `0700`、文件 `0600`），`*at` 不跟随符号链接、独立 `openat(".")` 枚举、头含摘要 / CRC、原子改名；默认 256 MiB / TTL 30d / LRU；`cache_ttl_secs==0` 禁用落盘；瞬态错误不删有效项；清空只删自有项。
   - 客户端缩略图：仅请求可见普通图片（最大边 96–128 px，列表 22 DIP / 网格 124 DIP `Contain`，透明保 alpha），并发 ≤2，`Busy/Canceled` 不写永久失败表；内存 LRU 192 项 / 8 MiB，无本地持久缓存；失败退回原图标。
 

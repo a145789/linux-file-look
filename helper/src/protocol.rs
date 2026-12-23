@@ -18,10 +18,18 @@ pub const MAX_SOURCE_PIXELS: u64 = 32_000_000;
 pub const MAX_THUMB_BYTES: usize = 131_072;
 pub const MIN_MAX_SIDE: u16 = 96;
 pub const MAX_MAX_SIDE: u16 = 128;
+pub const MAX_IMAGE_PREVIEW_SIDE: u16 = 4096;
+pub const MAX_IMAGE_SOURCE_SIDE: u32 = 16_384;
+pub const MAX_IMAGE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_IMAGE_SOURCE_PIXELS: u64 = 100_000_000;
+pub const MAX_IMAGE_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
+pub const IMAGE_PREVIEW_TIMEOUT_MS: u32 = 12_000;
 
 pub const HELLO_LEN: usize = 47;
 pub const THUMB_REQUEST_PREFIX_LEN: usize = 24;
 pub const THUMB_DATA_HEADER_LEN: usize = 48;
+pub const IMAGE_PREVIEW_REQUEST_PREFIX_LEN: usize = 24;
+pub const IMAGE_PREVIEW_DATA_HEADER_LEN: usize = 56;
 pub const CACHE_STATS_LEN: usize = 72;
 pub const CACHE_CLEARED_LEN: usize = 16;
 pub const PING_LEN: usize = 8;
@@ -31,7 +39,9 @@ pub const CAP_JPEG: u32 = 1 << 0;
 pub const CAP_PNG: u32 = 1 << 1;
 pub const CAP_CACHE: u32 = 1 << 2;
 pub const CAP_CANCEL: u32 = 1 << 3;
-pub const ALL_CAPABILITIES: u32 = CAP_JPEG | CAP_PNG | CAP_CACHE | CAP_CANCEL;
+pub const CAP_IMAGE_PREVIEW: u32 = 1 << 4;
+pub const ALL_CAPABILITIES: u32 =
+    CAP_JPEG | CAP_PNG | CAP_CACHE | CAP_CANCEL | CAP_IMAGE_PREVIEW;
 
 pub const THUMB_FLAG_CACHE_HIT: u16 = 1 << 0;
 
@@ -52,6 +62,8 @@ pub enum FrameType {
     Pong = 12,
     Shutdown = 13,
     Error = 14,
+    ImagePreviewRequest = 15,
+    ImagePreviewData = 16,
 }
 
 impl FrameType {
@@ -71,6 +83,8 @@ impl FrameType {
             12 => Self::Pong,
             13 => Self::Shutdown,
             14 => Self::Error,
+            15 => Self::ImagePreviewRequest,
+            16 => Self::ImagePreviewData,
             _ => return None,
         })
     }
@@ -572,6 +586,60 @@ pub fn encode_thumb_request(request: &ThumbRequest) -> Vec<u8> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePreviewRequest {
+    pub max_side: u16,
+    pub source_size: u64,
+    pub source_mtime_secs: i64,
+    pub path_bytes: Vec<u8>,
+}
+
+pub fn parse_image_preview_request(payload: &[u8]) -> Result<ImagePreviewRequest, ProtocolError> {
+    if payload.len() < IMAGE_PREVIEW_REQUEST_PREFIX_LEN {
+        return Err(ProtocolError::new(format!(
+            "ImagePreviewRequest payload too short: {}",
+            payload.len()
+        )));
+    }
+    let max_side = read_u16(payload, 0);
+    let flags = read_u16(payload, 2);
+    if flags != 0 {
+        return Err(ProtocolError::new(format!(
+            "ImagePreviewRequest flags must be zero, got 0x{flags:04x}"
+        )));
+    }
+    let source_size = read_u64(payload, 4);
+    let source_mtime_secs = read_i64(payload, 12);
+    let path_len = read_u32(payload, 20) as usize;
+    let expected = IMAGE_PREVIEW_REQUEST_PREFIX_LEN
+        .checked_add(path_len)
+        .ok_or_else(|| ProtocolError::new("ImagePreviewRequest path length overflow"))?;
+    if payload.len() != expected {
+        return Err(ProtocolError::new(format!(
+            "ImagePreviewRequest length mismatch: expected {expected}, got {}",
+            payload.len()
+        )));
+    }
+    Ok(ImagePreviewRequest {
+        max_side,
+        source_size,
+        source_mtime_secs,
+        path_bytes: payload[IMAGE_PREVIEW_REQUEST_PREFIX_LEN..].to_vec(),
+    })
+}
+
+pub fn encode_image_preview_request(request: &ImagePreviewRequest) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(IMAGE_PREVIEW_REQUEST_PREFIX_LEN + request.path_bytes.len());
+    push_u16(&mut out, request.max_side);
+    push_u16(&mut out, 0);
+    push_u64(&mut out, request.source_size);
+    out.extend_from_slice(&request.source_mtime_secs.to_le_bytes());
+    push_u32(&mut out, request.path_bytes.len() as u32);
+    out.extend_from_slice(&request.path_bytes);
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThumbDataInfo {
     pub status: Status,
@@ -613,6 +681,168 @@ impl ThumbDataInfo {
         out[16..48].copy_from_slice(&self.sha256);
         out
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePreviewDataInfo {
+    pub status: Status,
+    pub format: ThumbFormat,
+    pub width: u16,
+    pub height: u16,
+    pub flags: u16,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub total_len: u32,
+    pub offset: u32,
+    pub sha256: [u8; 32],
+}
+
+impl ImagePreviewDataInfo {
+    pub fn error(status: Status) -> Result<Self, ProtocolError> {
+        if status == Status::Ok {
+            return Err(ProtocolError::new(
+                "ImagePreviewData error cannot use status ok",
+            ));
+        }
+        Ok(Self {
+            status,
+            format: ThumbFormat::None,
+            width: 0,
+            height: 0,
+            flags: 0,
+            orig_width: 0,
+            orig_height: 0,
+            total_len: 0,
+            offset: 0,
+            sha256: [0u8; 32],
+        })
+    }
+
+    pub fn encode(&self) -> [u8; IMAGE_PREVIEW_DATA_HEADER_LEN] {
+        let mut out = [0u8; IMAGE_PREVIEW_DATA_HEADER_LEN];
+        out[0] = self.status as u8;
+        out[1] = self.format as u8;
+        out[2..4].copy_from_slice(&self.width.to_le_bytes());
+        out[4..6].copy_from_slice(&self.height.to_le_bytes());
+        out[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..12].copy_from_slice(&self.orig_width.to_le_bytes());
+        out[12..16].copy_from_slice(&self.orig_height.to_le_bytes());
+        out[16..20].copy_from_slice(&self.total_len.to_le_bytes());
+        out[20..24].copy_from_slice(&self.offset.to_le_bytes());
+        out[24..56].copy_from_slice(&self.sha256);
+        out
+    }
+}
+
+pub fn parse_image_preview_data(
+    payload: &[u8],
+) -> Result<(ImagePreviewDataInfo, &[u8]), ProtocolError> {
+    if payload.len() < IMAGE_PREVIEW_DATA_HEADER_LEN {
+        return Err(ProtocolError::new(format!(
+            "ImagePreviewData payload too short: {}",
+            payload.len()
+        )));
+    }
+    let status = Status::from_u8(payload[0]).ok_or_else(|| {
+        ProtocolError::new(format!("unknown ImagePreviewData status {}", payload[0]))
+    })?;
+    let format = ThumbFormat::from_u8(payload[1]).ok_or_else(|| {
+        ProtocolError::new(format!("unknown ImagePreviewData format {}", payload[1]))
+    })?;
+    let width = read_u16(payload, 2);
+    let height = read_u16(payload, 4);
+    let flags = read_u16(payload, 6);
+    let orig_width = read_u32(payload, 8);
+    let orig_height = read_u32(payload, 12);
+    let total_len = read_u32(payload, 16);
+    let offset = read_u32(payload, 20);
+    let mut sha256 = [0u8; 32];
+    sha256.copy_from_slice(&payload[24..56]);
+    let data = &payload[IMAGE_PREVIEW_DATA_HEADER_LEN..];
+    if status != Status::Ok {
+        if format != ThumbFormat::None
+            || width != 0
+            || height != 0
+            || flags != 0
+            || orig_width != 0
+            || orig_height != 0
+            || total_len != 0
+            || offset != 0
+            || !data.is_empty()
+        {
+            return Err(ProtocolError::new(
+                "ImagePreviewData error frame carries data",
+            ));
+        }
+        return Ok((
+            ImagePreviewDataInfo {
+                status,
+                format,
+                width,
+                height,
+                flags,
+                orig_width,
+                orig_height,
+                total_len,
+                offset,
+                sha256,
+            },
+            data,
+        ));
+    }
+    if flags != 0 {
+        return Err(ProtocolError::new(format!(
+            "ImagePreviewData reserved flags set: 0x{flags:04x}"
+        )));
+    }
+    if format != ThumbFormat::Jpeg && format != ThumbFormat::Png {
+        return Err(ProtocolError::new(
+            "ImagePreviewData success requires JPEG or PNG",
+        ));
+    }
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_PREVIEW_SIDE
+        || height > MAX_IMAGE_PREVIEW_SIDE
+    {
+        return Err(ProtocolError::new(format!(
+            "ImagePreviewData output dimensions {width}x{height} invalid"
+        )));
+    }
+    if orig_width == 0
+        || orig_height == 0
+        || orig_width > MAX_IMAGE_SOURCE_SIDE
+        || orig_height > MAX_IMAGE_SOURCE_SIDE
+    {
+        return Err(ProtocolError::new(format!(
+            "ImagePreviewData original dimensions {orig_width}x{orig_height} invalid"
+        )));
+    }
+    if total_len == 0 || total_len as usize > MAX_IMAGE_PREVIEW_BYTES {
+        return Err(ProtocolError::new(format!(
+            "ImagePreviewData total length {total_len} out of range"
+        )));
+    }
+    if offset > total_len || (offset as usize).saturating_add(data.len()) > total_len as usize {
+        return Err(ProtocolError::new(
+            "ImagePreviewData chunk range out of bounds",
+        ));
+    }
+    Ok((
+        ImagePreviewDataInfo {
+            status,
+            format,
+            width,
+            height,
+            flags,
+            orig_width,
+            orig_height,
+            total_len,
+            offset,
+            sha256,
+        },
+        data,
+    ))
 }
 
 pub fn parse_thumb_data(payload: &[u8]) -> Result<(ThumbDataInfo, &[u8]), ProtocolError> {
@@ -752,6 +982,7 @@ pub enum ClientMessage {
     Hello(Hello),
     Credit(u32),
     ThumbRequest(ThumbRequest),
+    ImagePreviewRequest(ImagePreviewRequest),
     Cancel,
     CacheQuery,
     CacheClear,
@@ -798,6 +1029,17 @@ pub fn decode_client_frame(frame: Frame) -> Result<ClientMessage, ProtocolError>
             }
             Ok(ClientMessage::ThumbRequest(parse_thumb_request(&payload)?))
         }
+        FrameType::ImagePreviewRequest => {
+            require_seq_zero(seq, "ImagePreviewRequest")?;
+            if request_id == 0 {
+                return Err(ProtocolError::new(
+                    "ImagePreviewRequest request_id must be non-zero",
+                ));
+            }
+            Ok(ClientMessage::ImagePreviewRequest(
+                parse_image_preview_request(&payload)?,
+            ))
+        }
         FrameType::Cancel => {
             require_zero_payload(&payload, "Cancel")?;
             require_seq_zero(seq, "Cancel")?;
@@ -841,6 +1083,7 @@ pub fn decode_client_frame(frame: Frame) -> Result<ClientMessage, ProtocolError>
         }
         FrameType::HelloAck
         | FrameType::ThumbData
+        | FrameType::ImagePreviewData
         | FrameType::CacheStats
         | FrameType::CacheCleared
         | FrameType::Pong
@@ -1175,5 +1418,53 @@ mod tests {
         let cleared = encode_cache_cleared(111, 2);
         assert_eq!(cleared.len(), 16);
         assert_eq!(parse_cache_cleared(&cleared).unwrap(), (111, 2));
+    }
+
+    #[test]
+    fn image_preview_request_and_data_layouts() {
+        let req = ImagePreviewRequest {
+            max_side: 4096,
+            source_size: 64 * 1024 * 1024,
+            source_mtime_secs: 123,
+            path_bytes: b"/tmp/large.png".to_vec(),
+        };
+        let payload = encode_image_preview_request(&req);
+        assert_eq!(payload.len(), 24 + 14);
+        assert_eq!(parse_image_preview_request(&payload).unwrap(), req);
+        let frame = Frame {
+            typ: FrameType::ImagePreviewRequest,
+            request_id: 9,
+            seq: 0,
+            payload,
+        };
+        assert!(matches!(
+            decode_client_frame(frame).unwrap(),
+            ClientMessage::ImagePreviewRequest(_)
+        ));
+
+        let info = ImagePreviewDataInfo {
+            status: Status::Ok,
+            format: ThumbFormat::Jpeg,
+            width: 4096,
+            height: 2048,
+            flags: 0,
+            orig_width: 16384,
+            orig_height: 8192,
+            total_len: 4,
+            offset: 0,
+            sha256: [3u8; 32],
+        };
+        let mut data = info.encode().to_vec();
+        assert_eq!(data.len(), 56);
+        data.extend_from_slice(&[1, 2, 3, 4]);
+        let (parsed, chunk) = parse_image_preview_data(&data).unwrap();
+        assert_eq!(parsed, info);
+        assert_eq!(chunk, &[1, 2, 3, 4]);
+
+        let err = ImagePreviewDataInfo::error(Status::TooLarge).unwrap();
+        let mut err_payload = err.encode().to_vec();
+        err_payload.push(1);
+        assert!(parse_image_preview_data(&err_payload).is_err());
+        assert!(ImagePreviewDataInfo::error(Status::Ok).is_err());
     }
 }

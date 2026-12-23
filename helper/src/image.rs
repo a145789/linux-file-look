@@ -15,7 +15,9 @@ use image::{
 use sha2::{Digest, Sha256};
 
 use crate::protocol::{
-    Status, ThumbFormat, MAX_MAX_SIDE, MAX_SOURCE_PIXELS, MAX_THUMB_BYTES, MIN_MAX_SIDE,
+    Status, ThumbFormat, MAX_IMAGE_PREVIEW_BYTES, MAX_IMAGE_PREVIEW_SIDE, MAX_IMAGE_SOURCE_BYTES,
+    MAX_IMAGE_SOURCE_PIXELS, MAX_IMAGE_SOURCE_SIDE, MAX_MAX_SIDE, MAX_SOURCE_PIXELS,
+    MAX_SOURCE_BYTES, MAX_THUMB_BYTES, MIN_MAX_SIDE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +27,23 @@ pub struct Thumbnail {
     pub height: u16,
     pub data: Vec<u8>,
     pub sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewImage {
+    pub thumbnail: Thumbnail,
+    pub orig_width: u32,
+    pub orig_height: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ImageProcessConfig {
+    min_max_side: u16,
+    max_max_side: u16,
+    max_source_bytes: usize,
+    max_pixels: u64,
+    max_source_side: u32,
+    max_output_bytes: usize,
 }
 
 /// Parse the TIFF header/IFD0 carried inside a JPEG APP1 Exif segment and
@@ -287,18 +306,66 @@ pub fn process_image_with_limit(
     max_output_bytes: usize,
     check: &mut dyn FnMut() -> Result<(), Status>,
 ) -> Result<Thumbnail, Status> {
-    if !(MIN_MAX_SIDE..=MAX_MAX_SIDE).contains(&max_side)
+    let config = ImageProcessConfig {
+        min_max_side: MIN_MAX_SIDE,
+        max_max_side: MAX_MAX_SIDE,
+        max_source_bytes: MAX_SOURCE_BYTES as usize,
+        max_pixels: MAX_SOURCE_PIXELS,
+        max_source_side: MAX_SOURCE_PIXELS.min(u64::from(u32::MAX)) as u32,
+        max_output_bytes,
+    };
+    process_image_inner(data, max_side, jpeg_quality, max_pixels, config, check)
+        .map(|processed| processed.thumbnail)
+}
+
+/// Process a large manual-preview image: up to 64 MiB, 16384 px per side and
+/// 100 megapixels, downscaled to at most 4096 px on the longest side. The
+/// original, orientation-corrected dimensions are returned for the viewer
+/// title bar. This function never touches the persistent thumbnail cache.
+pub fn process_preview_image(
+    data: &[u8],
+    max_side: u16,
+    jpeg_quality: u8,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<PreviewImage, Status> {
+    let config = ImageProcessConfig {
+        min_max_side: 1,
+        max_max_side: MAX_IMAGE_PREVIEW_SIDE,
+        max_source_bytes: MAX_IMAGE_SOURCE_BYTES,
+        max_pixels: MAX_IMAGE_SOURCE_PIXELS,
+        max_source_side: MAX_IMAGE_SOURCE_SIDE,
+        max_output_bytes: MAX_IMAGE_PREVIEW_BYTES,
+    };
+    process_image_inner(
+        data,
+        max_side,
+        jpeg_quality,
+        MAX_IMAGE_SOURCE_PIXELS,
+        config,
+        check,
+    )
+}
+
+fn process_image_inner(
+    data: &[u8],
+    max_side: u16,
+    jpeg_quality: u8,
+    max_pixels: u64,
+    config: ImageProcessConfig,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<PreviewImage, Status> {
+    if !(config.min_max_side..=config.max_max_side).contains(&max_side)
         || !(1..=100).contains(&jpeg_quality)
-        || max_output_bytes == 0
+        || config.max_output_bytes == 0
     {
         return Err(Status::InvalidRequest);
     }
-    let effective_max_pixels = max_pixels.min(MAX_SOURCE_PIXELS);
+    let effective_max_pixels = max_pixels.min(config.max_pixels);
     if effective_max_pixels == 0 {
         return Err(Status::InvalidRequest);
     }
     check()?;
-    if data.len() > crate::protocol::MAX_SOURCE_BYTES as usize {
+    if data.len() > config.max_source_bytes {
         return Err(Status::TooLarge);
     }
     if data.is_empty() {
@@ -335,12 +402,13 @@ pub fn process_image_with_limit(
 
     check()?;
 
-    let limits = strict_limits(effective_max_pixels);
+    let limits = strict_limits(effective_max_pixels, config.max_source_side);
     let (header_width, header_height, owned) = match format {
         ImageFormat::Png => {
             let (width, height, pixels) = decode_png_bounded(
                 data,
                 effective_max_pixels,
+                config.max_source_side,
                 limits.max_alloc.unwrap_or(0),
                 check,
             )?;
@@ -348,11 +416,17 @@ pub fn process_image_with_limit(
         }
         ImageFormat::Gif => {
             let (screen_w, screen_h, frame_w, frame_h) = gif_dimensions(data)?;
+            if screen_w > config.max_source_side || screen_h > config.max_source_side {
+                return Err(Status::TooManyPixels);
+            }
             let screen_pixels = u64::from(screen_w) * u64::from(screen_h);
             if screen_pixels > effective_max_pixels {
                 return Err(Status::TooManyPixels);
             }
             if let Some((fw, fh)) = frame_w.zip(frame_h) {
+                if fw > config.max_source_side || fh > config.max_source_side {
+                    return Err(Status::TooManyPixels);
+                }
                 if u64::from(fw) * u64::from(fh) > effective_max_pixels {
                     return Err(Status::TooManyPixels);
                 }
@@ -399,6 +473,9 @@ pub fn process_image_with_limit(
     if actual_width == 0 || actual_height == 0 {
         return Err(Status::Corrupt);
     }
+    if actual_width > config.max_source_side || actual_height > config.max_source_side {
+        return Err(Status::TooManyPixels);
+    }
     if actual_width != header_width || actual_height != header_height {
         return Err(Status::Corrupt);
     }
@@ -415,6 +492,7 @@ pub fn process_image_with_limit(
     } else {
         (actual_width, actual_height)
     };
+    let (orig_width, orig_height) = (oriented_width, oriented_height);
     let (out_width, out_height) = fit_dimensions(oriented_width, oriented_height, max_side);
     let (pre_width, pre_height) = if swaps_axes {
         (out_height, out_width)
@@ -437,39 +515,55 @@ pub fn process_image_with_limit(
                 if (oriented.width(), oriented.height()) != (out_width, out_height) {
                     return Err(Status::Corrupt);
                 }
-                let encoded = encode_png_rgba(&oriented, max_output_bytes, check)?;
+                let encoded = encode_png_rgba(&oriented, config.max_output_bytes, check)?;
                 let digest: [u8; 32] = Sha256::digest(&encoded).into();
-                Ok(Thumbnail {
-                    format: ThumbFormat::Png,
-                    width: u16::try_from(out_width).map_err(|_| Status::TooLarge)?,
-                    height: u16::try_from(out_height).map_err(|_| Status::TooLarge)?,
-                    data: encoded,
-                    sha256: digest,
+                Ok(PreviewImage {
+                    thumbnail: Thumbnail {
+                        format: ThumbFormat::Png,
+                        width: u16::try_from(out_width).map_err(|_| Status::TooLarge)?,
+                        height: u16::try_from(out_height).map_err(|_| Status::TooLarge)?,
+                        data: encoded,
+                        sha256: digest,
+                    },
+                    orig_width,
+                    orig_height,
                 })
             } else {
                 let rgb = rgba_to_rgb_in_place(rgba)?;
-                encode_rgb_thumbnail(
+                let thumbnail = encode_rgb_thumbnail(
                     rgb,
                     needs_resize,
                     (pre_width, pre_height),
                     (out_width, out_height),
                     orientation,
                     jpeg_quality,
-                    max_output_bytes,
+                    config.max_output_bytes,
                     check,
-                )
+                )?;
+                Ok(PreviewImage {
+                    thumbnail,
+                    orig_width,
+                    orig_height,
+                })
             }
         }
-        OwnedPixels::Rgb(rgb) => encode_rgb_thumbnail(
+        OwnedPixels::Rgb(rgb) => {
+            let thumbnail = encode_rgb_thumbnail(
             rgb,
             needs_resize,
             (pre_width, pre_height),
             (out_width, out_height),
             orientation,
             jpeg_quality,
-            max_output_bytes,
+                config.max_output_bytes,
             check,
-        ),
+            )?;
+            Ok(PreviewImage {
+                thumbnail,
+                orig_width,
+                orig_height,
+            })
+        }
     }
 }
 
@@ -544,9 +638,9 @@ impl OwnedPixels {
     }
 }
 
-fn strict_limits(max_pixels: u64) -> Limits {
+fn strict_limits(max_pixels: u64, max_side: u32) -> Limits {
     let mut limits = Limits::default();
-    let max_dimension = max_pixels.min(u64::from(u32::MAX)) as u32;
+    let max_dimension = max_side.min(max_pixels.min(u64::from(u32::MAX)) as u32);
     limits.max_image_width = Some(max_dimension);
     limits.max_image_height = Some(max_dimension);
     limits.max_alloc = Some(
@@ -665,10 +759,14 @@ fn png_header_dimensions(data: &[u8]) -> Result<(u32, u32), Status> {
 fn decode_png_bounded(
     data: &[u8],
     max_pixels: u64,
+    max_side: u32,
     max_alloc: u64,
     check: &mut dyn FnMut() -> Result<(), Status>,
 ) -> Result<(u32, u32, OwnedPixels), Status> {
     let (header_width, header_height) = png_header_dimensions(data)?;
+    if header_width > max_side || header_height > max_side {
+        return Err(Status::TooManyPixels);
+    }
     if u64::from(header_width) * u64::from(header_height) > max_pixels {
         return Err(Status::TooManyPixels);
     }
@@ -1614,5 +1712,41 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err, Status::Canceled);
+    }
+
+    #[test]
+    fn preview_image_keeps_oriented_original_dimensions_and_large_side() {
+        let source = quadrant_rgb(100, 60);
+        let jpeg = insert_exif_segment(&encode_jpeg_fixture(&source, 95), 6, false);
+        let preview = process_preview_image(&jpeg, 64, 88, &mut || Ok(())).unwrap();
+        assert_eq!(
+            (preview.orig_width, preview.orig_height),
+            (60, 100),
+            "original dimensions must be orientation-corrected"
+        );
+        assert_eq!(
+            (preview.thumbnail.width, preview.thumbnail.height),
+            (38, 64)
+        );
+
+        let wide = RgbImage::from_fn(4200, 64, |x, y| {
+            Rgb([(x % 251) as u8, (y * 3) as u8, ((x + y) % 239) as u8])
+        });
+        let wide_bytes = encode_jpeg_fixture(&wide, 80);
+        let downscaled = process_preview_image(&wide_bytes, 4096, 88, &mut || Ok(())).unwrap();
+        assert_eq!((downscaled.orig_width, downscaled.orig_height), (4200, 64));
+        assert_eq!(
+            (
+                downscaled.thumbnail.width,
+                downscaled.thumbnail.height
+            ),
+            (4096, 62)
+        );
+        assert!(downscaled.thumbnail.data.len() <= MAX_IMAGE_PREVIEW_BYTES);
+        assert!(downscaled.thumbnail.data.len() < wide.len() * 3);
+
+        let err = process_preview_image(&wide_bytes, 4097, 88, &mut || Ok(()))
+            .expect_err("preview max_side above 4096 must be rejected");
+        assert_eq!(err, Status::InvalidRequest);
     }
 }

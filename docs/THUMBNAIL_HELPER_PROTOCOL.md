@@ -1,4 +1,4 @@
-# Thumbnail helper stdio protocol (v1)
+# Helper stdio protocol (v1 + negotiated capabilities)
 
 This document is the wire contract shared by the Rust helper
 (`helper/`) and the Go client (`internal/thumbhelper/`). The helper is
@@ -47,6 +47,8 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | 12 | `Pong` | helper → client | 8 bytes |
 | 13 | `Shutdown` | client → helper | 0 bytes |
 | 14 | `Error` | helper → client | 2 + message_len |
+| 15 | `ImagePreviewRequest` | client → helper | 24 + path_len |
+| 16 | `ImagePreviewData` | helper → client | 56 + data_len |
 
 ### `Hello` (client → helper)
 
@@ -71,7 +73,7 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | `protocol` | u16 | `1` |
 | `version_len` | u16 | length of helper version string |
 | `build_len` | u16 | length of build id string |
-| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel |
+| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel, bit 4 = image preview |
 | `uid` | u32 | effective uid; must not be `0` |
 | `cache_enabled` | u8 | 1 if the private cache is usable |
 | `cache_safe` | u8 | 1 if cache passed ownership/permission checks |
@@ -85,6 +87,12 @@ Fixed prefix size is 50 bytes: `2+2+2+4+4+1+1+2+32`.
 The client checks the protocol, version, build id, executable digest,
 capabilities and non-root uid against the embedded manifest before sending
 any thumbnail request.
+
+Optional extensions are negotiated through additional `capabilities` bits.
+Old helpers that omit a bit keep working on the original thumbnail protocol;
+the client uses the extension only when both the bit and the typed session
+method are present. Unsupported or failed optional requests fall back to the
+existing read-only SFTP path without closing the main browsing connection.
 
 ### `Credit` (client → helper)
 
@@ -250,5 +258,52 @@ errors exit `2` without touching the installed file.
   Startup reconciliation scans the complete entries directory without an
   8192-entry truncation; per-write stores do not rescan the directory, while
   cross-process reconciliation and stale-temp cleanup run from the
-  low-frequency maintenance tick. `CacheClear` counts only entries actually
-  removed and keeps inventory/used-bytes for removals that fail.
+   low-frequency maintenance tick. `CacheClear` counts only entries actually
+   removed and keeps inventory/used-bytes for removals that fail.
+
+## Extension: `ImagePreview` (capability bit 4)
+
+`ImagePreviewRequest` reuses the 24-byte `ThumbRequest` prefix
+(`max_side(2) flags(2) size(8) mtime_secs(8) path_len(4)`) followed by the
+canonical absolute POSIX path. `flags` must be zero and `max_side` must be in
+`1..=4096`; an invalid request receives one `ImagePreviewData` error frame and
+does not touch the filesystem. Source limits are independent of thumbnail
+settings: at most 64 MiB, 16384 pixels per side and 100,000,000 pixels, with a
+12-second processing budget. Cancellation and `source_changed` checks match
+the thumbnail path, including re-verifying the opened identity and path after
+reading and after encoding.
+
+Decoding reuses the bounded image pipeline (PNG metadata skipping, GIF first
+frame bounds, JPEG APP1 EXIF orientation 1..8). The orientation-corrected image
+is resized to the requested bounding box before orientation is applied to the
+small buffer. Transparent sources produce RGBA PNG; opaque sources produce
+JPEG. Output is capped at 64 MiB. This path never reads or writes the
+persistent thumbnail cache.
+
+The response header is 56 bytes:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 1 | `status` (same status table as `ThumbData`) |
+| 1 | 1 | `format` (0 none, 1 JPEG, 2 PNG) |
+| 2 | 2 | output `width` |
+| 4 | 2 | output `height` |
+| 6 | 2 | `flags` (zero) |
+| 8 | 4 | original orientation-corrected `orig_width` |
+| 12 | 4 | original orientation-corrected `orig_height` |
+| 16 | 4 | `total_len` |
+| 20 | 4 | `offset` |
+| 24 | 32 | SHA-256 of the complete encoded output |
+| 56 | … | chunk bytes |
+
+Error frames have zero format, dimensions, lengths, offset, digest and no
+data. Success chunks use consecutive `seq` values from zero and the same
+48-byte-accounting credit rules as `ThumbData`, except each frame consumes its
+full 56-byte header plus data payload. Preview chunks use lower output
+priority than thumbnails so a large preview cannot starve list thumbnails.
+The client replenishes consumed payload bytes, validates ordering and metadata,
+checks the SHA-256 digest, rejects outputs outside the limits and decodes the
+small result off the UI thread. The viewer keeps `orig_width/orig_height` for
+its title. Corrupt/unsupported/over-limit results are shown directly without
+re-fetching the original; timeout/busy/I/O failures and fatal companion errors
+fall back to the existing pure-SFTP preview path.

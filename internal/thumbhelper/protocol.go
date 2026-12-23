@@ -27,6 +27,12 @@ const (
 	MaxPayloadSize = MaxFrameSize - HeaderSize
 	// MaxThumbnailBytes is the hard cap for one encoded thumbnail.
 	MaxThumbnailBytes = 128 * 1024
+	// MaxImagePreviewBytes bounds one encoded downscaled preview image.
+	MaxImagePreviewBytes = 64 << 20
+	// MaxImagePreviewSide is the largest requested output edge.
+	MaxImagePreviewSide = 4096
+	// MaxImageSourceSide is the largest accepted source edge.
+	MaxImageSourceSide = 16384
 	// MaxCredit is the maximum unconsumed result payload the helper may hold.
 	MaxCredit = 2 * 1024 * 1024
 	// InitialCredit is the first window granted after the handshake.
@@ -37,20 +43,22 @@ const (
 type FrameType uint8
 
 const (
-	FrameHello        FrameType = 1
-	FrameHelloAck     FrameType = 2
-	FrameCredit       FrameType = 3
-	FrameThumbReq     FrameType = 4
-	FrameThumbData    FrameType = 5
-	FrameCancel       FrameType = 6
-	FrameCacheQuery   FrameType = 7
-	FrameCacheStats   FrameType = 8
-	FrameCacheClear   FrameType = 9
-	FrameCacheCleared FrameType = 10
-	FramePing         FrameType = 11
-	FramePong         FrameType = 12
-	FrameShutdown     FrameType = 13
-	FrameError        FrameType = 14
+	FrameHello            FrameType = 1
+	FrameHelloAck         FrameType = 2
+	FrameCredit           FrameType = 3
+	FrameThumbReq         FrameType = 4
+	FrameThumbData        FrameType = 5
+	FrameCancel           FrameType = 6
+	FrameCacheQuery       FrameType = 7
+	FrameCacheStats       FrameType = 8
+	FrameCacheClear       FrameType = 9
+	FrameCacheCleared     FrameType = 10
+	FramePing             FrameType = 11
+	FramePong             FrameType = 12
+	FrameShutdown         FrameType = 13
+	FrameError            FrameType = 14
+	FrameImagePreviewReq  FrameType = 15
+	FrameImagePreviewData FrameType = 16
 )
 
 func (t FrameType) String() string {
@@ -83,6 +91,10 @@ func (t FrameType) String() string {
 		return "shutdown"
 	case FrameError:
 		return "error"
+	case FrameImagePreviewReq:
+		return "image_preview_request"
+	case FrameImagePreviewData:
+		return "image_preview_data"
 	default:
 		return fmt.Sprintf("type(%d)", uint8(t))
 	}
@@ -192,10 +204,11 @@ func WriteFrame(w io.Writer, f Frame) error {
 
 // Capability bits reported by HelloAck.
 const (
-	CapJPEG   uint32 = 1 << 0
-	CapPNG    uint32 = 1 << 1
-	CapCache  uint32 = 1 << 2
-	CapCancel uint32 = 1 << 3
+	CapJPEG         uint32 = 1 << 0
+	CapPNG          uint32 = 1 << 1
+	CapCache        uint32 = 1 << 2
+	CapCancel       uint32 = 1 << 3
+	CapImagePreview uint32 = 1 << 4
 
 	RequiredCapabilities = CapJPEG | CapPNG | CapCache | CapCancel
 )
@@ -460,6 +473,124 @@ type ThumbDataPayload struct {
 	Offset   uint32
 	SHA256   [32]byte
 	Data     []byte
+}
+
+// ImagePreviewRequestPayload carries listing metadata for a read-only large
+// image preview. MaxSide is at most MaxImagePreviewSide.
+type ImagePreviewRequestPayload struct {
+	MaxSide         uint16
+	SourceSize      uint64
+	SourceMtimeSecs int64
+	Path            string
+}
+
+func EncodeImagePreviewRequest(p ImagePreviewRequestPayload) []byte {
+	b := make([]byte, 24+len(p.Path))
+	binary.LittleEndian.PutUint16(b[0:2], p.MaxSide)
+	binary.LittleEndian.PutUint16(b[2:4], 0)
+	binary.LittleEndian.PutUint64(b[4:12], p.SourceSize)
+	binary.LittleEndian.PutUint64(b[12:20], uint64(p.SourceMtimeSecs))
+	binary.LittleEndian.PutUint32(b[20:24], uint32(len(p.Path)))
+	copy(b[24:], p.Path)
+	return b
+}
+
+func DecodeImagePreviewRequest(b []byte) (ImagePreviewRequestPayload, error) {
+	var p ImagePreviewRequestPayload
+	if len(b) < 24 {
+		return p, protoErr("image_preview_request payload too short: %d", len(b))
+	}
+	p.MaxSide = binary.LittleEndian.Uint16(b[0:2])
+	if binary.LittleEndian.Uint16(b[2:4]) != 0 {
+		return p, protoErr("image_preview_request flags are non-zero")
+	}
+	p.SourceSize = binary.LittleEndian.Uint64(b[4:12])
+	p.SourceMtimeSecs = int64(binary.LittleEndian.Uint64(b[12:20]))
+	n := binary.LittleEndian.Uint32(b[20:24])
+	if uint64(n) != uint64(len(b)-24) {
+		return p, protoErr("image_preview_request path length mismatch")
+	}
+	p.Path = string(b[24:])
+	if !ValidCanonicalPath(p.Path) {
+		return p, protoErr("image_preview_request path is not canonical absolute POSIX")
+	}
+	return p, nil
+}
+
+// ImagePreviewDataPayload is one chunk of a downscaled preview. OrigWidth and
+// OrigHeight are the orientation-corrected source dimensions.
+type ImagePreviewDataPayload struct {
+	Status     Status
+	Format     uint8
+	Width      uint16
+	Height     uint16
+	OrigWidth  uint32
+	OrigHeight uint32
+	TotalLen   uint32
+	Offset     uint32
+	SHA256     [32]byte
+	Data       []byte
+}
+
+func EncodeImagePreviewData(p ImagePreviewDataPayload) []byte {
+	b := make([]byte, 56+len(p.Data))
+	b[0] = byte(p.Status)
+	b[1] = p.Format
+	binary.LittleEndian.PutUint16(b[2:4], p.Width)
+	binary.LittleEndian.PutUint16(b[4:6], p.Height)
+	binary.LittleEndian.PutUint32(b[8:12], p.OrigWidth)
+	binary.LittleEndian.PutUint32(b[12:16], p.OrigHeight)
+	binary.LittleEndian.PutUint32(b[16:20], p.TotalLen)
+	binary.LittleEndian.PutUint32(b[20:24], p.Offset)
+	copy(b[24:56], p.SHA256[:])
+	copy(b[56:], p.Data)
+	return b
+}
+
+func DecodeImagePreviewData(b []byte) (ImagePreviewDataPayload, error) {
+	var p ImagePreviewDataPayload
+	if len(b) < 56 {
+		return p, protoErr("image_preview_data payload too short: %d", len(b))
+	}
+	p.Status = Status(b[0])
+	p.Format = b[1]
+	p.Width = binary.LittleEndian.Uint16(b[2:4])
+	p.Height = binary.LittleEndian.Uint16(b[4:6])
+	if binary.LittleEndian.Uint16(b[6:8]) != 0 {
+		return p, protoErr("image_preview_data reserved flags are non-zero")
+	}
+	p.OrigWidth = binary.LittleEndian.Uint32(b[8:12])
+	p.OrigHeight = binary.LittleEndian.Uint32(b[12:16])
+	p.TotalLen = binary.LittleEndian.Uint32(b[16:20])
+	p.Offset = binary.LittleEndian.Uint32(b[20:24])
+	copy(p.SHA256[:], b[24:56])
+	p.Data = b[56:]
+	if p.Status > StatusBusy {
+		return p, protoErr("image_preview_data status %d invalid", p.Status)
+	}
+	if p.Status != StatusOK {
+		if p.Format != FormatNone || p.Width != 0 || p.Height != 0 || p.OrigWidth != 0 ||
+			p.OrigHeight != 0 || p.TotalLen != 0 || p.Offset != 0 || len(p.Data) != 0 {
+			return p, protoErr("image_preview_data error frame carries data")
+		}
+		return p, nil
+	}
+	if p.Format != FormatJPEG && p.Format != FormatPNG {
+		return p, protoErr("image_preview_data format %d invalid", p.Format)
+	}
+	if p.Width == 0 || p.Height == 0 || p.Width > MaxImagePreviewSide || p.Height > MaxImagePreviewSide {
+		return p, protoErr("image_preview_data output dimensions %dx%d invalid", p.Width, p.Height)
+	}
+	if p.OrigWidth == 0 || p.OrigHeight == 0 || p.OrigWidth > MaxImageSourceSide || p.OrigHeight > MaxImageSourceSide {
+		return p, protoErr("image_preview_data original dimensions %dx%d invalid", p.OrigWidth, p.OrigHeight)
+	}
+	if p.TotalLen == 0 || p.TotalLen > MaxImagePreviewBytes {
+		return p, protoErr("image_preview_data total length %d out of range", p.TotalLen)
+	}
+	if p.Offset > p.TotalLen || uint64(p.Offset)+uint64(len(p.Data)) > uint64(p.TotalLen) {
+		return p, protoErr("image_preview_data chunk range out of bounds")
+	}
+	return p, nil
 }
 
 func EncodeThumbData(p ThumbDataPayload) []byte {
