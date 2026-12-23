@@ -1,6 +1,6 @@
 # 任务：Rust Helper 扩展能力（预览加速、流式读取、目录/预检卸载与视频探针）
 
-状态：待实现。执行前先读 `AGENTS.md` 与 `docs/THUMBNAIL_HELPER_PROTOCOL.md`。
+状态：四个阶段均已实现并独立提交；协议见 `docs/THUMBNAIL_HELPER_PROTOCOL.md`，本机实测与实机验收边界见 `docs/HELPER_EXTENSIONS_PERFORMANCE.md`。执行前先读 `AGENTS.md` 与协议文档。
 
 本任务在现有可选 Rust helper（伴随 SSH 连接 + `LFLH` 二进制帧协议 + 信用流控）基础上，分阶段扩展四组**纯只读**能力，用于提升双机传输稳定性、界面展示稳定性，并降低客户端内存与性能占用。默认未启用或不可用时，所有路径必须无缝回退到现有纯 SFTP 行为。建议按 Phase 1 → 4 逐阶段落地并独立验收，不要一次性铺开。
 
