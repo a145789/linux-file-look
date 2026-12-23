@@ -1455,7 +1455,7 @@ func TestReadFailureNotifiesAbortsAndCloses(t *testing.T) {
 		if len(got) == 0 {
 			t.Fatal("received no bytes before the read failure")
 		}
-		if !bytes.Equal(got[:len(got)], patternBytes(0, len(got))) {
+		if !bytes.Equal(got, patternBytes(0, len(got))) {
 			t.Fatalf("received prefix does not match file content")
 		}
 

@@ -284,14 +284,13 @@ func Classify(name string) Kind {
 	if !ok {
 		return KindText
 	}
-	key := string(ext)
-	if _, found := knownBinaryExts[key]; found {
+	if _, found := knownBinaryExts[string(ext)]; found {
 		return KindOther
 	}
-	if _, found := imageExts[key]; found {
+	if _, found := imageExts[string(ext)]; found {
 		return KindImage
 	}
-	if _, found := videoExts[key]; found {
+	if _, found := videoExts[string(ext)]; found {
 		return KindVideo
 	}
 	return KindText

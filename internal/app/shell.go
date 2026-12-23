@@ -42,7 +42,7 @@ func (a *App) OpenShell(dir string) error {
 		return errors.New("请先连接")
 	}
 	if dir == "" || !path.IsAbs(dir) || strings.ContainsRune(dir, 0) {
-		return errors.New("Shell 目录必须是绝对 POSIX 路径")
+		return errors.New("shell 目录必须是绝对 POSIX 路径")
 	}
 	dir = path.Clean(dir)
 	shellFS, ok := a.sessionFS.(remote.ShellFS)

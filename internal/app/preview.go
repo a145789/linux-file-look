@@ -525,8 +525,7 @@ func (a *App) runPreviewTaskWithHelper(ctx context.Context, gate *previewGate, e
 			// Fall through to the existing pure-SFTP path. The fatal helper
 			// error, if any, is attached to the result so the UI thread can
 			// close only the companion helper session after this fallback read.
-			var helperFatal error
-			helperFatal = fatal
+			helperFatal := fatal
 			sfResult, sfErr := a.runImageSftp(ctx, fs, entry)
 			if sfResult == nil {
 				sfResult = &previewTaskResult{}

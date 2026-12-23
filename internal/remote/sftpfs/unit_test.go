@@ -99,7 +99,6 @@ func TestConfigStringRedactsSecrets(t *testing.T) {
 	outputs := []string{
 		cfg.String(),
 		cfg.GoString(),
-		fmt.Sprintf("%s", cfg),
 		fmt.Sprintf("%v", cfg),
 		fmt.Sprintf("%+v", cfg),
 		fmt.Sprintf("%#v", cfg),
