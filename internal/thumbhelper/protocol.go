@@ -61,6 +61,9 @@ const (
 	FrameImagePreviewData FrameType = 16
 	FrameProbeReq         FrameType = 17
 	FrameProbeData        FrameType = 18
+	FrameStreamReq        FrameType = 19
+	FrameStreamCredit     FrameType = 20
+	FrameStreamData       FrameType = 21
 )
 
 func (t FrameType) String() string {
@@ -101,6 +104,12 @@ func (t FrameType) String() string {
 		return "probe_read_request"
 	case FrameProbeData:
 		return "probe_read_data"
+	case FrameStreamReq:
+		return "stream_read_request"
+	case FrameStreamCredit:
+		return "stream_credit"
+	case FrameStreamData:
+		return "stream_data"
 	default:
 		return fmt.Sprintf("type(%d)", uint8(t))
 	}
@@ -216,6 +225,7 @@ const (
 	CapCancel       uint32 = 1 << 3
 	CapImagePreview uint32 = 1 << 4
 	CapProbeRead    uint32 = 1 << 5
+	CapStreamRead   uint32 = 1 << 6
 
 	RequiredCapabilities = CapJPEG | CapPNG | CapCache | CapCancel
 )
@@ -231,6 +241,17 @@ const (
 
 	ProbeCodecRaw uint8 = 0
 	ProbeCodecLZ4 uint8 = 1
+
+	StreamWindow      = 4 << 20
+	MaxStreamCredit   = 8 << 20
+	StreamRawChunk    = 60 << 10
+	StreamMaxRawChunk = 256 << 10
+	streamMaxFrameRaw = MaxPayloadSize - 56
+
+	StreamRequestFlagAdaptive = 1 << 0
+	StreamRequestFlagReadEOF  = 1 << 1
+	StreamFlagEOF             = 1 << 0
+	StreamFlagDigest          = 1 << 1
 )
 
 // Status is a per-request thumbnail result status.
@@ -733,6 +754,153 @@ func DecodeProbeReadData(b []byte) (ProbeReadDataPayload, error) {
 		}
 	} else if p.RawLen != p.BytesRead || (p.TotalLen == 0 && p.BytesRead != 0) {
 		return p, protoErr("probe_read_data text lengths inconsistent")
+	}
+	return p, nil
+}
+
+// StreamReadRequestPayload carries a bounded sequential read range and listing
+// identity for a streamed helper read.
+type StreamReadRequestPayload struct {
+	Offset          uint64
+	Length          uint64
+	SourceSize      uint64
+	SourceMtimeSecs int64
+	Flags           uint16
+	Path            string
+}
+
+func EncodeStreamReadRequest(p StreamReadRequestPayload) []byte {
+	b := make([]byte, 40+len(p.Path))
+	binary.LittleEndian.PutUint64(b[0:8], p.Offset)
+	binary.LittleEndian.PutUint64(b[8:16], p.Length)
+	binary.LittleEndian.PutUint64(b[16:24], p.SourceSize)
+	binary.LittleEndian.PutUint64(b[24:32], uint64(p.SourceMtimeSecs))
+	binary.LittleEndian.PutUint16(b[32:34], p.Flags)
+	binary.LittleEndian.PutUint32(b[36:40], uint32(len(p.Path)))
+	copy(b[40:], p.Path)
+	return b
+}
+
+func DecodeStreamReadRequest(b []byte) (StreamReadRequestPayload, error) {
+	var p StreamReadRequestPayload
+	if len(b) < 40 {
+		return p, protoErr("stream_read_request payload too short: %d", len(b))
+	}
+	p.Offset = binary.LittleEndian.Uint64(b[0:8])
+	p.Length = binary.LittleEndian.Uint64(b[8:16])
+	p.SourceSize = binary.LittleEndian.Uint64(b[16:24])
+	p.SourceMtimeSecs = int64(binary.LittleEndian.Uint64(b[24:32]))
+	p.Flags = binary.LittleEndian.Uint16(b[32:34])
+	if p.Flags&^(StreamRequestFlagAdaptive|StreamRequestFlagReadEOF) != 0 || binary.LittleEndian.Uint16(b[34:36]) != 0 {
+		return p, protoErr("stream_read_request flags/reserved invalid")
+	}
+	n := binary.LittleEndian.Uint32(b[36:40])
+	if uint64(n) != uint64(len(b)-40) {
+		return p, protoErr("stream_read_request path length mismatch")
+	}
+	p.Path = string(b[40:])
+	if !ValidCanonicalPath(p.Path) {
+		return p, protoErr("stream_read_request path is not canonical absolute POSIX")
+	}
+	return p, nil
+}
+
+func EncodeStreamCredit(bytes uint32) []byte {
+	b := make([]byte, 4)
+	binary.LittleEndian.PutUint32(b, bytes)
+	return b
+}
+
+func DecodeStreamCredit(b []byte) (uint32, error) {
+	if len(b) != 4 {
+		return 0, protoErr("stream_credit payload length %d, want 4", len(b))
+	}
+	n := binary.LittleEndian.Uint32(b)
+	if n == 0 || n > MaxStreamCredit {
+		return 0, protoErr("stream_credit grant %d out of range", n)
+	}
+	return n, nil
+}
+
+// StreamDataPayload is one data frame, EOF digest frame, or error frame on a
+// negotiated stream.
+type StreamDataPayload struct {
+	Status    Status
+	Codec     uint8
+	Flags     uint16
+	RawOffset uint64
+	RawLen    uint32
+	DataLen   uint32
+	SHA256    [32]byte
+	Data      []byte
+}
+
+func EncodeStreamData(p StreamDataPayload) []byte {
+	b := make([]byte, 56+len(p.Data))
+	b[0] = byte(p.Status)
+	b[1] = p.Codec
+	binary.LittleEndian.PutUint16(b[2:4], p.Flags)
+	binary.LittleEndian.PutUint64(b[4:12], p.RawOffset)
+	binary.LittleEndian.PutUint32(b[12:16], p.RawLen)
+	binary.LittleEndian.PutUint32(b[16:20], p.DataLen)
+	copy(b[24:56], p.SHA256[:])
+	copy(b[56:], p.Data)
+	return b
+}
+
+func DecodeStreamData(b []byte) (StreamDataPayload, error) {
+	var p StreamDataPayload
+	if len(b) < 56 {
+		return p, protoErr("stream_data payload too short: %d", len(b))
+	}
+	p.Status = Status(b[0])
+	p.Codec = b[1]
+	p.Flags = binary.LittleEndian.Uint16(b[2:4])
+	p.RawOffset = binary.LittleEndian.Uint64(b[4:12])
+	p.RawLen = binary.LittleEndian.Uint32(b[12:16])
+	p.DataLen = binary.LittleEndian.Uint32(b[16:20])
+	for _, v := range b[20:24] {
+		if v != 0 {
+			return p, protoErr("stream_data reserved field is non-zero")
+		}
+	}
+	copy(p.SHA256[:], b[24:56])
+	p.Data = b[56:]
+	if p.Status > StatusBusy {
+		return p, protoErr("stream_data status %d invalid", p.Status)
+	}
+	var zeroDigest [32]byte
+	if p.Status != StatusOK {
+		if p.Codec != 0 || p.Flags != 0 || p.RawOffset != 0 || p.RawLen != 0 || p.DataLen != 0 ||
+			p.SHA256 != zeroDigest || len(p.Data) != 0 {
+			return p, protoErr("stream_data error frame carries data")
+		}
+		return p, nil
+	}
+	if p.Flags&^(StreamFlagEOF|StreamFlagDigest) != 0 {
+		return p, protoErr("stream_data reserved flags %#x", p.Flags)
+	}
+	if p.DataLen != uint32(len(p.Data)) {
+		return p, protoErr("stream_data data_len mismatch")
+	}
+	if p.Flags&StreamFlagEOF != 0 {
+		if p.Flags != StreamFlagEOF|StreamFlagDigest || p.Codec != ProbeCodecRaw ||
+			p.RawLen != 0 || p.DataLen != 0 || len(p.Data) != 0 {
+			return p, protoErr("stream_data EOF frame invalid")
+		}
+		return p, nil
+	}
+	if p.Flags != 0 || (p.Codec != ProbeCodecRaw && p.Codec != ProbeCodecLZ4) {
+		return p, protoErr("stream_data chunk flags/codec invalid")
+	}
+	if p.RawLen == 0 || p.RawLen > StreamMaxRawChunk || p.DataLen == 0 || p.SHA256 != zeroDigest {
+		return p, protoErr("stream_data chunk lengths/digest invalid")
+	}
+	if p.Codec == ProbeCodecRaw && p.DataLen != p.RawLen {
+		return p, protoErr("stream_data raw chunk length mismatch")
+	}
+	if p.Codec == ProbeCodecLZ4 && p.DataLen >= p.RawLen {
+		return p, protoErr("stream_data compressed chunk did not shrink")
 	}
 	return p, nil
 }

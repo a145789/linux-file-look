@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 )
 
@@ -196,6 +197,32 @@ type ProbeReadResult struct {
 	Raw       []byte
 }
 
+// StreamReadRequest asks for a bounded sequential read beginning at Offset.
+// ReadToEOF ignores Length and streams to the opened file size. Listing
+// identity is verified before and after the read.
+type StreamReadRequest struct {
+	Path                string
+	Size                uint64
+	ModTimeSecs         int64
+	Offset              uint64
+	Length              uint64
+	AdaptiveCompression bool
+	ReadToEOF           bool
+}
+
+// StreamStatusError is a per-request helper status that ended a stream. It
+// does not require closing the companion session by itself.
+type StreamStatusError struct {
+	Status Status
+}
+
+func (e *StreamStatusError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return "helper stream failed: " + e.Status.String()
+}
+
 // Session is one running helper process on its own SSH connection.
 type Session interface {
 	Thumbnail(ctx context.Context, req Request) (Result, error)
@@ -224,6 +251,19 @@ type ImagePreviewer interface {
 // ProbeReader is the optional Phase 2 text/binary preflight extension.
 type ProbeReader interface {
 	ProbeRead(ctx context.Context, req ProbeReadRequest) (ProbeReadResult, error)
+}
+
+// StreamHandle is one raw sequential helper stream.
+type StreamHandle interface {
+	io.Reader
+	Close() error
+	Sum() ([32]byte, bool)
+}
+
+// StreamReader is the optional Phase 3 streaming extension. Callers must also
+// check for CapStreamRead and Close the returned stream when finished.
+type StreamReader interface {
+	OpenStream(ctx context.Context, req StreamReadRequest) (StreamHandle, error)
 }
 
 // Provider starts helper sessions and reports the embedded build identity.
@@ -315,7 +355,7 @@ func (p *EmbeddedProvider) validateManifest() error {
 	for _, c := range m.Capabilities {
 		caps[c] = true
 	}
-	for _, want := range []string{"jpeg", "png", "cache", "cancel", "image_preview", "probe_read"} {
+	for _, want := range []string{"jpeg", "png", "cache", "cancel", "image_preview", "probe_read", "stream_read"} {
 		if !caps[want] {
 			return fmt.Errorf("embedded thumbnail manifest lacks capability %q", want)
 		}

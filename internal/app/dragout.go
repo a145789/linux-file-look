@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"linux-file-look/internal/remote"
+	"linux-file-look/internal/thumbhelper"
 )
 
 // Drag-out staging downloads selected remote files to a private local
@@ -44,6 +45,9 @@ type dragStageItem struct {
 	// finished and err are written under dragStager.mu before done closes.
 	finished bool
 	err      error
+
+	streamSess  thumbhelper.Session
+	streamEpoch uint64
 }
 
 type dragStager struct {
@@ -92,6 +96,7 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 		return nil, errors.New("当前未连接"), false
 	}
 	fs := a.sessionFS
+	streamSess, streamEpoch, _ := a.streamReadHelper()
 	ctx := a.connCtx
 	gen := a.gen
 	s := a.dragStage
@@ -122,10 +127,11 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 			s.next++
 			dir := filepath.Join(s.root, fmt.Sprintf("f%d", s.next))
 			it = &dragStageItem{
-				key:       key,
-				entry:     e,
-				localPath: filepath.Join(dir, stagedLocalName(e.Name)),
-				done:      make(chan struct{}),
+				key:        key,
+				entry:      e,
+				localPath:  filepath.Join(dir, stagedLocalName(e.Name)),
+				done:       make(chan struct{}),
+				streamSess: streamSess, streamEpoch: streamEpoch,
 			}
 			s.items[key] = it
 			start = append(start, it)
@@ -276,51 +282,72 @@ func (a *App) stageDragFile(ctx context.Context, fs remote.FS, item *dragStageIt
 		}
 		_ = os.Remove(part)
 	}
-	rr, err := fs.Open(ctx, item.entry.Path)
-	if err != nil {
-		removePart()
-		return err
-	}
-	defer func() { _ = rr.Close() }()
-
-	buf := make([]byte, dragStageChunk)
 	var written int64
-	for {
-		if err := ctx.Err(); err != nil {
+	writeChunk := func(chunk []byte) error {
+		wn, werr := local.Write(chunk)
+		if wn > 0 {
+			written += int64(wn)
+		}
+		if werr != nil {
+			return werr
+		}
+		if wn != len(chunk) {
+			return io.ErrShortWrite
+		}
+		return nil
+	}
+	if item.streamSess != nil {
+		req := thumbhelper.StreamReadRequest{
+			Path: item.entry.Path, Size: uint64(max64(item.entry.Size, 0)),
+			ModTimeSecs: item.entry.ModTime.Unix(), ReadToEOF: true, AdaptiveCompression: true,
+		}
+		if _, _, streamErr := copyHelperStream(ctx, item.streamSess, req, writeChunk); streamErr != nil {
+			removePart()
+			if thumbhelper.IsFatal(streamErr) {
+				fatalErr := streamErr
+				epoch := item.streamEpoch
+				a.dispatch(func() { a.handleThumbnailFatal(epoch, fatalErr) })
+			}
+			return streamErr
+		}
+	} else {
+		rr, err := fs.Open(ctx, item.entry.Path)
+		if err != nil {
 			removePart()
 			return err
 		}
-		n, rerr := rr.ReadAt(buf, written)
-		if n < 0 {
-			n = 0
-		}
-		if n > len(buf) {
-			n = len(buf)
-		}
-		if n > 0 {
-			wn, werr := local.Write(buf[:n])
-			if wn > 0 {
-				written += int64(wn)
-			}
-			if werr != nil {
+		defer func() { _ = rr.Close() }()
+
+		buf := make([]byte, dragStageChunk)
+		for {
+			if err := ctx.Err(); err != nil {
 				removePart()
-				return werr
+				return err
 			}
-			if wn != n {
+			n, rerr := rr.ReadAt(buf, written)
+			if n < 0 {
+				n = 0
+			}
+			if n > len(buf) {
+				n = len(buf)
+			}
+			if n > 0 {
+				if werr := writeChunk(buf[:n]); werr != nil {
+					removePart()
+					return werr
+				}
+			}
+			if rerr != nil {
+				if rerr == io.EOF {
+					break
+				}
 				removePart()
-				return io.ErrShortWrite
+				return rerr
 			}
-		}
-		if rerr != nil {
-			if rerr == io.EOF {
-				break
+			if n == 0 {
+				removePart()
+				return io.ErrNoProgress
 			}
-			removePart()
-			return rerr
-		}
-		if n == 0 {
-			removePart()
-			return io.ErrNoProgress
 		}
 	}
 	if item.entry.Size >= 0 && written != item.entry.Size {

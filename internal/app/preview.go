@@ -403,7 +403,7 @@ func (v *Viewer) startVideo(fs remote.FS) {
 	a := v.app
 	entry := v.entry
 	base := previewBase(entry, v.ordinary)
-	token, err := a.stream.Activate(fs, entry.Path, entry.Size)
+	token, err := a.stream.Activate(a.videoStreamFS(fs, entry), entry.Path, entry.Size)
 	if err != nil {
 		m := base
 		m.Phase = PreviewError

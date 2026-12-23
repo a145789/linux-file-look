@@ -184,7 +184,7 @@ $manifestObject = [ordered]@{
     version      = $version
     build_id     = $buildId
     protocol     = 1
-    capabilities = @('jpeg', 'png', 'cache', 'cancel', 'image_preview', 'probe_read')
+    capabilities = @('jpeg', 'png', 'cache', 'cancel', 'image_preview', 'probe_read', 'stream_read')
     targets      = [ordered]@{
         amd64 = [ordered]@{
             file   = $targets.amd64.file
@@ -205,7 +205,7 @@ $manifestPath = Join-Path $outFull 'manifest.json'
 
 Write-Host ''
 Write-Host "Output directory: $outFull"
-Write-Host "version=$version build_id=$buildId protocol=1 capabilities=jpeg,png,cache,cancel,image_preview,probe_read"
+Write-Host "version=$version build_id=$buildId protocol=1 capabilities=jpeg,png,cache,cancel,image_preview,probe_read,stream_read"
 foreach ($name in @('amd64', 'arm64')) {
     $target = $targets[$name]
     Write-Host ("{0}: {1} bytes sha256={2} static=ELF64/{3}" -f $name, $target.size, $target.sha256, $target.elf.type)

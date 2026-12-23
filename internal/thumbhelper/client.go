@@ -16,13 +16,15 @@ type callEvent struct {
 	thumb   ThumbDataPayload
 	preview ImagePreviewDataPayload
 	probe   ProbeReadDataPayload
+	stream  StreamDataPayload
 	stats   CacheStats
 	clear   ClearResult
 }
 
 type pendingCall struct {
-	kind FrameType
-	ch   chan callEvent
+	kind  FrameType
+	ch    chan callEvent
+	inbox *streamInbox
 	// done is closed by unregister when the caller stops waiting (return or
 	// cancellation). The read loop selects on it while delivering events so a
 	// full ch can never wedge the single reader forever.
@@ -51,9 +53,10 @@ type stdioSession struct {
 	writeWake  chan struct{}
 	writerDone chan struct{}
 
-	mu      sync.Mutex
-	nextID  uint32
-	pending map[uint32]*pendingCall
+	mu          sync.Mutex
+	nextID      uint32
+	pending     map[uint32]*pendingCall
+	streamSlots chan struct{}
 
 	stateOnce sync.Once
 	done      chan struct{}
@@ -70,14 +73,15 @@ func newStdioSession(ctx context.Context, stdin io.WriteCloser, stdout io.Reader
 		return nil, err
 	}
 	s := &stdioSession{
-		manifest:   manifest,
-		settings:   settings,
-		stdin:      stdin,
-		stdout:     stdout,
-		pending:    make(map[uint32]*pendingCall),
-		writeWake:  make(chan struct{}, 1),
-		writerDone: make(chan struct{}),
-		done:       make(chan struct{}),
+		manifest:    manifest,
+		settings:    settings,
+		stdin:       stdin,
+		stdout:      stdout,
+		pending:     make(map[uint32]*pendingCall),
+		streamSlots: make(chan struct{}, streamSlotsLimit),
+		writeWake:   make(chan struct{}, 1),
+		writerDone:  make(chan struct{}),
+		done:        make(chan struct{}),
 	}
 	s.nextID = 100
 	// Handshake frames are written synchronously before the writer goroutine
@@ -402,6 +406,30 @@ func (s *stdioSession) readLoop() {
 				continue
 			}
 			if !s.deliver(pc, callEvent{frame: f, probe: pp}) {
+				return
+			}
+		case FrameStreamData:
+			sp, derr := DecodeStreamData(f.Payload)
+			if derr != nil {
+				s.fail(derr)
+				return
+			}
+			if f.Flags != 0 {
+				s.fail(protoErr("stream_data frame flags non-zero"))
+				return
+			}
+			s.mu.Lock()
+			pc := s.pending[f.RequestID]
+			s.mu.Unlock()
+			if pc == nil {
+				continue
+			}
+			if pc.kind != FrameStreamData || pc.inbox == nil {
+				s.fail(protoErr("stream_data for non-stream request"))
+				return
+			}
+			if err := pc.inbox.push(callEvent{frame: f, stream: sp}, MaxStreamCredit); err != nil {
+				s.fail(err)
 				return
 			}
 		case FrameCacheStats:

@@ -280,6 +280,11 @@ func (s *embeddedSession) ProbeRead(ctx context.Context, req ProbeReadRequest) (
 	return s.stdio.ProbeRead(ctx, req)
 }
 
+// OpenStream implements StreamReader.
+func (s *embeddedSession) OpenStream(ctx context.Context, req StreamReadRequest) (StreamHandle, error) {
+	return s.stdio.OpenStream(ctx, req)
+}
+
 func (s *embeddedSession) CacheStats(ctx context.Context) (CacheStats, error) {
 	return s.stdio.CacheStats(ctx)
 }

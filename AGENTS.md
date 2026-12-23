@@ -69,6 +69,7 @@ tools/testsftp/          只读 SFTP 验收夹具
   - 协议 v1（`docs/THUMBNAIL_HELPER_PROTOCOL.md`）：帧 ≤65536 B、信用流控（≤2 MiB）、`O_NOFOLLOW|O_CLOEXEC` 并核对 `dev/ino/size/mtime_ns/ctime_ns`；异常只关伴随会话并退回原图标，不影响主 SFTP，重连最多自动重试一次。
   - 协商扩展（`HelloAck.capabilities`）：`ImagePreview`（bit 4，帧 15/16）复用安全解码/EXIF/透明 PNG 管线，但使用独立 64 MiB / 16384 px / 1 亿像素 / 12 s 预算，`max_side ≤4096`，回传输出尺寸与方向校正后的原始宽高，不读写持久缩略图缓存。仅向当前查看窗提供降采样图；损坏/超限直接提示且不二次拉原图，超时/I/O 或伴随故障只关 helper 并退回纯 SFTP。设置同意文案必须随能力与 build_id 同步更新。
   - `ProbeRead`（bit 5，帧 17/18）：同一次只读打开内先读前 8 KiB 按 NUL / 非法 UTF-8 >10% 判定二进制；二进制只回 `is_binary`、真实大小和嗅探字节数，零正文传输；文本最多读 256 KiB，仅 `file_size >256 KiB` 且读满才标截断。正文可选纯 Rust LZ4 block 压缩，Go 端按 `raw_len` 与 256 KiB 硬上限有界解压并沿用 UTF-8 修复；空文件、`.ts` 转视频、预检合并及失败回退纯 SFTP 语义不变。
+  - `StreamRead`（bit 6，帧 19–21）：每流独立 `StreamCredit`（单流上限 8 MiB，客户端最多 2 条并发流、各 4 MiB 窗口，消费完整原始帧后才补充），helper 读前预留信用且每流待发事件 ≤128 KiB，保证大流不阻塞 `Ping`/缩略图/预检/目录/媒体头。60 KiB 顺序块、整文件流自适应 LZ4（收益不超 10% 即永久透传）、视频 Range 不压缩且不缓冲整文件；EOF 帧附请求区间原始字节的 SHA-256。下载与拖出在 `.part` 写入端再算一次摘要并校验字节数后才原子改名；伴随失败只关 helper，下载/拖出清理 `.part`，视频 Range 回退主 SFTP 独立句柄。主 SFTP 只读边界不变。
   - 服务端私有缓存：`${XDG_CACHE_HOME:-$HOME/.cache}/linux-file-look/thumbs/v1/`（目录 `0700`、文件 `0600`），`*at` 不跟随符号链接、独立 `openat(".")` 枚举、头含摘要 / CRC、原子改名；默认 256 MiB / TTL 30d / LRU；`cache_ttl_secs==0` 禁用落盘；瞬态错误不删有效项；清空只删自有项。
   - 客户端缩略图：仅请求可见普通图片（最大边 96–128 px，列表 22 DIP / 网格 124 DIP `Contain`，透明保 alpha），并发 ≤2，`Busy/Canceled` 不写永久失败表；内存 LRU 192 项 / 8 MiB，无本地持久缓存；失败退回原图标。
 

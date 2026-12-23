@@ -95,7 +95,7 @@ func newLoopbackSSH(t *testing.T) *loopbackSSH {
 	bin := []byte("fake-loopback-helper-binary-v1")
 	manifest := Manifest{
 		Schema: 1, Version: "1.0.0", BuildID: "loopback-build", Protocol: 1,
-		Capabilities: []string{"jpeg", "png", "cache", "cancel", "image_preview", "probe_read"},
+		Capabilities: []string{"jpeg", "png", "cache", "cancel", "image_preview", "probe_read", "stream_read"},
 		Targets: map[string]ManifestTarget{
 			"amd64": {File: "amd64", SHA256: SHA256Hex(bin), Size: int64(len(bin))},
 			"arm64": {File: "arm64", SHA256: SHA256Hex(bin), Size: int64(len(bin))},

@@ -201,6 +201,30 @@ impl OpenSource {
         check()?;
         Ok(out)
     }
+
+    /// Seek the already-verified regular file to an absolute offset within
+    /// its opened size. Used only by the sequential stream reader.
+    pub fn seek_to(
+        &mut self,
+        offset: u64,
+        mut check: impl FnMut() -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        if offset > self.identity.size {
+            return Err(Status::SourceChanged);
+        }
+        check()?;
+        use std::io::Seek;
+        match self.file.seek(std::io::SeekFrom::Start(offset)) {
+            Ok(pos) if pos == offset => Ok(()),
+            _ => {
+                if !self.is_unchanged() {
+                    Err(Status::SourceChanged)
+                } else {
+                    Err(Status::IoError)
+                }
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

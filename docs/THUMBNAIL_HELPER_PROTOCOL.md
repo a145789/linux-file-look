@@ -51,6 +51,9 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | 16 | `ImagePreviewData` | helper → client | 56 + data_len |
 | 17 | `ProbeReadRequest` | client → helper | 24 + path_len |
 | 18 | `ProbeReadData` | helper → client | 28 + data_len |
+| 19 | `StreamReadRequest` | client → helper | 40 + path_len |
+| 20 | `StreamCredit` | client → helper | 4 bytes |
+| 21 | `StreamData` | helper → client | 56 + data_len |
 
 ### `Hello` (client → helper)
 
@@ -75,7 +78,7 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | `protocol` | u16 | `1` |
 | `version_len` | u16 | length of helper version string |
 | `build_len` | u16 | length of build id string |
-| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel, bit 4 = image preview, bit 5 = probe read |
+| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel, bit 4 = image preview, bit 5 = probe read, bit 6 = stream read |
 | `uid` | u32 | effective uid; must not be `0` |
 | `cache_enabled` | u8 | 1 if the private cache is usable |
 | `cache_safe` | u8 | 1 if cache passed ownership/permission checks |
@@ -355,3 +358,61 @@ chunk. The request uses the normal thumbnail processing timeout. Client
 successful helper results are materialized without a second SFTP open, and any
 non-fatal helper failure (or a fatal companion failure after disabling only
 the helper) falls back to the existing SFTP preflight.
+
+## Extension: `StreamRead` (capability bit 6)
+
+`StreamReadRequest` is a 40-byte prefix followed by the canonical path:
+`offset(8) length(8) source_size(8) source_mtime_secs(8) flags(2) reserved(2)
+path_len(4)`. Flags are bit 0 `adaptive compression` and bit 1 `read to EOF`
+(`length` is then ignored and the opened file size defines the end). The
+helper opens the regular source with the same non-following flags and listing
+identity checks as thumbnails, seeks to `offset`, and reads sequentially in
+at most 60 KiB raw chunks. At most `min(file_size, offset + length)` bytes are
+read; a range beyond EOF succeeds with the available bytes. Identity is
+re-verified after every successful stream and any change returns
+`source_changed` as a terminal error frame.
+
+Flow control is per stream: `StreamCredit` carries a non-zero u32 payload
+(maximum 8 MiB total unconsumed credit per stream) and identifies the stream
+by `request_id`. The Go client opens at most two concurrent streams, grants a
+4 MiB window to each, and replenishes a data frame's full payload length only
+after the consumer has read all raw bytes from that frame. The helper reserves
+credit before reading each chunk and also limits queued stream frames to
+128 KiB per stream, so a slow link leaves interactive frames (`Ping`,
+thumbnails, probes, listings, media headers) at the front of the single
+output loop instead of building a multi-megabyte stream backlog.
+
+`StreamData` starts with a 56-byte header:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 1 | status (same status table as `ThumbData`) |
+| 1 | 1 | codec: 0 raw, 1 LZ4 block |
+| 2 | 2 | flags: bit 0 EOF, bit 1 digest present |
+| 4 | 8 | absolute raw file `raw_offset` of this chunk (next offset on EOF) |
+| 12 | 4 | uncompressed chunk `raw_len` |
+| 16 | 4 | wire `data_len` |
+| 20 | 4 | reserved zero |
+| 24 | 32 | stream digest on EOF, zero otherwise |
+| 56 | … | encoded chunk bytes |
+
+Data frames carry `flags=0`, a zero digest, `data_len == len(data)` and
+`raw_len > 0`; raw frames have equal lengths, LZ4 frames must be strictly
+smaller than raw. For `adaptive compression`, the helper tests each chunk until
+the first one fails to shrink by more than 10%; that chunk and every following
+chunk pass through raw with no compression work. Video ranges do not request
+adaptive compression. The terminal EOF frame has `flags=3`, `codec=0`,
+`raw_len=data_len=0`, no data and the SHA-256 of all raw bytes streamed from
+`offset` to EOF. It consumes 56 bytes of credit. Error frames have status other
+than OK and zero fields/data; after any data they use the next `seq`.
+
+The client decompresses LZ4 chunks only against the
+declared `raw_len` with a hard 256 KiB chunk ceiling, checks monotonic offsets,
+hashes every recovered raw byte, and exposes only a bare `io.EOF` after the
+EOF digest matches. `Sum()` returns that digest for the caller's own `.part`
+hash check. Digest mismatch is fatal to the companion session. Downloads and
+drag-out staging use adaptive compression and verify bytes/hash/size before
+atomic local rename; on helper failure they remove `.part` and leave any
+existing destination untouched. Video range serving uses raw streams through a
+dedicated reader and falls back to an independent main-SFTP read on failure;
+a fatal helper error is dispatched to the UI thread to retire only the helper.

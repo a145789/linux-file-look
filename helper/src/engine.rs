@@ -16,12 +16,16 @@ use crate::probe::looks_binary;
 use crate::protocol::{
     decode_client_frame, encode_error_payload, write_frame, ClientMessage, Frame, FrameType, Hello,
     HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, ProbeDataInfo, ProbeReadRequest, Status,
-    ThumbDataInfo, ALL_CAPABILITIES, IMAGE_PREVIEW_DATA_HEADER_LEN, IMAGE_PREVIEW_TIMEOUT_MS,
-    MAX_CREDIT, MAX_IMAGE_PREVIEW_SIDE, MAX_IMAGE_SOURCE_BYTES, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES,
-    MIN_MAX_SIDE, PROBE_CODEC_LZ4, PROBE_CODEC_RAW, PROBE_DATA_HEADER_LEN, PROBE_MAX_BYTES,
-    PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, PROBE_RESULT_BINARY, PROBE_RESULT_COMPRESSED,
-    PROBE_RESULT_TRUNCATED, PROBE_SNIFF_BYTES, THUMB_DATA_HEADER_LEN, THUMB_FLAG_CACHE_HIT,
+    StreamDataInfo, StreamReadRequest, ThumbDataInfo, ALL_CAPABILITIES,
+    IMAGE_PREVIEW_DATA_HEADER_LEN, IMAGE_PREVIEW_TIMEOUT_MS, MAX_CREDIT, MAX_IMAGE_PREVIEW_SIDE,
+    MAX_IMAGE_SOURCE_BYTES, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES, MIN_MAX_SIDE, PROBE_CODEC_LZ4,
+    PROBE_CODEC_RAW, PROBE_DATA_HEADER_LEN, PROBE_MAX_BYTES, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION,
+    PROBE_RESULT_BINARY, PROBE_RESULT_COMPRESSED, PROBE_RESULT_TRUNCATED, PROBE_SNIFF_BYTES,
+    STREAM_DATA_HEADER_LEN, STREAM_MAX_CREDIT, STREAM_RAW_CHUNK_BYTES,
+    STREAM_REQUEST_FLAG_ADAPTIVE, STREAM_REQUEST_FLAG_READ_TO_EOF, THUMB_DATA_HEADER_LEN,
+    THUMB_FLAG_CACHE_HIT,
 };
+use sha2::{Digest, Sha256};
 use crate::source::{current_effective_uid, open_source, validate_path_bytes};
 use crate::{BUILD_ID, HELPER_VERSION};
 
@@ -31,6 +35,7 @@ const PREVIEW_WORKER_COUNT: usize = 2;
 const PREVIEW_MAX_QUEUE: usize = 4;
 const PROBE_WORKER_COUNT: usize = 4;
 const PROBE_MAX_QUEUE: usize = 32;
+const STREAM_QUEUED_FRAME_LIMIT: u64 = 128 * 1024;
 const MAX_ACTIVE_REQUESTS: usize = 128;
 const RECV_TICK: Duration = Duration::from_millis(500);
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
@@ -70,6 +75,104 @@ struct ProbeJob {
     timeout_ms: u32,
 }
 
+struct StreamJob {
+    rid: u32,
+    request: StreamReadRequest,
+    flow: Arc<StreamFlow>,
+    tx: mpsc::Sender<Event>,
+}
+
+struct StreamFlowState {
+    available_credit: u64,
+    queued_bytes: u64,
+    cancelled: bool,
+}
+
+struct StreamFlow {
+    state: Mutex<StreamFlowState>,
+    wake: Condvar,
+}
+
+impl StreamFlow {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(StreamFlowState {
+                available_credit: 0,
+                queued_bytes: 0,
+                cancelled: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn add_credit(&self, bytes: u32) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let total = state
+            .available_credit
+            .checked_add(state.queued_bytes)
+            .and_then(|v| v.checked_add(u64::from(bytes)))
+            .ok_or_else(|| "stream credit overflow".to_owned())?;
+        if total > u64::from(STREAM_MAX_CREDIT) {
+            return Err(format!(
+                "stream credit would reach {total}, above {STREAM_MAX_CREDIT}"
+            ));
+        }
+        state.available_credit += u64::from(bytes);
+        self.wake.notify_all();
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.cancelled = true;
+        self.wake.notify_all();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled
+    }
+
+    /// Reserve enough client credit and bounded-event budget for one output
+    /// frame. The caller only reads the next file chunk after this succeeds,
+    /// so helper memory stays bounded by the negotiated window and at most one
+    /// pending stream frame per flow remains in the event channel.
+    fn reserve(&self, need: u64) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.cancelled {
+                return None;
+            }
+            if state.available_credit >= need
+                && state.queued_bytes.saturating_add(need) <= STREAM_QUEUED_FRAME_LIMIT
+            {
+                state.available_credit -= need;
+                state.queued_bytes += need;
+                return Some(need);
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
+    }
+
+    fn complete(&self, reserved: u64, unused: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.queued_bytes = state.queued_bytes.saturating_sub(reserved);
+        state.available_credit = state.available_credit.saturating_add(unused);
+        self.wake.notify_all();
+    }
+}
+
+struct StreamRuntime {
+    flow: Arc<StreamFlow>,
+    next_seq: u32,
+}
+
 #[derive(Debug)]
 enum Outcome {
     Thumb(Thumbnail, bool),
@@ -106,6 +209,13 @@ enum Event {
         rid: u32,
         cancel: Arc<AtomicBool>,
         outcome: Result<ProbeOutcome, Status>,
+    },
+    StreamFrame {
+        rid: u32,
+        flow: Arc<StreamFlow>,
+        reserved: u64,
+        payload: Vec<u8>,
+        final_frame: bool,
     },
 }
 
@@ -627,6 +737,142 @@ fn process_probe_job(job: &ProbeJob) -> Result<ProbeOutcome, Status> {
     })
 }
 
+fn stream_worker_loop(job: StreamJob) {
+    let rid = job.rid;
+    let flow = Arc::clone(&job.flow);
+    match stream_copy(&job) {
+        Ok(()) | Err(Status::Canceled) => {}
+        Err(status) => {
+            if let Some(reserved) = flow.reserve(u64::from(STREAM_DATA_HEADER_LEN as u32)) {
+                let info = StreamDataInfo::error(status).unwrap_or(StreamDataInfo {
+                    status: Status::IoError,
+                    codec: 0,
+                    flags: 0,
+                    raw_offset: 0,
+                    raw_len: 0,
+                    data_len: 0,
+                    sha256: [0u8; 32],
+                });
+                let payload = info.encode().to_vec();
+                let _ = job.tx.send(Event::StreamFrame {
+                    rid,
+                    flow: Arc::clone(&flow),
+                    reserved,
+                    payload,
+                    final_frame: true,
+                });
+            }
+        }
+    }
+}
+
+fn emit_stream_frame(
+    job: &StreamJob,
+    reserved: u64,
+    payload: Vec<u8>,
+    final_frame: bool,
+) -> Result<(), Status> {
+    job.tx
+        .send(Event::StreamFrame {
+            rid: job.rid,
+            flow: Arc::clone(&job.flow),
+            reserved,
+            payload,
+            final_frame,
+        })
+        .map_err(|_| Status::Canceled)
+}
+
+fn stream_copy(job: &StreamJob) -> Result<(), Status> {
+    let flow = &job.flow;
+    let mut check = || -> Result<(), Status> {
+        if flow.is_cancelled() {
+            Err(Status::Canceled)
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    let Some(path) = validate_path_bytes(&job.request.path_bytes) else {
+        return Err(Status::InvalidRequest);
+    };
+    if job.request.flags
+        & !(STREAM_REQUEST_FLAG_ADAPTIVE | STREAM_REQUEST_FLAG_READ_TO_EOF)
+        != 0
+    {
+        return Err(Status::InvalidRequest);
+    }
+    let mut opened = open_source(
+        path,
+        job.request.source_size,
+        job.request.source_mtime_secs,
+    )?;
+    let file_size = opened.size();
+    let read_to_eof = job.request.flags & STREAM_REQUEST_FLAG_READ_TO_EOF != 0;
+    let mut cursor = job.request.offset;
+    let target_end = if read_to_eof {
+        file_size
+    } else {
+        job.request
+            .offset
+            .saturating_add(job.request.length)
+            .min(file_size)
+    };
+    if cursor < target_end {
+        opened.seek_to(cursor, &mut check)?;
+    }
+    let mut hasher = Sha256::new();
+    let mut adaptive = job.request.flags & STREAM_REQUEST_FLAG_ADAPTIVE != 0;
+    while cursor < target_end {
+        check()?;
+        let remaining = target_end - cursor;
+        let raw_len = usize::try_from(remaining.min(STREAM_RAW_CHUNK_BYTES as u64)).unwrap_or(0);
+        if raw_len == 0 {
+            break;
+        }
+        let raw = opened.read_prefix_exact(raw_len, &mut check)?;
+        hasher.update(&raw);
+        let mut codec = PROBE_CODEC_RAW;
+        let mut wire = raw;
+        if adaptive {
+            let compressed = lz4_compress(&wire);
+            if compressed.len().saturating_mul(10) < wire.len().saturating_mul(9)
+                && STREAM_DATA_HEADER_LEN + compressed.len() <= MAX_PAYLOAD_BYTES
+            {
+                wire = compressed;
+                codec = PROBE_CODEC_LZ4;
+            } else {
+                adaptive = false;
+            }
+        }
+        let reserved = (STREAM_DATA_HEADER_LEN + raw_len) as u64;
+        let Some(reserved) = flow.reserve(reserved) else {
+            return Err(Status::Canceled);
+        };
+        let info = StreamDataInfo::data(codec, cursor, raw_len as u32, wire.len() as u32);
+        let mut payload = Vec::with_capacity(STREAM_DATA_HEADER_LEN + wire.len());
+        payload.extend_from_slice(&info.encode());
+        payload.extend_from_slice(&wire);
+        if let Err(status) = emit_stream_frame(job, reserved, payload, false) {
+            flow.complete(reserved, 0);
+            return Err(status);
+        }
+        cursor += raw_len as u64;
+    }
+    check()?;
+    if !opened.is_unchanged() {
+        return Err(Status::SourceChanged);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let reserved = STREAM_DATA_HEADER_LEN as u64;
+    let Some(reserved) = flow.reserve(reserved) else {
+        return Err(Status::Canceled);
+    };
+    let payload = StreamDataInfo::eof(cursor, digest).encode().to_vec();
+    emit_stream_frame(job, reserved, payload, true)?;
+    Ok(())
+}
+
 fn process_job(job: &Job) -> Outcome {
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(job.hello.request_timeout_ms as u64));
@@ -911,6 +1157,7 @@ impl PreparedResult {
 
 struct Connection<W: Write> {
     writer: W,
+    tx: mpsc::Sender<Event>,
     binary_sha256: [u8; 32],
     cache_base_override: Option<PathBuf>,
     hello: Option<Arc<Hello>>,
@@ -922,6 +1169,8 @@ struct Connection<W: Write> {
     pool: WorkerPool,
     preview_pool: PreviewPool,
     probe_pool: ProbePool,
+    streams: HashMap<u32, StreamRuntime>,
+    stream_handles: Vec<JoinHandle<()>>,
 }
 
 impl<W: Write> Connection<W> {
@@ -933,9 +1182,10 @@ impl<W: Write> Connection<W> {
     ) -> Result<Self, String> {
         let pool = WorkerPool::new(tx.clone())?;
         let preview_pool = PreviewPool::new(tx.clone())?;
-        let probe_pool = ProbePool::new(tx)?;
+        let probe_pool = ProbePool::new(tx.clone())?;
         Ok(Self {
             writer,
+            tx,
             binary_sha256,
             cache_base_override,
             hello: None,
@@ -947,6 +1197,8 @@ impl<W: Write> Connection<W> {
             pool,
             preview_pool,
             probe_pool,
+            streams: HashMap::new(),
+            stream_handles: Vec::new(),
         })
     }
 
@@ -1264,7 +1516,76 @@ impl<W: Write> Connection<W> {
                 }
                 Ok(false)
             }
+            ClientMessage::StreamReadRequest(request) => {
+                if self.active.contains_key(&rid) {
+                    return Err(format!("duplicate active request id {rid}"));
+                }
+                if self.active.len() >= MAX_ACTIVE_REQUESTS {
+                    return Err(format!(
+                        "too many active requests (> {MAX_ACTIVE_REQUESTS})"
+                    ));
+                }
+                if validate_path_bytes(&request.path_bytes).is_none() {
+                    let info = StreamDataInfo::error(Status::InvalidRequest)
+                        .map_err(|_| "failed to encode StreamData error".to_owned())?;
+                    self.send_frame(FrameType::StreamData, rid, 0, &info.encode())?;
+                    return Ok(false);
+                }
+                self.prune_stream_handles();
+                let flow = Arc::new(StreamFlow::new());
+                let cancel = Arc::new(AtomicBool::new(false));
+                let job = StreamJob {
+                    rid,
+                    request,
+                    flow: Arc::clone(&flow),
+                    tx: self.tx.clone(),
+                };
+                self.streams.insert(
+                    rid,
+                    StreamRuntime {
+                        flow: Arc::clone(&flow),
+                        next_seq: 0,
+                    },
+                );
+                self.active.insert(
+                    rid,
+                    ActiveRequest {
+                        cancel,
+                        phase: Phase::Pending,
+                    },
+                );
+                match thread::Builder::new()
+                    .name(format!("lfl-stream-{rid}"))
+                    .spawn(move || stream_worker_loop(job))
+                {
+                    Ok(handle) => {
+                        self.stream_handles.push(handle);
+                    }
+                    Err(_) => {
+                        self.streams.remove(&rid);
+                        self.active.remove(&rid);
+                        let info = StreamDataInfo::error(Status::Busy)
+                            .map_err(|_| "failed to encode StreamData error".to_owned())?;
+                        self.send_frame(FrameType::StreamData, rid, 0, &info.encode())?;
+                    }
+                }
+                Ok(false)
+            }
+            ClientMessage::StreamCredit(bytes) => {
+                if let Some(stream) = self.streams.get(&rid) {
+                    stream
+                        .flow
+                        .add_credit(bytes)
+                        .map_err(|message| format!("stream {rid}: {message}"))?;
+                }
+                Ok(false)
+            }
             ClientMessage::Cancel => {
+                if let Some(stream) = self.streams.remove(&rid) {
+                    stream.flow.cancel();
+                    self.active.remove(&rid);
+                    return Ok(false);
+                }
                 if let Some(state) = self.active.get(&rid) {
                     state.cancel.store(true, Ordering::SeqCst);
                     if self.prepared.remove(&rid).is_some() {
@@ -1314,6 +1635,45 @@ impl<W: Write> Connection<W> {
             }
             ClientMessage::Shutdown => Ok(true),
         }
+    }
+
+    fn prune_stream_handles(&mut self) {
+        let mut still_running = Vec::new();
+        for handle in self.stream_handles.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                still_running.push(handle);
+            }
+        }
+        self.stream_handles = still_running;
+    }
+
+    fn on_stream_frame(
+        &mut self,
+        rid: u32,
+        flow: Arc<StreamFlow>,
+        reserved: u64,
+        payload: Vec<u8>,
+        final_frame: bool,
+    ) -> Result<(), String> {
+        let Some(stream) = self.streams.get_mut(&rid) else {
+            flow.complete(reserved, reserved.saturating_sub(payload.len() as u64));
+            return Ok(());
+        };
+        let seq = stream.next_seq;
+        stream.next_seq = stream.next_seq.wrapping_add(1);
+        let payload_len = payload.len() as u64;
+        if let Err(err) = self.send_frame(FrameType::StreamData, rid, seq, &payload) {
+            flow.complete(reserved, 0);
+            return Err(err);
+        }
+        flow.complete(reserved, reserved.saturating_sub(payload_len));
+        if final_frame {
+            self.streams.remove(&rid);
+            self.active.remove(&rid);
+        }
+        Ok(())
     }
 
     fn on_worker_done(
@@ -1404,9 +1764,33 @@ impl<W: Write> Connection<W> {
         for state in self.active.values() {
             state.cancel.store(true, Ordering::SeqCst);
         }
+        for stream in self.streams.values() {
+            stream.flow.cancel();
+        }
         self.pool.shutdown();
         self.preview_pool.shutdown();
         self.probe_pool.shutdown();
+        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
+        let mut pending = self.stream_handles;
+        loop {
+            let mut still_running = Vec::new();
+            for handle in pending {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    still_running.push(handle);
+                }
+            }
+            if still_running.is_empty() {
+                break;
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                drop(still_running);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+            pending = still_running;
+        }
     }
 }
 
@@ -1525,6 +1909,21 @@ pub fn run<R: Read + Send + 'static, W: Write>(
                 outcome,
             } => {
                 if let Err(message) = conn.on_probe_done(rid, cancel, outcome) {
+                    diag!("lfl-thumb-helper: fatal: {message}");
+                    exit_code = 3;
+                    break;
+                }
+            }
+            Event::StreamFrame {
+                rid,
+                flow,
+                reserved,
+                payload,
+                final_frame,
+            } => {
+                if let Err(message) =
+                    conn.on_stream_frame(rid, flow, reserved, payload, final_frame)
+                {
                     diag!("lfl-thumb-helper: fatal: {message}");
                     exit_code = 3;
                     break;

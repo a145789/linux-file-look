@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"linux-file-look/internal/remote"
+	"linux-file-look/internal/thumbhelper"
 )
 
 const (
@@ -220,6 +221,7 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 		a.handleTransportError(a.gen, remote.Wrap(remote.KindDisconnected, "download", errors.New("no session")))
 		return errors.New("连接已断开")
 	}
+	streamSess, streamEpoch, haveStream := a.streamReadHelper()
 
 	partPath := dest + ".part"
 	localFile, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
@@ -292,6 +294,88 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 
 		if err := ctx.Err(); err != nil {
 			finish(err, 0)
+			return
+		}
+		if haveStream {
+			var written int64
+			lastPosted := int64(0)
+			var lastPostTime time.Time
+			req := thumbhelper.StreamReadRequest{
+				Path: entry.Path, Size: uint64(max64(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix(),
+				Offset: 0, Length: uint64(max64(entry.Size, 0)), AdaptiveCompression: true, ReadToEOF: unknown,
+			}
+			_, _, streamErr := copyHelperStream(ctx, streamSess, req, func(chunk []byte) error {
+				wn, writeErr := localFile.Write(chunk)
+				if wn > 0 {
+					written += int64(wn)
+				}
+				if writeErr != nil {
+					return writeErr
+				}
+				if wn != len(chunk) {
+					return io.ErrShortWrite
+				}
+				now := time.Now()
+				if lastPostTime.IsZero() || now.Sub(lastPostTime) >= downloadProgressInterval || written-lastPosted >= downloadProgressBytes {
+					lastPostTime = now
+					lastPosted = written
+					progressBytes := written
+					a.dispatch(func() {
+						if a.closed || gen != a.gen || id != a.downloadID {
+							return
+						}
+						cur := a.Download.Peek()
+						if cur == nil || cur.Canceling {
+							return
+						}
+						next := *cur
+						next.Written = progressBytes
+						if unknown {
+							next.Total = 0
+							next.UnknownTotal = true
+						}
+						a.Download.Set(&next)
+					})
+				}
+				return nil
+			})
+			if streamErr == nil && !unknown && written != total {
+				streamErr = fmt.Errorf("远程文件大小已变化（期望 %d 字节，实际读取 %d 字节）", total, written)
+			}
+			if streamErr == nil {
+				if err := localFile.Sync(); err != nil {
+					streamErr = err
+				}
+			}
+			if streamErr == nil {
+				if err := localFile.Close(); err != nil {
+					localClosed = true
+					streamErr = err
+				} else {
+					localClosed = true
+				}
+			}
+			if streamErr == nil {
+				if err := ctx.Err(); err != nil {
+					streamErr = err
+				}
+			}
+			if streamErr == nil {
+				if err := os.Rename(partPath, dest); err != nil {
+					streamErr = err
+				}
+			}
+			if streamErr != nil && thumbhelper.IsFatal(streamErr) {
+				fatalErr := streamErr
+				fatalEpoch := streamEpoch
+				a.dispatch(func() {
+					if a.closed || gen != a.gen {
+						return
+					}
+					a.handleThumbnailFatal(fatalEpoch, fatalErr)
+				})
+			}
+			finish(streamErr, written)
 			return
 		}
 		rr, err := fs.Open(ctx, entry.Path)

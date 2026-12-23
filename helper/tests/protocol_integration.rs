@@ -8,13 +8,14 @@ use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
 use lfl_thumb_helper::protocol::{
     encode_frame, encode_hello, encode_image_preview_request, encode_probe_read_request,
-    encode_thumb_request,
+    encode_stream_read_request, encode_thumb_request,
     parse_cache_cleared, parse_cache_stats, parse_hello_ack, parse_image_preview_data,
-    parse_probe_data, parse_thumb_data, read_frame, Frame, FrameType, Hello, HelloAck,
+    parse_probe_data, parse_stream_data, parse_thumb_data, read_frame, Frame, FrameType, Hello, HelloAck,
     ImagePreviewDataInfo, ImagePreviewRequest, ProbeDataInfo, ProbeReadRequest, Status,
-    ThumbDataInfo, ThumbFormat, ALL_CAPABILITIES, MAX_CREDIT, PROBE_CODEC_LZ4, PROBE_CODEC_RAW,
-    PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, PROBE_RESULT_BINARY, PROBE_RESULT_COMPRESSED,
-    PROBE_RESULT_TRUNCATED, THUMB_FLAG_CACHE_HIT,
+    StreamReadRequest, ThumbDataInfo, ThumbFormat, ALL_CAPABILITIES, MAX_CREDIT, PROBE_CODEC_LZ4,
+    PROBE_CODEC_RAW, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, PROBE_RESULT_BINARY,
+    PROBE_RESULT_COMPRESSED, PROBE_RESULT_TRUNCATED, STREAM_FLAG_EOF, STREAM_MAX_CREDIT,
+    STREAM_REQUEST_FLAG_ADAPTIVE, STREAM_REQUEST_FLAG_READ_TO_EOF, THUMB_FLAG_CACHE_HIT,
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -402,6 +403,55 @@ impl Helper {
         }
     }
 
+    fn send_stream(
+        &mut self,
+        rid: u32,
+        path: &Path,
+        offset: u64,
+        length: u64,
+        flags: u16,
+        override_mtime: Option<i64>,
+    ) {
+        let metadata = std::fs::metadata(path).unwrap();
+        let request = StreamReadRequest {
+            offset,
+            length,
+            source_size: metadata.len(),
+            source_mtime_secs: override_mtime.unwrap_or_else(|| mtime_secs(path)),
+            flags,
+            path_bytes: posix_path(path).into_bytes(),
+        };
+        let payload = encode_stream_read_request(&request);
+        self.send_frame(FrameType::StreamReadRequest, rid, 0, &payload);
+    }
+
+    fn stream_credit(&mut self, rid: u32, bytes: u32) {
+        self.send_frame(FrameType::StreamCredit, rid, 0, &bytes.to_le_bytes());
+    }
+
+    fn recv_stream_all(&mut self, rid: u32) -> (Vec<(u64, u8, Vec<u8>)>, [u8; 32]) {
+        let mut chunks = Vec::new();
+        let mut next_seq = 0u32;
+        loop {
+            let frame = self.expect_frame(WAIT);
+            assert_eq!(frame.typ, FrameType::StreamData);
+            assert_eq!(frame.request_id, rid);
+            assert_eq!(frame.seq, next_seq);
+            next_seq += 1;
+            let (info, data) = parse_stream_data(&frame.payload).unwrap();
+            assert_eq!(info.status, Status::Ok);
+            if info.flags & STREAM_FLAG_EOF != 0 {
+                assert!(data.is_empty());
+                return (chunks, info.sha256);
+            }
+            chunks.push((info.raw_offset, info.codec, if info.codec == PROBE_CODEC_LZ4 {
+                lfl_thumb_helper::codec::lz4_decompress(data, info.raw_len as usize, 256 * 1024).unwrap()
+            } else {
+                data.to_vec()
+            }));
+        }
+    }
+
     fn wait_exit(mut self) -> ExitStatus {
         self.stdin.take();
         let status = self.child.wait().unwrap();
@@ -432,11 +482,11 @@ fn handshake_ping_cache_query_shutdown_and_binary_digest() {
     let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
     assert_eq!(ack.protocol, 1);
     assert_eq!(ack.capabilities, ALL_CAPABILITIES);
-    assert_eq!(ack.capabilities, 0b11_1111);
+    assert_eq!(ack.capabilities, 0b111_1111);
     assert_ne!(ack.uid, 0);
     assert!(ack.cache_enabled && ack.cache_safe);
     assert_eq!(ack.version, "1.0.0");
-    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r3");
+    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r4");
     let exe_digest = sha256(&std::fs::read(BIN).unwrap());
     assert_eq!(ack.binary_sha256, exe_digest);
 
@@ -577,6 +627,121 @@ fn probe_read_returns_compressed_text_prefix_and_zero_body_binary() {
     helper.send_probe(55, &text, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, Some(mtime_secs(&text) + 1));
     let (info, _) = helper.recv_probe_all(55);
     assert_eq!(info.status, Status::SourceChanged);
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+#[test]
+fn stream_read_compresses_adaptively_ranges_and_digests() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let text = temp.path().join("notes.txt");
+    let video = temp.path().join("clip.bin");
+    let text_bytes = "streaming line with 文本 and repeated content\n"
+        .repeat(6000)
+        .into_bytes();
+    std::fs::write(&text, &text_bytes).unwrap();
+    let mut state = 0x9e3779b97f4a7c15u64;
+    let mut video_bytes = Vec::with_capacity(180 * 1024);
+    for _ in 0..180 * 1024 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        video_bytes.push((state >> 33) as u8);
+    }
+    std::fs::write(&video, &video_bytes).unwrap();
+
+    let mut helper = Helper::spawn(&cache);
+    let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 16 * 1024 * 1024));
+    assert_ne!(ack.capabilities & lfl_thumb_helper::protocol::CAP_STREAM_READ, 0);
+
+    // Offset/length range of compressible text: adaptively compressed and
+    // the EOF digest covers exactly the raw requested bytes.
+    let rid = 71;
+    helper.send_stream(rid, &text, 100, 180_000, STREAM_REQUEST_FLAG_ADAPTIVE, None);
+    helper.stream_credit(rid, STREAM_MAX_CREDIT);
+    let (chunks, digest) = helper.recv_stream_all(rid);
+    let mut reassembled = Vec::new();
+    let mut expected_offset = 100u64;
+    for (offset, codec, raw) in &chunks {
+        assert_eq!(*offset, expected_offset);
+        assert_eq!(*codec, PROBE_CODEC_LZ4);
+        expected_offset += raw.len() as u64;
+        reassembled.extend_from_slice(raw);
+    }
+    assert_eq!(expected_offset, 100 + 180_000);
+    assert_eq!(reassembled, text_bytes[100..180_100]);
+    assert_eq!(digest, sha256(&reassembled));
+
+    // Incompressible input: first chunk fails the 10% test, so that chunk and
+    // every following chunk pass through raw with no compression overhead.
+    let rid = 72;
+    helper.send_stream(
+        rid,
+        &video,
+        0,
+        0,
+        STREAM_REQUEST_FLAG_ADAPTIVE | STREAM_REQUEST_FLAG_READ_TO_EOF,
+        None,
+    );
+    helper.stream_credit(rid, STREAM_MAX_CREDIT);
+    let (chunks, digest) = helper.recv_stream_all(rid);
+    let mut reassembled = Vec::new();
+    for (_, codec, raw) in &chunks {
+        assert_eq!(*codec, PROBE_CODEC_RAW);
+        reassembled.extend_from_slice(raw);
+    }
+    assert_eq!(reassembled, video_bytes);
+    assert_eq!(digest, sha256(&video_bytes));
+
+    // Stale source identity is a per-request error, not a protocol crash.
+    let rid = 73;
+    helper.send_stream(rid, &video, 0, 10, 0, Some(mtime_secs(&video) + 1));
+    helper.stream_credit(rid, STREAM_MAX_CREDIT);
+    let frame = helper.expect_frame(WAIT);
+    assert_eq!(frame.typ, FrameType::StreamData);
+    assert_eq!(frame.request_id, rid);
+    let (info, data) = parse_stream_data(&frame.payload).unwrap();
+    assert_eq!(info.status, Status::SourceChanged);
+    assert!(data.is_empty());
+
+    helper.send_frame(FrameType::Ping, 0, 0, b"streamok");
+    assert_eq!(helper.expect_frame(WAIT).payload, b"streamok".as_slice());
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+#[test]
+fn stream_cancel_wakes_credit_wait_and_keeps_ping_responsive() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let path = temp.path().join("noise.bin");
+    let mut state = 0x1234_5678u32;
+    let data: Vec<u8> = (0..400_000)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        })
+        .collect();
+    std::fs::write(&path, &data).unwrap();
+    let mut helper = Helper::spawn(&cache);
+    helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 16 * 1024 * 1024));
+    helper.send_stream(75, &path, 0, 0, STREAM_REQUEST_FLAG_READ_TO_EOF, None);
+    // Enough for two 60 KiB raw chunks but not the next reservation.
+    helper.stream_credit(75, 128 * 1024);
+    let mut received = 0usize;
+    while received < 2 {
+        let frame = helper.expect_frame(WAIT);
+        assert_eq!(frame.typ, FrameType::StreamData);
+        let (info, chunk) = parse_stream_data(&frame.payload).unwrap();
+        assert_eq!(info.status, Status::Ok);
+        received += 1;
+        assert!(chunk.len() <= 60 * 1024);
+    }
+    helper.send_frame(FrameType::Cancel, 75, 0, &[]);
+    helper.send_frame(FrameType::Ping, 0, 0, b"ping-now");
+    let pong = helper.expect_frame(WAIT);
+    assert_eq!(pong.typ, FrameType::Pong);
+    assert_eq!(pong.payload, b"ping-now");
+    helper.expect_quiet(QUIET);
     helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
     assert!(helper.wait_exit().success());
 }

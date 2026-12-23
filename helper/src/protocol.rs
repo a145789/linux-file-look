@@ -26,6 +26,8 @@ pub const MAX_IMAGE_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 pub const IMAGE_PREVIEW_TIMEOUT_MS: u32 = 12_000;
 pub const PROBE_SNIFF_BYTES: usize = 8 * 1024;
 pub const PROBE_MAX_BYTES: usize = 256 * 1024;
+pub const STREAM_RAW_CHUNK_BYTES: usize = 60 * 1024;
+pub const STREAM_MAX_RAW_CHUNK: usize = 256 * 1024;
 
 pub const HELLO_LEN: usize = 47;
 pub const THUMB_REQUEST_PREFIX_LEN: usize = 24;
@@ -34,6 +36,8 @@ pub const IMAGE_PREVIEW_REQUEST_PREFIX_LEN: usize = 24;
 pub const IMAGE_PREVIEW_DATA_HEADER_LEN: usize = 56;
 pub const PROBE_REQUEST_PREFIX_LEN: usize = 24;
 pub const PROBE_DATA_HEADER_LEN: usize = 28;
+pub const STREAM_REQUEST_PREFIX_LEN: usize = 40;
+pub const STREAM_DATA_HEADER_LEN: usize = 56;
 pub const CACHE_STATS_LEN: usize = 72;
 pub const CACHE_CLEARED_LEN: usize = 16;
 pub const PING_LEN: usize = 8;
@@ -45,8 +49,15 @@ pub const CAP_CACHE: u32 = 1 << 2;
 pub const CAP_CANCEL: u32 = 1 << 3;
 pub const CAP_IMAGE_PREVIEW: u32 = 1 << 4;
 pub const CAP_PROBE_READ: u32 = 1 << 5;
+pub const CAP_STREAM_READ: u32 = 1 << 6;
 pub const ALL_CAPABILITIES: u32 =
-    CAP_JPEG | CAP_PNG | CAP_CACHE | CAP_CANCEL | CAP_IMAGE_PREVIEW | CAP_PROBE_READ;
+    CAP_JPEG
+        | CAP_PNG
+        | CAP_CACHE
+        | CAP_CANCEL
+        | CAP_IMAGE_PREVIEW
+        | CAP_PROBE_READ
+        | CAP_STREAM_READ;
 
 pub const THUMB_FLAG_CACHE_HIT: u16 = 1 << 0;
 pub const PROBE_REQUEST_FLAG_ALLOW_COMPRESSION: u16 = 1 << 0;
@@ -57,6 +68,12 @@ pub const PROBE_RESULT_COMPRESSED: u8 = 1 << 2;
 
 pub const PROBE_CODEC_RAW: u8 = 0;
 pub const PROBE_CODEC_LZ4: u8 = 1;
+
+pub const STREAM_REQUEST_FLAG_ADAPTIVE: u16 = 1 << 0;
+pub const STREAM_REQUEST_FLAG_READ_TO_EOF: u16 = 1 << 1;
+pub const STREAM_FLAG_EOF: u16 = 1 << 0;
+pub const STREAM_FLAG_DIGEST: u16 = 1 << 1;
+pub const STREAM_MAX_CREDIT: u32 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -79,6 +96,9 @@ pub enum FrameType {
     ImagePreviewData = 16,
     ProbeReadRequest = 17,
     ProbeReadData = 18,
+    StreamReadRequest = 19,
+    StreamCredit = 20,
+    StreamData = 21,
 }
 
 impl FrameType {
@@ -102,6 +122,9 @@ impl FrameType {
             16 => Self::ImagePreviewData,
             17 => Self::ProbeReadRequest,
             18 => Self::ProbeReadData,
+            19 => Self::StreamReadRequest,
+            20 => Self::StreamCredit,
+            21 => Self::StreamData,
             _ => return None,
         })
     }
@@ -1055,6 +1078,232 @@ pub fn parse_probe_data(payload: &[u8]) -> Result<(ProbeDataInfo, &[u8]), Protoc
     Ok((info, data))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamReadRequest {
+    pub offset: u64,
+    pub length: u64,
+    pub source_size: u64,
+    pub source_mtime_secs: i64,
+    pub flags: u16,
+    pub path_bytes: Vec<u8>,
+}
+
+pub fn parse_stream_read_request(payload: &[u8]) -> Result<StreamReadRequest, ProtocolError> {
+    if payload.len() < STREAM_REQUEST_PREFIX_LEN {
+        return Err(ProtocolError::new(format!(
+            "StreamReadRequest payload too short: {}",
+            payload.len()
+        )));
+    }
+    let offset = read_u64(payload, 0);
+    let length = read_u64(payload, 8);
+    let source_size = read_u64(payload, 16);
+    let source_mtime_secs = read_i64(payload, 24);
+    let flags = read_u16(payload, 32);
+    if flags & !(STREAM_REQUEST_FLAG_ADAPTIVE | STREAM_REQUEST_FLAG_READ_TO_EOF) != 0 {
+        return Err(ProtocolError::new(format!(
+            "StreamReadRequest reserved flags set: 0x{flags:04x}"
+        )));
+    }
+    if read_u16(payload, 34) != 0 {
+        return Err(ProtocolError::new(
+            "StreamReadRequest reserved field is non-zero",
+        ));
+    }
+    let path_len = read_u32(payload, 36) as usize;
+    let expected = STREAM_REQUEST_PREFIX_LEN
+        .checked_add(path_len)
+        .ok_or_else(|| ProtocolError::new("StreamReadRequest path length overflow"))?;
+    if payload.len() != expected {
+        return Err(ProtocolError::new(format!(
+            "StreamReadRequest length mismatch: expected {expected}, got {}",
+            payload.len()
+        )));
+    }
+    Ok(StreamReadRequest {
+        offset,
+        length,
+        source_size,
+        source_mtime_secs,
+        flags,
+        path_bytes: payload[STREAM_REQUEST_PREFIX_LEN..].to_vec(),
+    })
+}
+
+pub fn encode_stream_read_request(request: &StreamReadRequest) -> Vec<u8> {
+    let mut out = Vec::with_capacity(STREAM_REQUEST_PREFIX_LEN + request.path_bytes.len());
+    push_u64(&mut out, request.offset);
+    push_u64(&mut out, request.length);
+    push_u64(&mut out, request.source_size);
+    out.extend_from_slice(&request.source_mtime_secs.to_le_bytes());
+    push_u16(&mut out, request.flags);
+    push_u16(&mut out, 0);
+    push_u32(&mut out, request.path_bytes.len() as u32);
+    out.extend_from_slice(&request.path_bytes);
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamDataInfo {
+    pub status: Status,
+    pub codec: u8,
+    pub flags: u16,
+    pub raw_offset: u64,
+    pub raw_len: u32,
+    pub data_len: u32,
+    pub sha256: [u8; 32],
+}
+
+impl StreamDataInfo {
+    pub fn data(
+        codec: u8,
+        raw_offset: u64,
+        raw_len: u32,
+        data_len: u32,
+    ) -> Self {
+        Self {
+            status: Status::Ok,
+            codec,
+            flags: 0,
+            raw_offset,
+            raw_len,
+            data_len,
+            sha256: [0u8; 32],
+        }
+    }
+
+    pub fn eof(raw_offset: u64, sha256: [u8; 32]) -> Self {
+        Self {
+            status: Status::Ok,
+            codec: PROBE_CODEC_RAW,
+            flags: STREAM_FLAG_EOF | STREAM_FLAG_DIGEST,
+            raw_offset,
+            raw_len: 0,
+            data_len: 0,
+            sha256,
+        }
+    }
+
+    pub fn error(status: Status) -> Result<Self, ProtocolError> {
+        if status == Status::Ok {
+            return Err(ProtocolError::new("StreamData error cannot use status ok"));
+        }
+        Ok(Self {
+            status,
+            codec: 0,
+            flags: 0,
+            raw_offset: 0,
+            raw_len: 0,
+            data_len: 0,
+            sha256: [0u8; 32],
+        })
+    }
+
+    pub fn encode(&self) -> [u8; STREAM_DATA_HEADER_LEN] {
+        let mut out = [0u8; STREAM_DATA_HEADER_LEN];
+        out[0] = self.status as u8;
+        out[1] = self.codec;
+        out[2..4].copy_from_slice(&self.flags.to_le_bytes());
+        out[4..12].copy_from_slice(&self.raw_offset.to_le_bytes());
+        out[12..16].copy_from_slice(&self.raw_len.to_le_bytes());
+        out[16..20].copy_from_slice(&self.data_len.to_le_bytes());
+        out[24..56].copy_from_slice(&self.sha256);
+        out
+    }
+}
+
+pub fn parse_stream_data(payload: &[u8]) -> Result<(StreamDataInfo, &[u8]), ProtocolError> {
+    if payload.len() < STREAM_DATA_HEADER_LEN {
+        return Err(ProtocolError::new(format!(
+            "StreamData payload too short: {}",
+            payload.len()
+        )));
+    }
+    let status = Status::from_u8(payload[0])
+        .ok_or_else(|| ProtocolError::new(format!("unknown StreamData status {}", payload[0])))?;
+    let codec = payload[1];
+    let flags = read_u16(payload, 2);
+    let raw_offset = read_u64(payload, 4);
+    let raw_len = read_u32(payload, 12);
+    let data_len = read_u32(payload, 16);
+    if payload[20..24] != [0, 0, 0, 0] {
+        return Err(ProtocolError::new(
+            "StreamData reserved field is non-zero",
+        ));
+    }
+    let mut sha256 = [0u8; 32];
+    sha256.copy_from_slice(&payload[24..56]);
+    let data = &payload[STREAM_DATA_HEADER_LEN..];
+    let info = StreamDataInfo {
+        status,
+        codec,
+        flags,
+        raw_offset,
+        raw_len,
+        data_len,
+        sha256,
+    };
+    if status != Status::Ok {
+        if codec != 0
+            || flags != 0
+            || raw_offset != 0
+            || raw_len != 0
+            || data_len != 0
+            || sha256 != [0u8; 32]
+            || !data.is_empty()
+        {
+            return Err(ProtocolError::new("StreamData error frame carries data"));
+        }
+        return Ok((info, data));
+    }
+    if flags & !(STREAM_FLAG_EOF | STREAM_FLAG_DIGEST) != 0 {
+        return Err(ProtocolError::new(format!(
+            "StreamData reserved flags set: 0x{flags:04x}"
+        )));
+    }
+    if data_len as usize != data.len() {
+        return Err(ProtocolError::new(
+            "StreamData data_len does not match payload",
+        ));
+    }
+    if flags & STREAM_FLAG_EOF != 0 {
+        if flags != (STREAM_FLAG_EOF | STREAM_FLAG_DIGEST)
+            || codec != PROBE_CODEC_RAW
+            || raw_len != 0
+            || data_len != 0
+            || !data.is_empty()
+        {
+            return Err(ProtocolError::new("StreamData EOF frame is invalid"));
+        }
+        return Ok((info, data));
+    }
+    if flags != 0 || codec != PROBE_CODEC_RAW && codec != PROBE_CODEC_LZ4 {
+        return Err(ProtocolError::new(
+            "StreamData chunk flags or codec invalid",
+        ));
+    }
+    if raw_len == 0
+        || raw_len as usize > STREAM_MAX_RAW_CHUNK
+        || data_len == 0
+        || sha256 != [0u8; 32]
+    {
+        return Err(ProtocolError::new(
+            "StreamData chunk lengths or digest invalid",
+        ));
+    }
+    if codec == PROBE_CODEC_RAW && data_len != raw_len {
+        return Err(ProtocolError::new(
+            "StreamData raw chunk length mismatch",
+        ));
+    }
+    if codec == PROBE_CODEC_LZ4 && data_len as usize >= raw_len as usize {
+        return Err(ProtocolError::new(
+            "StreamData compressed chunk did not shrink",
+        ));
+    }
+    Ok((info, data))
+}
+
 pub fn parse_thumb_data(payload: &[u8]) -> Result<(ThumbDataInfo, &[u8]), ProtocolError> {
     if payload.len() < THUMB_DATA_HEADER_LEN {
         return Err(ProtocolError::new(format!(
@@ -1194,6 +1443,8 @@ pub enum ClientMessage {
     ThumbRequest(ThumbRequest),
     ImagePreviewRequest(ImagePreviewRequest),
     ProbeReadRequest(ProbeReadRequest),
+    StreamReadRequest(StreamReadRequest),
+    StreamCredit(u32),
     Cancel,
     CacheQuery,
     CacheClear,
@@ -1262,6 +1513,38 @@ pub fn decode_client_frame(frame: Frame) -> Result<ClientMessage, ProtocolError>
                 &payload,
             )?))
         }
+        FrameType::StreamReadRequest => {
+            require_seq_zero(seq, "StreamReadRequest")?;
+            if request_id == 0 {
+                return Err(ProtocolError::new(
+                    "StreamReadRequest request_id must be non-zero",
+                ));
+            }
+            Ok(ClientMessage::StreamReadRequest(
+                parse_stream_read_request(&payload)?,
+            ))
+        }
+        FrameType::StreamCredit => {
+            require_seq_zero(seq, "StreamCredit")?;
+            if request_id == 0 {
+                return Err(ProtocolError::new(
+                    "StreamCredit request_id must be non-zero",
+                ));
+            }
+            if payload.len() != 4 {
+                return Err(ProtocolError::new(format!(
+                    "StreamCredit payload must be 4 bytes, got {}",
+                    payload.len()
+                )));
+            }
+            let bytes = read_u32(&payload, 0);
+            if bytes == 0 || bytes > STREAM_MAX_CREDIT {
+                return Err(ProtocolError::new(format!(
+                    "StreamCredit bytes must be in 1..={STREAM_MAX_CREDIT}, got {bytes}"
+                )));
+            }
+            Ok(ClientMessage::StreamCredit(bytes))
+        }
         FrameType::Cancel => {
             require_zero_payload(&payload, "Cancel")?;
             require_seq_zero(seq, "Cancel")?;
@@ -1307,6 +1590,7 @@ pub fn decode_client_frame(frame: Frame) -> Result<ClientMessage, ProtocolError>
         | FrameType::ThumbData
         | FrameType::ImagePreviewData
         | FrameType::ProbeReadData
+        | FrameType::StreamData
         | FrameType::CacheStats
         | FrameType::CacheCleared
         | FrameType::Pong
