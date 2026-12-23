@@ -177,12 +177,13 @@ func (a *App) startPreviewProbe(entry remote.Entry, ordinary bool) *previewProbe
 	}
 	a.previewPending[entry.Path] = probe
 	fs := a.sessionFS
+	helper, helperEpoch, _ := a.textProbeHelper()
 	gen := a.gen
 	epoch := a.previewEpoch.Load()
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		result, err := a.runPreviewTask(ctx, &probe.gate, epoch, fs, entry, preview.KindText)
+		result, err := a.runPreviewTaskWithHelper(ctx, &probe.gate, epoch, fs, entry, preview.KindText, helper, helperEpoch)
 		cancel()
 		a.dispatch(func() { a.resolvePreviewProbe(probe, gen, result, err) })
 	}()
@@ -201,6 +202,10 @@ func (a *App) resolvePreviewProbe(probe *previewProbe, gen uint64, result *previ
 		return
 	}
 	probe.done = true
+	if result != nil && result.helperFatal != nil {
+		a.handleThumbnailFatal(result.helperEpoch, result.helperFatal)
+		result.helperFatal = nil
+	}
 	if probe.cancel != nil {
 		probe.cancel()
 		probe.cancel = nil

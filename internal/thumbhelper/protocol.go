@@ -59,6 +59,8 @@ const (
 	FrameError            FrameType = 14
 	FrameImagePreviewReq  FrameType = 15
 	FrameImagePreviewData FrameType = 16
+	FrameProbeReq         FrameType = 17
+	FrameProbeData        FrameType = 18
 )
 
 func (t FrameType) String() string {
@@ -95,6 +97,10 @@ func (t FrameType) String() string {
 		return "image_preview_request"
 	case FrameImagePreviewData:
 		return "image_preview_data"
+	case FrameProbeReq:
+		return "probe_read_request"
+	case FrameProbeData:
+		return "probe_read_data"
 	default:
 		return fmt.Sprintf("type(%d)", uint8(t))
 	}
@@ -209,8 +215,22 @@ const (
 	CapCache        uint32 = 1 << 2
 	CapCancel       uint32 = 1 << 3
 	CapImagePreview uint32 = 1 << 4
+	CapProbeRead    uint32 = 1 << 5
 
 	RequiredCapabilities = CapJPEG | CapPNG | CapCache | CapCancel
+)
+
+const (
+	ProbeSniffBytes          = 8 << 10
+	ProbeMaxBytes            = 256 << 10
+	ProbeRequestFlagCompress = 1 << 0
+
+	ProbeResultBinary     = 1 << 0
+	ProbeResultTruncated  = 1 << 1
+	ProbeResultCompressed = 1 << 2
+
+	ProbeCodecRaw uint8 = 0
+	ProbeCodecLZ4 uint8 = 1
 )
 
 // Status is a per-request thumbnail result status.
@@ -589,6 +609,130 @@ func DecodeImagePreviewData(b []byte) (ImagePreviewDataPayload, error) {
 	}
 	if p.Offset > p.TotalLen || uint64(p.Offset)+uint64(len(p.Data)) > uint64(p.TotalLen) {
 		return p, protoErr("image_preview_data chunk range out of bounds")
+	}
+	return p, nil
+}
+
+// ProbeReadRequestPayload carries listing metadata for a remote text/binary
+// preflight.
+type ProbeReadRequestPayload struct {
+	Flags           uint16
+	SourceSize      uint64
+	SourceMtimeSecs int64
+	Path            string
+}
+
+func EncodeProbeReadRequest(p ProbeReadRequestPayload) []byte {
+	b := make([]byte, 24+len(p.Path))
+	binary.LittleEndian.PutUint16(b[0:2], p.Flags)
+	binary.LittleEndian.PutUint16(b[2:4], 0)
+	binary.LittleEndian.PutUint64(b[4:12], p.SourceSize)
+	binary.LittleEndian.PutUint64(b[12:20], uint64(p.SourceMtimeSecs))
+	binary.LittleEndian.PutUint32(b[20:24], uint32(len(p.Path)))
+	copy(b[24:], p.Path)
+	return b
+}
+
+func DecodeProbeReadRequest(b []byte) (ProbeReadRequestPayload, error) {
+	var p ProbeReadRequestPayload
+	if len(b) < 24 {
+		return p, protoErr("probe_read_request payload too short: %d", len(b))
+	}
+	p.Flags = binary.LittleEndian.Uint16(b[0:2])
+	if p.Flags&^uint16(ProbeRequestFlagCompress) != 0 || binary.LittleEndian.Uint16(b[2:4]) != 0 {
+		return p, protoErr("probe_read_request flags/reserved invalid")
+	}
+	p.SourceSize = binary.LittleEndian.Uint64(b[4:12])
+	p.SourceMtimeSecs = int64(binary.LittleEndian.Uint64(b[12:20]))
+	n := binary.LittleEndian.Uint32(b[20:24])
+	if uint64(n) != uint64(len(b)-24) {
+		return p, protoErr("probe_read_request path length mismatch")
+	}
+	p.Path = string(b[24:])
+	if !ValidCanonicalPath(p.Path) {
+		return p, protoErr("probe_read_request path is not canonical absolute POSIX")
+	}
+	return p, nil
+}
+
+// ProbeReadDataPayload is one chunk (or the single error frame) of a preflight
+// result. Raw is the compressed or uncompressed wire body chunk.
+type ProbeReadDataPayload struct {
+	Status    Status
+	Flags     uint8
+	Codec     uint8
+	FileSize  uint64
+	BytesRead uint32
+	RawLen    uint32
+	TotalLen  uint32
+	Offset    uint32
+	Data      []byte
+}
+
+func EncodeProbeReadData(p ProbeReadDataPayload) []byte {
+	b := make([]byte, 28+len(p.Data))
+	b[0] = byte(p.Status)
+	b[1] = p.Flags
+	b[2] = p.Codec
+	binary.LittleEndian.PutUint64(b[4:12], p.FileSize)
+	binary.LittleEndian.PutUint32(b[12:16], p.BytesRead)
+	binary.LittleEndian.PutUint32(b[16:20], p.RawLen)
+	binary.LittleEndian.PutUint32(b[20:24], p.TotalLen)
+	binary.LittleEndian.PutUint32(b[24:28], p.Offset)
+	copy(b[28:], p.Data)
+	return b
+}
+
+func DecodeProbeReadData(b []byte) (ProbeReadDataPayload, error) {
+	var p ProbeReadDataPayload
+	if len(b) < 28 {
+		return p, protoErr("probe_read_data payload too short: %d", len(b))
+	}
+	p.Status = Status(b[0])
+	p.Flags = b[1]
+	p.Codec = b[2]
+	if b[3] != 0 {
+		return p, protoErr("probe_read_data reserved byte is non-zero")
+	}
+	if p.Flags&^(ProbeResultBinary|ProbeResultTruncated|ProbeResultCompressed) != 0 {
+		return p, protoErr("probe_read_data reserved flags %#x", p.Flags)
+	}
+	p.FileSize = binary.LittleEndian.Uint64(b[4:12])
+	p.BytesRead = binary.LittleEndian.Uint32(b[12:16])
+	p.RawLen = binary.LittleEndian.Uint32(b[16:20])
+	p.TotalLen = binary.LittleEndian.Uint32(b[20:24])
+	p.Offset = binary.LittleEndian.Uint32(b[24:28])
+	p.Data = b[28:]
+	if p.Status > StatusBusy {
+		return p, protoErr("probe_read_data status %d invalid", p.Status)
+	}
+	if p.Status != StatusOK {
+		if p.Flags != 0 || p.Codec != 0 || p.FileSize != 0 || p.BytesRead != 0 || p.RawLen != 0 ||
+			p.TotalLen != 0 || p.Offset != 0 || len(p.Data) != 0 {
+			return p, protoErr("probe_read_data error frame carries data")
+		}
+		return p, nil
+	}
+	if p.Codec != ProbeCodecRaw && p.Codec != ProbeCodecLZ4 {
+		return p, protoErr("probe_read_data codec %d invalid", p.Codec)
+	}
+	binaryResult := p.Flags&ProbeResultBinary != 0
+	compressed := p.Flags&ProbeResultCompressed != 0
+	if compressed != (p.Codec == ProbeCodecLZ4) {
+		return p, protoErr("probe_read_data compressed flag/codec mismatch")
+	}
+	if p.BytesRead > ProbeMaxBytes || p.RawLen > ProbeMaxBytes || p.TotalLen > ProbeMaxBytes {
+		return p, protoErr("probe_read_data text lengths exceed limit")
+	}
+	if p.Offset > p.TotalLen || uint64(p.Offset)+uint64(len(p.Data)) > uint64(p.TotalLen) {
+		return p, protoErr("probe_read_data chunk range out of bounds")
+	}
+	if binaryResult {
+		if compressed || p.RawLen != 0 || p.TotalLen != 0 || len(p.Data) != 0 {
+			return p, protoErr("binary probe_read_data must not carry body bytes")
+		}
+	} else if p.RawLen != p.BytesRead || (p.TotalLen == 0 && p.BytesRead != 0) {
+		return p, protoErr("probe_read_data text lengths inconsistent")
 	}
 	return p, nil
 }

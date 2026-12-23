@@ -39,6 +39,34 @@ func (a *App) imagePreviewHelper() (thumbhelper.Session, uint64, bool) {
 	return sess, a.thumbEpoch, true
 }
 
+func (a *App) textProbeHelper() (thumbhelper.Session, uint64, bool) {
+	if a == nil || a.closed || !a.thumbActive || a.thumbSession == nil || a.Phase.Peek() != PhaseConnected {
+		return nil, 0, false
+	}
+	sess := a.thumbSession
+	if !helperHasCapability(sess, thumbhelper.CapProbeRead) {
+		return nil, 0, false
+	}
+	if _, ok := sess.(thumbhelper.ProbeReader); !ok {
+		return nil, 0, false
+	}
+	return sess, a.thumbEpoch, true
+}
+
+// previewTaskHelper snapshots the helper suitable for kind on the UI thread.
+func (a *App) previewTaskHelper(kind preview.Kind) (thumbhelper.Session, uint64) {
+	switch kind {
+	case preview.KindImage:
+		sess, epoch, _ := a.imagePreviewHelper()
+		return sess, epoch
+	case preview.KindText:
+		sess, epoch, _ := a.textProbeHelper()
+		return sess, epoch
+	default:
+		return nil, 0
+	}
+}
+
 // previewImageViaHelper requests a remote downscale. fallback=true means the
 // existing pure-SFTP preview path should be used. A non-nil fatal error must
 // still be reported on the UI thread to retire only the companion helper.

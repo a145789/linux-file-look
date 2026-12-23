@@ -24,12 +24,16 @@ pub const MAX_IMAGE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_IMAGE_SOURCE_PIXELS: u64 = 100_000_000;
 pub const MAX_IMAGE_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 pub const IMAGE_PREVIEW_TIMEOUT_MS: u32 = 12_000;
+pub const PROBE_SNIFF_BYTES: usize = 8 * 1024;
+pub const PROBE_MAX_BYTES: usize = 256 * 1024;
 
 pub const HELLO_LEN: usize = 47;
 pub const THUMB_REQUEST_PREFIX_LEN: usize = 24;
 pub const THUMB_DATA_HEADER_LEN: usize = 48;
 pub const IMAGE_PREVIEW_REQUEST_PREFIX_LEN: usize = 24;
 pub const IMAGE_PREVIEW_DATA_HEADER_LEN: usize = 56;
+pub const PROBE_REQUEST_PREFIX_LEN: usize = 24;
+pub const PROBE_DATA_HEADER_LEN: usize = 28;
 pub const CACHE_STATS_LEN: usize = 72;
 pub const CACHE_CLEARED_LEN: usize = 16;
 pub const PING_LEN: usize = 8;
@@ -40,10 +44,19 @@ pub const CAP_PNG: u32 = 1 << 1;
 pub const CAP_CACHE: u32 = 1 << 2;
 pub const CAP_CANCEL: u32 = 1 << 3;
 pub const CAP_IMAGE_PREVIEW: u32 = 1 << 4;
+pub const CAP_PROBE_READ: u32 = 1 << 5;
 pub const ALL_CAPABILITIES: u32 =
-    CAP_JPEG | CAP_PNG | CAP_CACHE | CAP_CANCEL | CAP_IMAGE_PREVIEW;
+    CAP_JPEG | CAP_PNG | CAP_CACHE | CAP_CANCEL | CAP_IMAGE_PREVIEW | CAP_PROBE_READ;
 
 pub const THUMB_FLAG_CACHE_HIT: u16 = 1 << 0;
+pub const PROBE_REQUEST_FLAG_ALLOW_COMPRESSION: u16 = 1 << 0;
+
+pub const PROBE_RESULT_BINARY: u8 = 1 << 0;
+pub const PROBE_RESULT_TRUNCATED: u8 = 1 << 1;
+pub const PROBE_RESULT_COMPRESSED: u8 = 1 << 2;
+
+pub const PROBE_CODEC_RAW: u8 = 0;
+pub const PROBE_CODEC_LZ4: u8 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -64,6 +77,8 @@ pub enum FrameType {
     Error = 14,
     ImagePreviewRequest = 15,
     ImagePreviewData = 16,
+    ProbeReadRequest = 17,
+    ProbeReadData = 18,
 }
 
 impl FrameType {
@@ -85,6 +100,8 @@ impl FrameType {
             14 => Self::Error,
             15 => Self::ImagePreviewRequest,
             16 => Self::ImagePreviewData,
+            17 => Self::ProbeReadRequest,
+            18 => Self::ProbeReadData,
             _ => return None,
         })
     }
@@ -845,6 +862,199 @@ pub fn parse_image_preview_data(
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeReadRequest {
+    pub flags: u16,
+    pub source_size: u64,
+    pub source_mtime_secs: i64,
+    pub path_bytes: Vec<u8>,
+}
+
+pub fn parse_probe_read_request(payload: &[u8]) -> Result<ProbeReadRequest, ProtocolError> {
+    if payload.len() < PROBE_REQUEST_PREFIX_LEN {
+        return Err(ProtocolError::new(format!(
+            "ProbeReadRequest payload too short: {}",
+            payload.len()
+        )));
+    }
+    let flags = read_u16(payload, 0);
+    if flags & !PROBE_REQUEST_FLAG_ALLOW_COMPRESSION != 0 {
+        return Err(ProtocolError::new(format!(
+            "ProbeReadRequest reserved flags set: 0x{flags:04x}"
+        )));
+    }
+    if read_u16(payload, 2) != 0 {
+        return Err(ProtocolError::new(
+            "ProbeReadRequest reserved field is non-zero",
+        ));
+    }
+    let source_size = read_u64(payload, 4);
+    let source_mtime_secs = read_i64(payload, 12);
+    let path_len = read_u32(payload, 20) as usize;
+    let expected = PROBE_REQUEST_PREFIX_LEN
+        .checked_add(path_len)
+        .ok_or_else(|| ProtocolError::new("ProbeReadRequest path length overflow"))?;
+    if payload.len() != expected {
+        return Err(ProtocolError::new(format!(
+            "ProbeReadRequest length mismatch: expected {expected}, got {}",
+            payload.len()
+        )));
+    }
+    Ok(ProbeReadRequest {
+        flags,
+        source_size,
+        source_mtime_secs,
+        path_bytes: payload[PROBE_REQUEST_PREFIX_LEN..].to_vec(),
+    })
+}
+
+pub fn encode_probe_read_request(request: &ProbeReadRequest) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PROBE_REQUEST_PREFIX_LEN + request.path_bytes.len());
+    push_u16(&mut out, request.flags);
+    push_u16(&mut out, 0);
+    push_u64(&mut out, request.source_size);
+    out.extend_from_slice(&request.source_mtime_secs.to_le_bytes());
+    push_u32(&mut out, request.path_bytes.len() as u32);
+    out.extend_from_slice(&request.path_bytes);
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeDataInfo {
+    pub status: Status,
+    pub flags: u8,
+    pub codec: u8,
+    pub file_size: u64,
+    pub bytes_read: u32,
+    pub raw_len: u32,
+    pub total_len: u32,
+    pub offset: u32,
+}
+
+impl ProbeDataInfo {
+    pub fn error(status: Status) -> Result<Self, ProtocolError> {
+        if status == Status::Ok {
+            return Err(ProtocolError::new("ProbeReadData error cannot use status ok"));
+        }
+        Ok(Self {
+            status,
+            flags: 0,
+            codec: 0,
+            file_size: 0,
+            bytes_read: 0,
+            raw_len: 0,
+            total_len: 0,
+            offset: 0,
+        })
+    }
+
+    pub fn encode(&self) -> [u8; PROBE_DATA_HEADER_LEN] {
+        let mut out = [0u8; PROBE_DATA_HEADER_LEN];
+        out[0] = self.status as u8;
+        out[1] = self.flags;
+        out[2] = self.codec;
+        out[4..12].copy_from_slice(&self.file_size.to_le_bytes());
+        out[12..16].copy_from_slice(&self.bytes_read.to_le_bytes());
+        out[16..20].copy_from_slice(&self.raw_len.to_le_bytes());
+        out[20..24].copy_from_slice(&self.total_len.to_le_bytes());
+        out[24..28].copy_from_slice(&self.offset.to_le_bytes());
+        out
+    }
+}
+
+pub fn parse_probe_data(payload: &[u8]) -> Result<(ProbeDataInfo, &[u8]), ProtocolError> {
+    if payload.len() < PROBE_DATA_HEADER_LEN {
+        return Err(ProtocolError::new(format!(
+            "ProbeReadData payload too short: {}",
+            payload.len()
+        )));
+    }
+    let status = Status::from_u8(payload[0])
+        .ok_or_else(|| ProtocolError::new(format!("unknown ProbeReadData status {}", payload[0])))?;
+    let flags = payload[1];
+    let codec = payload[2];
+    if payload[3] != 0 {
+        return Err(ProtocolError::new(
+            "ProbeReadData reserved byte is non-zero",
+        ));
+    }
+    if flags & !(PROBE_RESULT_BINARY | PROBE_RESULT_TRUNCATED | PROBE_RESULT_COMPRESSED) != 0 {
+        return Err(ProtocolError::new(format!(
+            "ProbeReadData reserved flags set: 0x{flags:02x}"
+        )));
+    }
+    let file_size = read_u64(payload, 4);
+    let bytes_read = read_u32(payload, 12);
+    let raw_len = read_u32(payload, 16);
+    let total_len = read_u32(payload, 20);
+    let offset = read_u32(payload, 24);
+    let data = &payload[PROBE_DATA_HEADER_LEN..];
+    let info = ProbeDataInfo {
+        status,
+        flags,
+        codec,
+        file_size,
+        bytes_read,
+        raw_len,
+        total_len,
+        offset,
+    };
+    if status != Status::Ok {
+        if flags != 0
+            || codec != 0
+            || file_size != 0
+            || bytes_read != 0
+            || raw_len != 0
+            || total_len != 0
+            || offset != 0
+            || !data.is_empty()
+        {
+            return Err(ProtocolError::new(
+                "ProbeReadData error frame carries data",
+            ));
+        }
+        return Ok((info, data));
+    }
+    if codec != PROBE_CODEC_RAW && codec != PROBE_CODEC_LZ4 {
+        return Err(ProtocolError::new(format!(
+            "ProbeReadData codec {codec} invalid"
+        )));
+    }
+    let binary = flags & PROBE_RESULT_BINARY != 0;
+    let compressed = flags & PROBE_RESULT_COMPRESSED != 0;
+    if compressed != (codec == PROBE_CODEC_LZ4) {
+        return Err(ProtocolError::new(
+            "ProbeReadData compressed flag/codec mismatch",
+        ));
+    }
+    if bytes_read as usize > PROBE_MAX_BYTES || raw_len as usize > PROBE_MAX_BYTES {
+        return Err(ProtocolError::new("ProbeReadData text lengths exceed limit"));
+    }
+    if total_len as usize > PROBE_MAX_BYTES {
+        return Err(ProtocolError::new("ProbeReadData total length exceeds limit"));
+    }
+    if offset > total_len || (offset as usize).saturating_add(data.len()) > total_len as usize {
+        return Err(ProtocolError::new("ProbeReadData chunk range out of bounds"));
+    }
+    if binary {
+        if compressed || raw_len != 0 || total_len != 0 || !data.is_empty() {
+            return Err(ProtocolError::new(
+                "binary ProbeReadData must not carry body bytes",
+            ));
+        }
+    } else if raw_len != bytes_read || total_len == 0 && bytes_read != 0 {
+        return Err(ProtocolError::new(
+            "ProbeReadData text lengths are inconsistent",
+        ));
+    }
+    if compressed && raw_len == 0 {
+        return Err(ProtocolError::new(
+            "compressed ProbeReadData has empty raw body",
+        ));
+    }
+    Ok((info, data))
+}
+
 pub fn parse_thumb_data(payload: &[u8]) -> Result<(ThumbDataInfo, &[u8]), ProtocolError> {
     if payload.len() < THUMB_DATA_HEADER_LEN {
         return Err(ProtocolError::new(format!(
@@ -983,6 +1193,7 @@ pub enum ClientMessage {
     Credit(u32),
     ThumbRequest(ThumbRequest),
     ImagePreviewRequest(ImagePreviewRequest),
+    ProbeReadRequest(ProbeReadRequest),
     Cancel,
     CacheQuery,
     CacheClear,
@@ -1040,6 +1251,17 @@ pub fn decode_client_frame(frame: Frame) -> Result<ClientMessage, ProtocolError>
                 parse_image_preview_request(&payload)?,
             ))
         }
+        FrameType::ProbeReadRequest => {
+            require_seq_zero(seq, "ProbeReadRequest")?;
+            if request_id == 0 {
+                return Err(ProtocolError::new(
+                    "ProbeReadRequest request_id must be non-zero",
+                ));
+            }
+            Ok(ClientMessage::ProbeReadRequest(parse_probe_read_request(
+                &payload,
+            )?))
+        }
         FrameType::Cancel => {
             require_zero_payload(&payload, "Cancel")?;
             require_seq_zero(seq, "Cancel")?;
@@ -1084,6 +1306,7 @@ pub fn decode_client_frame(frame: Frame) -> Result<ClientMessage, ProtocolError>
         FrameType::HelloAck
         | FrameType::ThumbData
         | FrameType::ImagePreviewData
+        | FrameType::ProbeReadData
         | FrameType::CacheStats
         | FrameType::CacheCleared
         | FrameType::Pong

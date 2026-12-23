@@ -49,6 +49,8 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | 14 | `Error` | helper → client | 2 + message_len |
 | 15 | `ImagePreviewRequest` | client → helper | 24 + path_len |
 | 16 | `ImagePreviewData` | helper → client | 56 + data_len |
+| 17 | `ProbeReadRequest` | client → helper | 24 + path_len |
+| 18 | `ProbeReadData` | helper → client | 28 + data_len |
 
 ### `Hello` (client → helper)
 
@@ -73,7 +75,7 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | `protocol` | u16 | `1` |
 | `version_len` | u16 | length of helper version string |
 | `build_len` | u16 | length of build id string |
-| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel, bit 4 = image preview |
+| `capabilities` | u32 | bit 0 = JPEG, bit 1 = PNG, bit 2 = cache, bit 3 = cancel, bit 4 = image preview, bit 5 = probe read |
 | `uid` | u32 | effective uid; must not be `0` |
 | `cache_enabled` | u8 | 1 if the private cache is usable |
 | `cache_safe` | u8 | 1 if cache passed ownership/permission checks |
@@ -307,3 +309,49 @@ small result off the UI thread. The viewer keeps `orig_width/orig_height` for
 its title. Corrupt/unsupported/over-limit results are shown directly without
 re-fetching the original; timeout/busy/I/O failures and fatal companion errors
 fall back to the existing pure-SFTP preview path.
+
+## Extension: `ProbeRead` (capability bit 5)
+
+`ProbeReadRequest` is a 24-byte prefix followed by the canonical path:
+`flags(2) reserved(2) size(8) mtime_secs(8) path_len(4)`. Bit 0 of `flags`
+asks for optional LZ4 body compression; all other bits and the reserved field
+must be zero. The helper opens the regular file read-only with the same
+non-following flags and identity verification as thumbnails, reads at most the
+first 8 KiB and applies the exact `LooksBinary` rule (any NUL, or more than
+10% invalid UTF-8 bytes counted byte-wise). A binary file returns
+`is_binary=1`, its real `file_size`, the number of sniffed bytes, and an empty
+body — no remaining file bytes are read or transferred. Empty files return a
+successful empty non-binary result.
+
+For text the helper continues reading up to 256 KiB in the same opened file.
+`bytes_read` is the raw byte count before UTF-8 repair. `truncated` is set only
+when `file_size > 256 KiB` and all 256 KiB were actually read. If requested,
+the text is compressed as one LZ4 block and sent only when compression saves
+at least 16 bytes; otherwise `codec=0` passes the bytes unchanged. The client
+decompresses strictly to `raw_len` with a hard 256 KiB ceiling and then applies
+the same UTF-8 replacement used by `preview.ReadText`. Thus a forged length or
+malformed block fails the protocol instead of allocating without bound.
+
+`ProbeReadData` has a 28-byte header:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 1 | status (same table as `ThumbData`) |
+| 1 | 1 | flags: bit 0 binary, bit 1 truncated, bit 2 compressed |
+| 2 | 1 | codec: 0 raw, 1 LZ4 block |
+| 3 | 1 | reserved zero |
+| 4 | 8 | true `file_size` |
+| 12 | 4 | `bytes_read` |
+| 16 | 4 | `raw_len` (uncompressed text bytes) |
+| 20 | 4 | total wire body length |
+| 24 | 4 | chunk `offset` |
+| 28 | … | chunk bytes |
+
+Binary results and empty text use a header-only frame (`total_len=0`) and
+consume 28 bytes of credit. Non-empty results stream consecutive `seq` chunks
+under the same credit rules as thumbnails, with `offset` advancing by each
+chunk. The request uses the normal thumbnail processing timeout. Client
+`previewProbe` coalescing and `.ts` binary-to-video promotion remain unchanged;
+successful helper results are materialized without a second SFTP open, and any
+non-fatal helper failure (or a fatal companion failure after disabling only
+the helper) falls back to the existing SFTP preflight.

@@ -15,6 +15,7 @@ type callEvent struct {
 	frame   Frame
 	thumb   ThumbDataPayload
 	preview ImagePreviewDataPayload
+	probe   ProbeReadDataPayload
 	stats   CacheStats
 	clear   ClearResult
 }
@@ -380,6 +381,29 @@ func (s *stdioSession) readLoop() {
 			if !s.deliver(pc, callEvent{frame: f, preview: tp}) {
 				return
 			}
+		case FrameProbeData:
+			pp, derr := DecodeProbeReadData(f.Payload)
+			if derr != nil {
+				s.fail(derr)
+				return
+			}
+			if werr := s.sendCredit(uint32(len(f.Payload))); werr != nil {
+				s.fail(werr)
+				return
+			}
+			if f.Flags != 0 {
+				s.fail(protoErr("probe_read_data frame flags non-zero"))
+				return
+			}
+			s.mu.Lock()
+			pc := s.pending[f.RequestID]
+			s.mu.Unlock()
+			if pc == nil || pc.kind != FrameProbeData {
+				continue
+			}
+			if !s.deliver(pc, callEvent{frame: f, probe: pp}) {
+				return
+			}
 		case FrameCacheStats:
 			stats, derr := DecodeCacheStats(f.Payload)
 			if derr != nil || f.Seq != 0 {
@@ -665,6 +689,158 @@ func (s *stdioSession) ImagePreview(ctx context.Context, req ImagePreviewRequest
 				}
 				meta.Data = data
 				return meta, nil
+			}
+		}
+	}
+}
+
+// ProbeRead performs one remote text/binary preflight, validates every chunk
+// and decompresses any LZ4 body with the protocol's hard 256 KiB ceiling.
+func (s *stdioSession) ProbeRead(ctx context.Context, req ProbeReadRequest) (ProbeReadResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.capabilities&CapProbeRead == 0 {
+		return ProbeReadResult{}, errors.New("helper does not support probe read")
+	}
+	if !ValidCanonicalPath(req.Path) {
+		return ProbeReadResult{Status: StatusInvalidRequest}, nil
+	}
+	if 24+len(req.Path) > MaxPayloadSize {
+		return ProbeReadResult{Status: StatusInvalidRequest}, nil
+	}
+	id, pc, ok := s.registerNew(FrameProbeData, 16)
+	if !ok {
+		return ProbeReadResult{}, s.fatal()
+	}
+	defer s.unregister(id, pc)
+	var flags uint16
+	if req.AllowCompression {
+		flags = ProbeRequestFlagCompress
+	}
+	payload := EncodeProbeReadRequest(ProbeReadRequestPayload{
+		Flags:           flags,
+		SourceSize:      req.Size,
+		SourceMtimeSecs: req.ModTimeSecs,
+		Path:            req.Path,
+	})
+	if err := s.writeFrame(Frame{Type: FrameProbeReq, RequestID: id, Payload: payload}); err != nil {
+		s.fail(err)
+		return ProbeReadResult{}, s.fatal()
+	}
+
+	var wire []byte
+	var meta ProbeReadDataPayload
+	first := true
+	var nextSeq uint32
+	finish := func() (ProbeReadResult, error) {
+		if meta.Flags&ProbeResultBinary != 0 {
+			return ProbeReadResult{
+				Status: StatusOK, Binary: true, FileSize: meta.FileSize, BytesRead: int64(meta.BytesRead),
+			}, nil
+		}
+		if int(meta.RawLen) != int(meta.BytesRead) || len(wire) != int(meta.TotalLen) {
+			return ProbeReadResult{}, protoErr("probe_read_data body length mismatch")
+		}
+		var raw []byte
+		if meta.Flags&ProbeResultCompressed != 0 {
+			decoded, derr := lz4Decompress(wire, int(meta.RawLen), ProbeMaxBytes)
+			if derr != nil {
+				return ProbeReadResult{}, protoErr("probe_read_data lz4: %v", derr)
+			}
+			raw = decoded
+		} else {
+			if len(wire) != int(meta.RawLen) {
+				return ProbeReadResult{}, protoErr("probe_read_data raw length mismatch")
+			}
+			raw = wire
+		}
+		if len(raw) != int(meta.BytesRead) {
+			return ProbeReadResult{}, protoErr("probe_read_data decoded length mismatch")
+		}
+		return ProbeReadResult{
+			Status: StatusOK, Truncated: meta.Flags&ProbeResultTruncated != 0,
+			FileSize: meta.FileSize, BytesRead: int64(meta.BytesRead), Raw: raw,
+		}, nil
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			s.sendCancel(id)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				s.fail(ctx.Err())
+				return ProbeReadResult{}, &FatalError{Err: ctx.Err()}
+			}
+			return ProbeReadResult{}, context.Canceled
+		case <-s.done:
+			return ProbeReadResult{}, s.fatal()
+		case ev := <-pc.ch:
+			if ev.frame.RequestID != id || ev.frame.Seq != nextSeq {
+				err := protoErr("probe_read_data out of order for id=%d: seq=%d want=%d", id, ev.frame.Seq, nextSeq)
+				s.fail(err)
+				return ProbeReadResult{}, s.fatal()
+			}
+			pp := ev.probe
+			if pp.Status != StatusOK {
+				if !first {
+					err := protoErr("error status after probe_read_data chunks")
+					s.fail(err)
+					return ProbeReadResult{}, s.fatal()
+				}
+				return ProbeReadResult{Status: pp.Status}, nil
+			}
+			if first {
+				if pp.Offset != 0 {
+					err := protoErr("first probe_read_data chunk must start at offset 0")
+					s.fail(err)
+					return ProbeReadResult{}, s.fatal()
+				}
+				if pp.Flags&ProbeResultBinary != 0 && len(pp.Data) != 0 {
+					err := protoErr("binary probe_read_data frame carries data")
+					s.fail(err)
+					return ProbeReadResult{}, s.fatal()
+				}
+				meta = pp
+				wire = make([]byte, 0, int(pp.TotalLen))
+				if pp.TotalLen == 0 {
+					if len(pp.Data) != 0 {
+						err := protoErr("empty probe_read_data frame carries data")
+						s.fail(err)
+						return ProbeReadResult{}, s.fatal()
+					}
+					result, ferr := finish()
+					if ferr != nil {
+						s.fail(ferr)
+						return ProbeReadResult{}, s.fatal()
+					}
+					return result, nil
+				}
+				first = false
+			} else if pp.Flags != meta.Flags || pp.Codec != meta.Codec || pp.FileSize != meta.FileSize ||
+				pp.BytesRead != meta.BytesRead || pp.RawLen != meta.RawLen || pp.TotalLen != meta.TotalLen {
+				err := protoErr("probe_read_data metadata changed mid-result")
+				s.fail(err)
+				return ProbeReadResult{}, s.fatal()
+			}
+			if int(pp.Offset) != len(wire) {
+				err := protoErr("probe_read_data offset %d, received %d", pp.Offset, len(wire))
+				s.fail(err)
+				return ProbeReadResult{}, s.fatal()
+			}
+			wire = append(wire, pp.Data...)
+			nextSeq++
+			if len(wire) == int(meta.TotalLen) {
+				result, ferr := finish()
+				if ferr != nil {
+					s.fail(ferr)
+					return ProbeReadResult{}, s.fatal()
+				}
+				return result, nil
+			}
+			if len(wire) > int(meta.TotalLen) {
+				err := protoErr("probe_read_data chunk overruns declared result")
+				s.fail(err)
+				return ProbeReadResult{}, s.fatal()
 			}
 		}
 	}

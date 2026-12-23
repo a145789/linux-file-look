@@ -169,6 +169,38 @@ impl OpenSource {
         }
         Ok(out)
     }
+
+    /// Read an exact prefix of at most the opened file's verified size,
+    /// polling cancellation between small chunks. A short read means the file
+    /// no longer matches the opened identity and yields `source_changed`.
+    pub fn read_prefix_exact(
+        &mut self,
+        len: usize,
+        mut check: impl FnMut() -> Result<(), Status>,
+    ) -> Result<Vec<u8>, Status> {
+        if len as u64 > self.identity.size {
+            return Err(Status::SourceChanged);
+        }
+        let mut out = vec![0u8; len];
+        let mut filled = 0usize;
+        while filled < len {
+            check()?;
+            let end = (filled + 16 * 1024).min(len);
+            match std::io::Read::read(&mut self.file, &mut out[filled..end]) {
+                Ok(0) => return Err(Status::SourceChanged),
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    if !self.is_unchanged() {
+                        return Err(Status::SourceChanged);
+                    }
+                    return Err(Status::IoError);
+                }
+            }
+        }
+        check()?;
+        Ok(out)
+    }
 }
 
 #[cfg(unix)]

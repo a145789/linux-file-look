@@ -382,7 +382,7 @@ func (v *Viewer) reloadInternal(announce, refreshSize bool) {
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		helper, helperEpoch, _ := a.imagePreviewHelper()
+		helper, helperEpoch := a.previewTaskHelper(kind)
 		result, err := a.runPreviewTaskWithHelper(ctx, gate, epoch, fs, entry, kind, helper, helperEpoch)
 		cancel()
 		a.dispatch(func() {
@@ -516,9 +516,25 @@ func (a *App) runPreviewTaskWithHelper(ctx context.Context, gate *previewGate, e
 			return sfResult, sfErr
 		}
 	}
+	var carryFatal error
+	var carryEpoch uint64
+	if kind == preview.KindText && helper != nil {
+		if res, fallback, fatal, err := previewTextViaHelper(ctx, helper, entry, helperEpoch); !fallback {
+			return res, err
+		} else if fatal != nil {
+			carryFatal = fatal
+			carryEpoch = helperEpoch
+		}
+	}
+	carryResult := func(err error) (*previewTaskResult, error) {
+		if carryFatal == nil {
+			return nil, err
+		}
+		return &previewTaskResult{helperFatal: carryFatal, helperEpoch: carryEpoch}, err
+	}
 	reader, err := fs.Open(ctx, entry.Path)
 	if err != nil {
-		return nil, err
+		return carryResult(err)
 	}
 	defer reader.Close()
 
@@ -528,18 +544,18 @@ func (a *App) runPreviewTaskWithHelper(ctx context.Context, gate *previewGate, e
 
 	text, err := preview.ReadText(reader, entry.Size)
 	if err != nil {
-		return nil, err
+		return carryResult(err)
 	}
-	result := &previewTaskResult{text: text}
+	result := &previewTaskResult{text: text, helperFatal: carryFatal, helperEpoch: carryEpoch}
 	if !text.Binary && !text.Empty && preview.IsMarkdown(entry.Name) {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return carryResult(err)
 		}
 		// ParseMarkdown is pure and returns an immutable value; doing it here
 		// keeps large Markdown documents off the UI thread.
 		parsed := richtext.ParseMarkdown(text.Text)
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return carryResult(err)
 		}
 		result.markdown = &parsed
 	}

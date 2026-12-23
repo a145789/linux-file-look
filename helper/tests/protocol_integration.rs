@@ -7,11 +7,14 @@ use std::time::{Duration, UNIX_EPOCH};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
 use lfl_thumb_helper::protocol::{
-    encode_frame, encode_hello, encode_image_preview_request, encode_thumb_request,
+    encode_frame, encode_hello, encode_image_preview_request, encode_probe_read_request,
+    encode_thumb_request,
     parse_cache_cleared, parse_cache_stats, parse_hello_ack, parse_image_preview_data,
-    parse_thumb_data, read_frame, Frame, FrameType, Hello, HelloAck, ImagePreviewDataInfo,
-    ImagePreviewRequest, Status, ThumbDataInfo, ThumbFormat, ALL_CAPABILITIES, MAX_CREDIT,
-    THUMB_FLAG_CACHE_HIT,
+    parse_probe_data, parse_thumb_data, read_frame, Frame, FrameType, Hello, HelloAck,
+    ImagePreviewDataInfo, ImagePreviewRequest, ProbeDataInfo, ProbeReadRequest, Status,
+    ThumbDataInfo, ThumbFormat, ALL_CAPABILITIES, MAX_CREDIT, PROBE_CODEC_LZ4, PROBE_CODEC_RAW,
+    PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, PROBE_RESULT_BINARY, PROBE_RESULT_COMPRESSED,
+    PROBE_RESULT_TRUNCATED, THUMB_FLAG_CACHE_HIT,
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -127,12 +130,17 @@ struct Helper {
 
 impl Helper {
     fn spawn(cache_base: &Path) -> Self {
+        let stderr = if std::env::var_os("LFL_TEST_STDERR").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        };
         let mut child = Command::new(BIN)
             .arg("--stdio")
             .env("XDG_CACHE_HOME", cache_base)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .expect("spawn lfl-thumb-helper");
         let stdin = child.stdin.take().unwrap();
@@ -344,6 +352,56 @@ impl Helper {
         }
     }
 
+    fn send_probe(
+        &mut self,
+        rid: u32,
+        path: &Path,
+        flags: u16,
+        override_mtime: Option<i64>,
+    ) {
+        let metadata = std::fs::metadata(path).unwrap();
+        let request = ProbeReadRequest {
+            flags,
+            source_size: metadata.len(),
+            source_mtime_secs: override_mtime.unwrap_or_else(|| mtime_secs(path)),
+            path_bytes: posix_path(path).into_bytes(),
+        };
+        let payload = encode_probe_read_request(&request);
+        self.send_frame(FrameType::ProbeReadRequest, rid, 0, &payload);
+    }
+
+    fn recv_probe_all(&mut self, rid: u32) -> (ProbeDataInfo, Vec<u8>) {
+        let mut data = Vec::new();
+        let mut expected_seq = 0u32;
+        let mut result_info: Option<ProbeDataInfo> = None;
+        loop {
+            let frame = self.expect_frame(WAIT);
+            assert_eq!(frame.typ, FrameType::ProbeReadData);
+            assert_eq!(frame.request_id, rid);
+            assert_eq!(frame.seq, expected_seq);
+            let (info, chunk) = parse_probe_data(&frame.payload).unwrap();
+            expected_seq += 1;
+            if let Some(previous) = result_info {
+                assert_eq!(info.status, previous.status);
+                assert_eq!(info.flags, previous.flags);
+                assert_eq!(info.codec, previous.codec);
+                assert_eq!(info.file_size, previous.file_size);
+                assert_eq!(info.bytes_read, previous.bytes_read);
+                assert_eq!(info.raw_len, previous.raw_len);
+                assert_eq!(info.total_len, previous.total_len);
+                assert_eq!(info.offset as usize, data.len());
+            } else {
+                assert_eq!(info.offset, 0);
+                result_info = Some(info);
+            }
+            data.extend_from_slice(chunk);
+            if info.status != Status::Ok || data.len() == info.total_len as usize {
+                return (info, data);
+            }
+            assert!(data.len() < info.total_len as usize);
+        }
+    }
+
     fn wait_exit(mut self) -> ExitStatus {
         self.stdin.take();
         let status = self.child.wait().unwrap();
@@ -374,11 +432,11 @@ fn handshake_ping_cache_query_shutdown_and_binary_digest() {
     let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 1024 * 1024));
     assert_eq!(ack.protocol, 1);
     assert_eq!(ack.capabilities, ALL_CAPABILITIES);
-    assert_eq!(ack.capabilities, 0b1_1111);
+    assert_eq!(ack.capabilities, 0b11_1111);
     assert_ne!(ack.uid, 0);
     assert!(ack.cache_enabled && ack.cache_safe);
     assert_eq!(ack.version, "1.0.0");
-    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r2");
+    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r3");
     let exe_digest = sha256(&std::fs::read(BIN).unwrap());
     assert_eq!(ack.binary_sha256, exe_digest);
 
@@ -445,6 +503,80 @@ fn image_preview_downscales_keeps_original_size_and_skips_cache() {
     helper.send_preview(44, &source, 4097, None, None);
     let (too_big, _) = helper.recv_preview_all(44);
     assert_eq!(too_big.status, Status::InvalidRequest);
+    helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
+    assert!(helper.wait_exit().success());
+}
+
+#[test]
+fn probe_read_returns_compressed_text_prefix_and_zero_body_binary() {
+    let temp = tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let text = temp.path().join("big.ts");
+    let binary = temp.path().join("video.ts");
+    let empty = temp.path().join("empty.txt");
+    let text_bytes = "export const 提示 = '你好'; // repeated line\n"
+        .repeat(7000)
+        .into_bytes();
+    assert!(text_bytes.len() > 256 * 1024);
+    std::fs::write(&text, &text_bytes).unwrap();
+    std::fs::write(&binary, b"abc\0defghijkl").unwrap();
+    std::fs::write(&empty, b"").unwrap();
+
+    let mut helper = Helper::spawn(&cache);
+    let ack = helper.handshake(hello(32 * 1024 * 1024, 32_000_000, 2000, 16 * 1024 * 1024));
+    assert_eq!(
+        ack.capabilities & lfl_thumb_helper::protocol::CAP_PROBE_READ,
+        lfl_thumb_helper::protocol::CAP_PROBE_READ
+    );
+    helper.grant_credit(MAX_CREDIT);
+
+    helper.send_probe(51, &text, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, None);
+    let (info, encoded) = helper.recv_probe_all(51);
+    assert_eq!(info.status, Status::Ok);
+    assert_eq!(info.flags & PROBE_RESULT_BINARY, 0);
+    assert_ne!(info.flags & PROBE_RESULT_TRUNCATED, 0);
+    assert_ne!(info.flags & PROBE_RESULT_COMPRESSED, 0);
+    assert_eq!(info.codec, PROBE_CODEC_LZ4);
+    assert_eq!(info.file_size, text_bytes.len() as u64);
+    assert_eq!(info.bytes_read as usize, 256 * 1024);
+    assert_eq!(info.raw_len, info.bytes_read);
+    assert_eq!(info.total_len as usize, encoded.len());
+    assert!(encoded.len() < info.raw_len as usize);
+    let decoded = lfl_thumb_helper::codec::lz4_decompress(
+        &encoded,
+        info.raw_len as usize,
+        256 * 1024,
+    )
+    .unwrap();
+    assert_eq!(decoded, text_bytes[..256 * 1024]);
+
+    helper.send_probe(52, &binary, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, None);
+    let (info, encoded) = helper.recv_probe_all(52);
+    assert_eq!(info.status, Status::Ok);
+    assert_ne!(info.flags & PROBE_RESULT_BINARY, 0);
+    assert_eq!(info.file_size, 13);
+    assert_eq!(info.raw_len, 0);
+    assert_eq!(info.total_len, 0);
+    assert!(encoded.is_empty());
+
+    helper.send_probe(53, &empty, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, None);
+    let (info, encoded) = helper.recv_probe_all(53);
+    assert_eq!(info.status, Status::Ok);
+    assert_eq!(info.flags, 0);
+    assert_eq!(info.file_size, 0);
+    assert_eq!(info.bytes_read, 0);
+    assert_eq!(info.total_len, 0);
+    assert!(encoded.is_empty());
+
+    helper.send_probe(54, &text, 0, None);
+    let (info, encoded) = helper.recv_probe_all(54);
+    assert_eq!(info.codec, PROBE_CODEC_RAW);
+    assert_eq!(info.flags & PROBE_RESULT_COMPRESSED, 0);
+    assert_eq!(encoded, text_bytes[..256 * 1024]);
+
+    helper.send_probe(55, &text, PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, Some(mtime_secs(&text) + 1));
+    let (info, _) = helper.recv_probe_all(55);
+    assert_eq!(info.status, Status::SourceChanged);
     helper.send_frame(FrameType::Shutdown, 0, 0, &[]);
     assert!(helper.wait_exit().success());
 }

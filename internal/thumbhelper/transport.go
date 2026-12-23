@@ -275,6 +275,11 @@ func (s *embeddedSession) ImagePreview(ctx context.Context, req ImagePreviewRequ
 	return s.stdio.ImagePreview(ctx, req)
 }
 
+// ProbeRead implements ProbeReader.
+func (s *embeddedSession) ProbeRead(ctx context.Context, req ProbeReadRequest) (ProbeReadResult, error) {
+	return s.stdio.ProbeRead(ctx, req)
+}
+
 func (s *embeddedSession) CacheStats(ctx context.Context) (CacheStats, error) {
 	return s.stdio.CacheStats(ctx)
 }

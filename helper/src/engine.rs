@@ -10,13 +10,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cache::{cache_key, Cache, CacheConfig, CACHE_SPEC_VERSION};
+use crate::codec::lz4_compress;
 use crate::image::{process_image, process_preview_image, PreviewImage, Thumbnail};
+use crate::probe::looks_binary;
 use crate::protocol::{
     decode_client_frame, encode_error_payload, write_frame, ClientMessage, Frame, FrameType, Hello,
-    HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, Status, ThumbDataInfo, ALL_CAPABILITIES,
-    IMAGE_PREVIEW_DATA_HEADER_LEN, IMAGE_PREVIEW_TIMEOUT_MS, MAX_CREDIT, MAX_IMAGE_PREVIEW_SIDE,
-    MAX_IMAGE_SOURCE_BYTES, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES, MIN_MAX_SIDE, THUMB_DATA_HEADER_LEN,
-    THUMB_FLAG_CACHE_HIT,
+    HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, ProbeDataInfo, ProbeReadRequest, Status,
+    ThumbDataInfo, ALL_CAPABILITIES, IMAGE_PREVIEW_DATA_HEADER_LEN, IMAGE_PREVIEW_TIMEOUT_MS,
+    MAX_CREDIT, MAX_IMAGE_PREVIEW_SIDE, MAX_IMAGE_SOURCE_BYTES, MAX_MAX_SIDE, MAX_PAYLOAD_BYTES,
+    MIN_MAX_SIDE, PROBE_CODEC_LZ4, PROBE_CODEC_RAW, PROBE_DATA_HEADER_LEN, PROBE_MAX_BYTES,
+    PROBE_REQUEST_FLAG_ALLOW_COMPRESSION, PROBE_RESULT_BINARY, PROBE_RESULT_COMPRESSED,
+    PROBE_RESULT_TRUNCATED, PROBE_SNIFF_BYTES, THUMB_DATA_HEADER_LEN, THUMB_FLAG_CACHE_HIT,
 };
 use crate::source::{current_effective_uid, open_source, validate_path_bytes};
 use crate::{BUILD_ID, HELPER_VERSION};
@@ -25,6 +29,8 @@ const WORKER_COUNT: usize = 2;
 const MAX_QUEUE: usize = 16;
 const PREVIEW_WORKER_COUNT: usize = 2;
 const PREVIEW_MAX_QUEUE: usize = 4;
+const PROBE_WORKER_COUNT: usize = 4;
+const PROBE_MAX_QUEUE: usize = 32;
 const MAX_ACTIVE_REQUESTS: usize = 128;
 const RECV_TICK: Duration = Duration::from_millis(500);
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
@@ -57,6 +63,13 @@ struct PreviewJob {
     jpeg_quality: u8,
 }
 
+struct ProbeJob {
+    rid: u32,
+    request: ProbeReadRequest,
+    cancel: Arc<AtomicBool>,
+    timeout_ms: u32,
+}
+
 #[derive(Debug)]
 enum Outcome {
     Thumb(Thumbnail, bool),
@@ -67,6 +80,12 @@ enum Outcome {
 enum PreviewOutcome {
     Image(PreviewImage),
     Error(Status),
+}
+
+#[derive(Debug)]
+struct ProbeOutcome {
+    info: ProbeDataInfo,
+    data: Vec<u8>,
 }
 
 enum Event {
@@ -82,6 +101,11 @@ enum Event {
         rid: u32,
         cancel: Arc<AtomicBool>,
         outcome: PreviewOutcome,
+    },
+    ProbeDone {
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        outcome: Result<ProbeOutcome, Status>,
     },
 }
 
@@ -401,6 +425,208 @@ fn process_preview_job(job: &PreviewJob) -> PreviewOutcome {
     PreviewOutcome::Image(image)
 }
 
+struct ProbePoolShared {
+    queue: Mutex<VecDeque<ProbeJob>>,
+    ready: Condvar,
+    stop: AtomicBool,
+    tx: mpsc::Sender<Event>,
+}
+
+struct ProbePool {
+    shared: Arc<ProbePoolShared>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl ProbePool {
+    fn new(tx: mpsc::Sender<Event>) -> Result<Self, String> {
+        let shared = Arc::new(ProbePoolShared {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            tx,
+        });
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(PROBE_WORKER_COUNT);
+        for index in 0..PROBE_WORKER_COUNT {
+            let worker_shared = Arc::clone(&shared);
+            let handle = match thread::Builder::new()
+                .name(format!("lfl-probe-worker-{index}"))
+                .spawn(move || probe_worker_loop(worker_shared))
+            {
+                Ok(handle) => handle,
+                Err(err) => {
+                    shared.stop.store(true, Ordering::SeqCst);
+                    shared.ready.notify_all();
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("failed to spawn probe worker: {err}"));
+                }
+            };
+            handles.push(handle);
+        }
+        Ok(Self { shared, handles })
+    }
+
+    fn try_submit(&self, job: ProbeJob) -> bool {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= PROBE_MAX_QUEUE {
+            return false;
+        }
+        queue.push_back(job);
+        self.shared.ready.notify_one();
+        true
+    }
+
+    fn cancel_queued(&self, rid: u32) -> bool {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(position) = queue.iter().position(|job| job.rid == rid) {
+            queue.remove(position);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn shutdown(self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.ready.notify_all();
+        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
+        let mut pending = self.handles;
+        loop {
+            let mut still_running = Vec::new();
+            for handle in pending {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    still_running.push(handle);
+                }
+            }
+            if still_running.is_empty() {
+                break;
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                drop(still_running);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+            pending = still_running;
+        }
+    }
+}
+
+fn probe_worker_loop(shared: Arc<ProbePoolShared>) {
+    loop {
+        let job = {
+            let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if shared.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(job) = queue.pop_front() {
+                    break job;
+                }
+                queue = shared.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let outcome = if job.cancel.load(Ordering::SeqCst) {
+            Err(Status::Canceled)
+        } else {
+            process_probe_job(&job)
+        };
+        let _ = shared.tx.send(Event::ProbeDone {
+            rid: job.rid,
+            cancel: Arc::clone(&job.cancel),
+            outcome,
+        });
+    }
+}
+
+fn process_probe_job(job: &ProbeJob) -> Result<ProbeOutcome, Status> {
+    let deadline = Instant::now().checked_add(Duration::from_millis(u64::from(job.timeout_ms)));
+    let mut check = || -> Result<(), Status> {
+        if job.cancel.load(Ordering::SeqCst) {
+            return Err(Status::Canceled);
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Status::Timeout);
+        }
+        Ok(())
+    };
+    check()?;
+    let Some(path) = validate_path_bytes(&job.request.path_bytes) else {
+        return Err(Status::InvalidRequest);
+    };
+    let mut opened = open_source(
+        path,
+        job.request.source_size,
+        job.request.source_mtime_secs,
+    )?;
+    let file_size = opened.size();
+    let sniff_len = usize::try_from(file_size.min(PROBE_SNIFF_BYTES as u64)).unwrap_or(0);
+    let mut raw = opened.read_prefix_exact(sniff_len, &mut check)?;
+    if looks_binary(&raw) {
+        if !opened.is_unchanged() {
+            return Err(Status::SourceChanged);
+        }
+        check()?;
+        return Ok(ProbeOutcome {
+            info: ProbeDataInfo {
+                status: Status::Ok,
+                flags: PROBE_RESULT_BINARY,
+                codec: PROBE_CODEC_RAW,
+                file_size,
+                bytes_read: raw.len() as u32,
+                raw_len: 0,
+                total_len: 0,
+                offset: 0,
+            },
+            data: Vec::new(),
+        });
+    }
+    let content_len = usize::try_from(file_size.min(PROBE_MAX_BYTES as u64)).unwrap_or(0);
+    if content_len > raw.len() {
+        raw.extend_from_slice(&opened.read_prefix_exact(content_len - raw.len(), &mut check)?);
+    }
+    if !opened.is_unchanged() {
+        return Err(Status::SourceChanged);
+    }
+    check()?;
+    let bytes_read = raw.len();
+    let mut flags = 0u8;
+    if file_size > PROBE_MAX_BYTES as u64 && bytes_read == PROBE_MAX_BYTES {
+        flags |= PROBE_RESULT_TRUNCATED;
+    }
+    let mut codec = PROBE_CODEC_RAW;
+    let mut encoded = raw.clone();
+    if job.request.flags & PROBE_REQUEST_FLAG_ALLOW_COMPRESSION != 0 && bytes_read >= 64 {
+        let compressed = lz4_compress(&raw);
+        if compressed.len() + 16 < raw.len() && compressed.len() <= PROBE_MAX_BYTES {
+            encoded = compressed;
+            codec = PROBE_CODEC_LZ4;
+            flags |= PROBE_RESULT_COMPRESSED;
+        }
+    }
+    if encoded.len() > PROBE_MAX_BYTES || bytes_read > PROBE_MAX_BYTES {
+        return Err(Status::TooLarge);
+    }
+    Ok(ProbeOutcome {
+        info: ProbeDataInfo {
+            status: Status::Ok,
+            flags,
+            codec,
+            file_size,
+            bytes_read: bytes_read as u32,
+            raw_len: bytes_read as u32,
+            total_len: encoded.len() as u32,
+            offset: 0,
+        },
+        data: encoded,
+    })
+}
+
 fn process_job(job: &Job) -> Outcome {
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(job.hello.request_timeout_ms as u64));
@@ -543,6 +769,7 @@ struct PreparedResult {
 enum PreparedHeader {
     Thumb(ThumbDataInfo),
     Image(ImagePreviewDataInfo),
+    Probe(ProbeDataInfo),
 }
 
 impl PreparedHeader {
@@ -550,6 +777,7 @@ impl PreparedHeader {
         match self {
             Self::Thumb(info) => info.status,
             Self::Image(info) => info.status,
+            Self::Probe(info) => info.status,
         }
     }
 
@@ -557,6 +785,7 @@ impl PreparedHeader {
         match self {
             Self::Thumb(_) => THUMB_DATA_HEADER_LEN,
             Self::Image(_) => IMAGE_PREVIEW_DATA_HEADER_LEN,
+            Self::Probe(_) => PROBE_DATA_HEADER_LEN,
         }
     }
 
@@ -564,6 +793,7 @@ impl PreparedHeader {
         match self {
             Self::Thumb(_) => FrameType::ThumbData,
             Self::Image(_) => FrameType::ImagePreviewData,
+            Self::Probe(_) => FrameType::ProbeReadData,
         }
     }
 }
@@ -649,6 +879,34 @@ impl PreparedResult {
             next_seq: 0,
         }
     }
+
+    fn probe(outcome: ProbeOutcome) -> Self {
+        Self {
+            header: PreparedHeader::Probe(outcome.info),
+            data: outcome.data,
+            offset: 0,
+            next_seq: 0,
+        }
+    }
+
+    fn probe_error(status: Status) -> Self {
+        let info = ProbeDataInfo::error(status).unwrap_or(ProbeDataInfo {
+            status: Status::IoError,
+            flags: 0,
+            codec: PROBE_CODEC_RAW,
+            file_size: 0,
+            bytes_read: 0,
+            raw_len: 0,
+            total_len: 0,
+            offset: 0,
+        });
+        Self {
+            header: PreparedHeader::Probe(info),
+            data: Vec::new(),
+            offset: 0,
+            next_seq: 0,
+        }
+    }
 }
 
 struct Connection<W: Write> {
@@ -663,6 +921,7 @@ struct Connection<W: Write> {
     ready_order: Vec<(u32, u8)>,
     pool: WorkerPool,
     preview_pool: PreviewPool,
+    probe_pool: ProbePool,
 }
 
 impl<W: Write> Connection<W> {
@@ -673,7 +932,8 @@ impl<W: Write> Connection<W> {
         tx: mpsc::Sender<Event>,
     ) -> Result<Self, String> {
         let pool = WorkerPool::new(tx.clone())?;
-        let preview_pool = PreviewPool::new(tx)?;
+        let preview_pool = PreviewPool::new(tx.clone())?;
+        let probe_pool = ProbePool::new(tx)?;
         Ok(Self {
             writer,
             binary_sha256,
@@ -686,6 +946,7 @@ impl<W: Write> Connection<W> {
             ready_order: Vec::new(),
             pool,
             preview_pool,
+            probe_pool,
         })
     }
 
@@ -740,7 +1001,7 @@ impl<W: Write> Connection<W> {
             // A success frame must carry at least one byte of payload; an
             // empty chunk would make no progress and loop forever. Error
             // frames still need their 48-byte header covered by credit.
-            if status == Status::Ok && chunk_len == 0 {
+            if status == Status::Ok && remaining > 0 && chunk_len == 0 {
                 break;
             }
             let payload_len = header_len + chunk_len;
@@ -755,6 +1016,11 @@ impl<W: Write> Connection<W> {
                     info.encode().to_vec()
                 }
                 PreparedHeader::Image(info) => {
+                    let mut info = *info;
+                    info.offset = prep.offset as u32;
+                    info.encode().to_vec()
+                }
+                PreparedHeader::Probe(info) => {
                     let mut info = *info;
                     info.offset = prep.offset as u32;
                     info.encode().to_vec()
@@ -813,6 +1079,20 @@ impl<W: Write> Connection<W> {
         self.prepared
             .insert(rid, PreparedResult::preview_error(status));
         self.ready_order.push((rid, 1));
+        self.flush_outputs()
+    }
+
+    fn enqueue_probe_error(&mut self, rid: u32, status: Status) -> Result<(), String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active.insert(
+            rid,
+            ActiveRequest {
+                cancel,
+                phase: Phase::Sending,
+            },
+        );
+        self.prepared.insert(rid, PreparedResult::probe_error(status));
+        self.ready_order.push((rid, 0));
         self.flush_outputs()
     }
 
@@ -948,13 +1228,52 @@ impl<W: Write> Connection<W> {
                 }
                 Ok(false)
             }
+            ClientMessage::ProbeReadRequest(request) => {
+                let Some(hello) = self.hello.as_ref().map(Arc::clone) else {
+                    return Err("missing handshake".into());
+                };
+                if self.active.contains_key(&rid) {
+                    return Err(format!("duplicate active request id {rid}"));
+                }
+                if self.active.len() >= MAX_ACTIVE_REQUESTS {
+                    return Err(format!(
+                        "too many active requests (> {MAX_ACTIVE_REQUESTS})"
+                    ));
+                }
+                if validate_path_bytes(&request.path_bytes).is_none() {
+                    self.enqueue_probe_error(rid, Status::InvalidRequest)?;
+                    return Ok(false);
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                let job = ProbeJob {
+                    rid,
+                    request,
+                    cancel: Arc::clone(&cancel),
+                    timeout_ms: hello.request_timeout_ms,
+                };
+                if self.probe_pool.try_submit(job) {
+                    self.active.insert(
+                        rid,
+                        ActiveRequest {
+                            cancel,
+                            phase: Phase::Pending,
+                        },
+                    );
+                } else {
+                    self.enqueue_probe_error(rid, Status::Busy)?;
+                }
+                Ok(false)
+            }
             ClientMessage::Cancel => {
                 if let Some(state) = self.active.get(&rid) {
                     state.cancel.store(true, Ordering::SeqCst);
                     if self.prepared.remove(&rid).is_some() {
                         self.ready_order.retain(|(queued, _)| *queued != rid);
                         self.active.remove(&rid);
-                    } else if self.pool.cancel_queued(rid) || self.preview_pool.cancel_queued(rid) {
+                    } else if self.pool.cancel_queued(rid)
+                        || self.preview_pool.cancel_queued(rid)
+                        || self.probe_pool.cancel_queued(rid)
+                    {
                         self.active.remove(&rid);
                     }
                     // A running job keeps its active entry until WorkerDone;
@@ -1053,12 +1372,41 @@ impl<W: Write> Connection<W> {
         self.flush_outputs()
     }
 
+    fn on_probe_done(
+        &mut self,
+        rid: u32,
+        cancel: Arc<AtomicBool>,
+        outcome: Result<ProbeOutcome, Status>,
+    ) -> Result<(), String> {
+        let Some(state) = self.active.get(&rid) else {
+            return Ok(());
+        };
+        if state.cancel.load(Ordering::SeqCst)
+            || cancel.load(Ordering::SeqCst)
+            || matches!(outcome, Err(Status::Canceled))
+        {
+            self.active.remove(&rid);
+            return Ok(());
+        }
+        let prepared = match outcome {
+            Ok(outcome) => PreparedResult::probe(outcome),
+            Err(status) => PreparedResult::probe_error(status),
+        };
+        if let Some(state) = self.active.get_mut(&rid) {
+            state.phase = Phase::Sending;
+        }
+        self.prepared.insert(rid, prepared);
+        self.ready_order.push((rid, 0));
+        self.flush_outputs()
+    }
+
     fn cancel_all_and_shutdown(self) {
         for state in self.active.values() {
             state.cancel.store(true, Ordering::SeqCst);
         }
         self.pool.shutdown();
         self.preview_pool.shutdown();
+        self.probe_pool.shutdown();
     }
 }
 
@@ -1166,6 +1514,17 @@ pub fn run<R: Read + Send + 'static, W: Write>(
                 outcome,
             } => {
                 if let Err(message) = conn.on_preview_done(rid, cancel, outcome) {
+                    diag!("lfl-thumb-helper: fatal: {message}");
+                    exit_code = 3;
+                    break;
+                }
+            }
+            Event::ProbeDone {
+                rid,
+                cancel,
+                outcome,
+            } => {
+                if let Err(message) = conn.on_probe_done(rid, cancel, outcome) {
                     diag!("lfl-thumb-helper: fatal: {message}");
                     exit_code = 3;
                     break;

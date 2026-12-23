@@ -176,6 +176,26 @@ type ImagePreviewResult struct {
 	Data       []byte
 }
 
+// ProbeReadRequest asks the helper to classify and, for text, return up to
+// 256 KiB of the file in one remote operation.
+type ProbeReadRequest struct {
+	Path             string
+	Size             uint64
+	ModTimeSecs      int64
+	AllowCompression bool
+}
+
+// ProbeReadResult is the already-decompressed preflight result. Raw is empty
+// for binary files and contains at most 256 KiB for text.
+type ProbeReadResult struct {
+	Status    Status
+	Binary    bool
+	Truncated bool
+	FileSize  uint64
+	BytesRead int64
+	Raw       []byte
+}
+
 // Session is one running helper process on its own SSH connection.
 type Session interface {
 	Thumbnail(ctx context.Context, req Request) (Result, error)
@@ -199,6 +219,11 @@ type CapabilitySession interface {
 // that CapabilitySession reports CapImagePreview.
 type ImagePreviewer interface {
 	ImagePreview(ctx context.Context, req ImagePreviewRequest) (ImagePreviewResult, error)
+}
+
+// ProbeReader is the optional Phase 2 text/binary preflight extension.
+type ProbeReader interface {
+	ProbeRead(ctx context.Context, req ProbeReadRequest) (ProbeReadResult, error)
 }
 
 // Provider starts helper sessions and reports the embedded build identity.
@@ -290,7 +315,7 @@ func (p *EmbeddedProvider) validateManifest() error {
 	for _, c := range m.Capabilities {
 		caps[c] = true
 	}
-	for _, want := range []string{"jpeg", "png", "cache", "cancel", "image_preview"} {
+	for _, want := range []string{"jpeg", "png", "cache", "cancel", "image_preview", "probe_read"} {
 		if !caps[want] {
 			return fmt.Errorf("embedded thumbnail manifest lacks capability %q", want)
 		}
