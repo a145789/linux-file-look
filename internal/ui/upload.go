@@ -1,8 +1,6 @@
 package ui
 
 import (
-	"fmt"
-
 	s "github.com/egoist/mygo/style"
 	mgo "github.com/egoist/mygo/ui"
 
@@ -88,14 +86,14 @@ func (u *uploadUI) dialog(panel mgo.Element) {
 				})
 				mgo.Column().Style(s.Gap(1), s.Grow(1), s.MinWidth(0)).Children(func() {
 					mgo.Text("覆盖远端文件？").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.SingleLine(true))
-					mgo.Text(fmt.Sprintf("上传到 %s", req.Dir)).Style(
+					mgo.Textf("上传到 %s", req.Dir).Style(
 						s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 					)
 				})
 			})
 
 			mgo.Column().Style(s.Width(s.Fill), s.Padding(4, 20, 10, 20), s.Gap(10)).Children(func() {
-				mgo.Text(fmt.Sprintf("目标目录中已存在以下 %d 个同名项目：", len(req.Conflicts))).
+				mgo.Textf("目标目录中已存在以下 %d 个同名项目：", len(req.Conflicts)).
 					Style(s.FontSize(13.5), s.LineHeight(1.5))
 				mgo.Column().Style(
 					s.Width(s.Fill), s.Padding(10, 12), s.Gap(4),
@@ -109,7 +107,7 @@ func (u *uploadUI) dialog(panel mgo.Element) {
 						mgo.Text("• "+c).Style(s.FontSize(12.5), s.SingleLine(true), s.NoWrap(true)).Tooltip(c)
 					}
 					if len(req.Conflicts) > len(shown) {
-						mgo.Text(fmt.Sprintf("…等 %d 项", len(req.Conflicts))).Style(
+						mgo.Textf("…等 %d 项", len(req.Conflicts)).Style(
 							s.FontSize(12), s.TextColor(s.Palette.TextMuted),
 						)
 					}

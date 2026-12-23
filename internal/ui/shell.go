@@ -37,7 +37,7 @@ func Root(a *app.App) func() {
 func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() {
 	return func() {
 		c := mgo.Current()
-		applyExplorerTheme(c)
+		applyExplorerTheme()
 		installNotices(a, win.ID, replayStartup)
 		mgr := managerFor(a)
 		mgr.attachDispatcher(win.ID, c.Post, c.After)

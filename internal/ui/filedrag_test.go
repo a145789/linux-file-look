@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	mgo "github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/transfer"
+	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
 	"linux-file-look/internal/config"

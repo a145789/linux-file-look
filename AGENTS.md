@@ -120,7 +120,7 @@ Windows x64 原生桌面小工具（MyGo 原生 UI，无 WebView）：通过 SSH
 
 ## 技术栈与命令
 
-- Go `1.27.3+`，module `linux-file-look`。**MyGo 锁定 `v1.0.0-beta.14`**（`go.mod` 的 require 与 tool），不要升级或 `go get -u`。只用原生 `ui` 包（不用 Web 前端 / Bun / WebView2）。其他依赖仅 `golang.org/x/crypto/ssh`、`github.com/pkg/sftp`、`golang.org/x/image`（webp / bmp）。
+- Go `1.27.3+`，module `linux-file-look`。**MyGo 锁定 `v1.0.0-beta.15`**（`go.mod` 的 require 与 tool），不要擅自升级或 `go get -u`。只用原生 `ui` 包（不用 Web 前端 / Bun / WebView2）。其他依赖仅 `golang.org/x/crypto/ssh`、`github.com/pkg/sftp`、`golang.org/x/image`（webp / bmp）。
 - 改 MyGo 相关内容前先读固定版本指导：`go tool mygo skills`、`go tool mygo skills get maintenance`；模块源码路径：`go list -m -f '{{.Dir}}' github.com/egoist/mygo`。不修改 MyGo 源码；框架限制用简单绕法并在回复里说明。
 - 常用命令（PowerShell）：
 
@@ -188,13 +188,14 @@ CODE_REUSE_REPORT.md、docs/MEMORY_OPTIMIZATION_REPORT.md  历史审计报告（
 - 真实边界有四个：远程数据源（只读主 SFTP + 拖入上传的 SFTP 写接口 + 可选 helper 伴随连接）、预览分类 / 处理、视频流代理、可选缩略图 helper 传输/服务端缓存。其余用具体、直接的代码，不造通用框架 / 事件总线 / 缓存层 / 插件系统。
 - 新增行为放对应层：远程语义进 `remote` / `sftpfs`，分类与限制进 `preview`，流协议进 `stream`，状态机进 `app`，只有视图与交互进 `ui`。
 
-## MyGo v1.0.0-beta.14 要点
+## MyGo v1.0.0-beta.15 要点
 
 - view / 组件函数只运行一次；状态放 `ui.Signal / Store / Memo`；动态结构用 `ui.Show / For / ForStore / Dynamic`；属性传信号、函数或 `ui.Textf` 等绑定，view 主体里直接 `.Get()` 只读一次、不会跟随。
 - 信号与元素只在主线程创建 / 写入（view、事件处理器、`ui.Watch` / `Effect` apply）；goroutine 不调用 `ui.Current()`、不 `Set` 信号；先取 `c := ui.Current()` 再 `c.Post(...)`（app 层用 `App.Attach` / `dispatch`）。
 - 原生对话框（`mygo.Dialog.Save` 等）从 goroutine 调用，结果 `Post` 回主线程并校验代次；不在事件处理器里同步等待。
 - 视频用 `ui/video` + `video.OpenURL(streamURL)`；`*ui.VideoPlayer` 方法只在主线程调用；模型变化、重试、错误、窗口清理、退出时显式 `Pause` / `Close`（视图隐藏不会自动停声）；`PlaybackFailed` 只接受当前查看窗当前 token。Windows 只保证 MP4（H.264 + AAC），其他格式取决于系统 Media Foundation。
 - 测试用 `ui.NewTester` 驱动真实 Root / 查看窗 / 通知层（几何、5 秒超时、焦点暂停、像素断言），断言 `Untracked()` 与 `StaticEffects()` 为空；时间用 `Advance`，不 sleep。
+- beta.15 把 `ui/markdown.Options.OnLink` 改为 `func(url string) bool`（返回 `false` 才回退内置处理）；本应用的 Markdown 预览仍使用 `richtext.EditorBase` 的 `OnLink func(url string)`，继续在回调内用 `mgo.SafeToOpen` 只放行 http / https / mailto。
 - 写 UI 后必跑 `go tool mygo vet ./...`；告警要修，不用 `OwnedWrite` 乱压。
 
 ## 数据与配置

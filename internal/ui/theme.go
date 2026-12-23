@@ -71,7 +71,8 @@ func explorerDarkTheme() *mgo.Theme {
 	return t
 }
 
-func applyExplorerTheme(c *mgo.Context) {
+func applyExplorerTheme() {
+	c := mgo.Current()
 	if c == nil {
 		return
 	}

@@ -12,7 +12,7 @@ if (-not $outerTemp) {
     $outerTemp = [System.IO.Path]::GetTempPath()
 }
 
-# The app pins Go 1.27.3 and MyGo v1.0.0-beta.14 in go.mod. Keep a caller's
+# The app pins Go 1.27.3 and MyGo v1.0.0-beta.15 in go.mod. Keep a caller's
 # explicit toolchain override, otherwise use the pinned toolchain.
 if (-not $env:GOTOOLCHAIN) {
     $env:GOTOOLCHAIN = 'go1.27.3'

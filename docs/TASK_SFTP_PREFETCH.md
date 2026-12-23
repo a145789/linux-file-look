@@ -10,7 +10,7 @@
 
 - 下载：`internal/app/download.go` 每次只读 64 KiB 并等返回后再读下一块；`pkg/sftp` 默认包大小 32 KiB、单文件最多 64 个并发子请求，只有单次 `ReadAt` 大于 32 KiB 才拆分并发。因此当前约 64 KiB/RTT。
 - 视频流：`internal/stream/stream.go` 由 `http.ServeContent` 驱动约 32 KiB 的顺序读取；每次 `ReadAt` 在 `sftpfs.fileReader` 中只对应一个 32 KiB SFTP 请求，约 32 KiB/RTT。
-- 固定依赖：Go 1.27.3、MyGo `v1.0.0-beta.14`、`pkg/sftp v1.13.13`；不要升级依赖或修改 MyGo。
+- 固定依赖：Go 1.27.3、MyGo `v1.0.0-beta.15`、`pkg/sftp v1.13.13`；不要升级依赖或修改 MyGo。
 
 ## 必做
 
