@@ -66,7 +66,7 @@ func TestPreviewTaskRejectsQueuedTaskAfterInvalidation(t *testing.T) {
 					defer wg.Done()
 					defer cancel()
 					entry := remote.Entry{Path: path, Name: "note.txt", Size: int64(len(data)), Mode: 0o644}
-					res, err := a.runPreviewTask(ctx, gate, epoch, fsys, entry, preview.KindText)
+					res, err := a.runPreviewTaskWithHelper(ctx, gate, epoch, fsys, entry, preview.KindText, nil, 0)
 					out <- outcome{result: res, err: err}
 				}()
 				return out
@@ -165,7 +165,7 @@ func TestPreviewCancelAllInvalidatesEveryProbeBeforeCanceling(t *testing.T) {
 }
 
 // TestPreviewBatchCancelInvalidatesSiblingsBeforeCanceling pins the ordering
-// inside cancelPreviewBatch for probes that lose their last active listener,
+// inside cancelPreviewBatchesForTab for probes that lose their last active listener,
 // and proves a probe shared with a listener outside the batch stays valid.
 func TestPreviewBatchCancelInvalidatesSiblingsBeforeCanceling(t *testing.T) {
 	env := newTestEnv(t, newFakeFS(previewBudgetHome))
@@ -182,7 +182,8 @@ func TestPreviewBatchCancelInvalidatesSiblingsBeforeCanceling(t *testing.T) {
 	probeB := newProbe("b.txt")
 	probeC := newProbe("c.txt")
 	probeShared := newProbe("shared.txt")
-	batch := &previewBatch{}
+	tab := &BrowserTab{}
+	batch := &previewBatch{tab: tab}
 	a.previewBatches[batch] = struct{}{}
 	listenerFor := func(p *previewProbe, b *previewBatch) *previewListener {
 		l := &previewListener{probe: p, batch: b, active: true}
@@ -215,9 +216,9 @@ func TestPreviewBatchCancelInvalidatesSiblingsBeforeCanceling(t *testing.T) {
 	}
 	probeShared.cancel = func() { sharedCanceled = true }
 
-	a.cancelPreviewBatch(batch)
+	a.cancelPreviewBatchesForTab(tab)
 	if !sawOwnInvalid || !sawSiblingInvalid {
-		t.Fatalf("cancelPreviewBatch canceled probe A before invalidating: own=%v siblings=%v", sawOwnInvalid, sawSiblingInvalid)
+		t.Fatalf("cancelPreviewBatchesForTab canceled probe A before invalidating: own=%v siblings=%v", sawOwnInvalid, sawSiblingInvalid)
 	}
 	for _, p := range []*previewProbe{probeA, probeB, probeC} {
 		if !p.done || !p.gate.invalid.Load() {

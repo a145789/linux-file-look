@@ -21,6 +21,12 @@ import (
 	"linux-file-look/internal/stream"
 )
 
+type testConnector func(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error)
+
+func (f testConnector) Connect(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
+	return f(ctx, cfg, prompt)
+}
+
 func dialVFSFixture(t *testing.T, vfs *memVFS) (*testServer, *sftpfs.Client) {
 	t.Helper()
 	srv := newTestServer(t, vfs)
@@ -261,7 +267,7 @@ func newAppHarnessAt(t testing.TB, host string, port int, user, password, startP
 		t.Fatalf("bootstrap known_hosts: %v", err)
 	}
 	_ = boot.Close()
-	connector := app.ConnectorFunc(func(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
+	connector := testConnector(func(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
 		c, err := sftpfs.Dial(ctx, cfg, prompt)
 		if err != nil {
 			return nil, nil, "", err

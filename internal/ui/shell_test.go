@@ -615,7 +615,7 @@ func TestShellRootDisconnectedState(t *testing.T) {
 
 	// No-op command guards: with nothing selected/available these return
 	// without touching the native dialog or clipboard.
-	startDownloadDialog(h.a)
+	startDownloadDialogForTab(h.a, h.a.BrowserWindows()[0].ActiveTabPeek())
 	copySelectedPaths(h.a, h.a.BrowserWindows()[0].ActiveTabPeek())
 
 	shellTestCheckDiagnostics(t, tt)

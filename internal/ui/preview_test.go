@@ -1850,8 +1850,9 @@ func TestPreviewViewerLoadsTextFromFakeFSAndRetries(t *testing.T) {
 	onClosedCalls := 0
 	// The text candidate is sniffed before any viewer exists. Drain the manual
 	// dispatcher until the accepted error-state viewer is materialized.
-	v := a.OpenViewer(entry)
+	a.OpenViewer(entry)
 	deadline := time.Now().Add(5 * time.Second)
+	var v *app.Viewer
 	for {
 		drain()
 		v = a.ViewerForPath(entry.Path)

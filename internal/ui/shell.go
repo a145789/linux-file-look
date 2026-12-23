@@ -248,16 +248,6 @@ func startDownloadDialogForTab(a *app.App, tab *app.BrowserTab) {
 	startDownloadDialogForEntry(a, entry)
 }
 
-// startDownloadDialog starts the dialog for the legacy primary tab, using
-// the first remaining browser only as a compatibility fallback.
-func startDownloadDialog(a *app.App) {
-	if wins := a.BrowserWindows(); len(wins) > 0 {
-		if t := wins[0].ActiveTabPeek(); t != nil {
-			startDownloadDialogForTab(a, t)
-		}
-	}
-}
-
 // startDownloadDialogForViewer starts the dialog for a viewer's own file.
 func startDownloadDialogForViewer(a *app.App, v *app.Viewer) {
 	if v == nil || !v.CanDownload() {

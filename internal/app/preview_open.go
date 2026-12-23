@@ -474,15 +474,6 @@ func (a *App) invalidateProbesForTab(tab *BrowserTab) {
 	}
 }
 
-// cancelPreviewBatch cancels a whole multi-selection request without notice.
-func (a *App) cancelPreviewBatch(batch *previewBatch) {
-	if batch == nil || batch.finished {
-		return
-	}
-	a.invalidateProbesForBatches([]*previewBatch{batch})
-	a.cancelPreviewBatchNoInvalidate(batch)
-}
-
 func (a *App) cancelPreviewBatchNoInvalidate(batch *previewBatch) {
 	if batch == nil || batch.finished {
 		return

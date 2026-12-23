@@ -601,3 +601,10 @@ func TestPureHelpersRejectOrPreserveOddInputs(t *testing.T) {
 		t.Fatalf("Breadcrumbs without leading slash = %#v, want %#v", got, want)
 	}
 }
+
+func sortedKeys(keys []string) []string {
+	out := make([]string, len(keys))
+	copy(out, keys)
+	sort.Strings(out)
+	return out
+}

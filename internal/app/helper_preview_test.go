@@ -17,7 +17,6 @@ import (
 
 type stubPreviewSession struct {
 	caps  uint32
-	once  bool
 	got   thumbhelper.ImagePreviewRequest
 	res   thumbhelper.ImagePreviewResult
 	err   error

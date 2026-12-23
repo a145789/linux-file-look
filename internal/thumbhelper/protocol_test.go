@@ -115,7 +115,6 @@ type fakeHelper struct {
 	ackSHA   [32]byte
 	in       <-chan Frame
 	out      io.Writer
-	serve    func(h *fakeHelper)
 	done     chan struct{}
 }
 

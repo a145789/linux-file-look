@@ -470,17 +470,6 @@ func TestThumbnailsVisibleOnlyDedupPriorityCancelAndLateDrop(t *testing.T) {
 	taDup := e.app.ThumbnailRowVisible(tab, a) // duplicate visible registration
 	tb := e.app.ThumbnailRowVisible(tab, b)
 	tc := e.app.ThumbnailRowVisible(tab, c)
-	wanted := e.app.wantedThumbnailRows()
-	var wantedUnique []string
-	for _, row := range wanted {
-		if len(wantedUnique) == 0 || wantedUnique[len(wantedUnique)-1] != row.entry.Path {
-			wantedUnique = append(wantedUnique, row.entry.Path)
-		}
-	}
-	if len(wantedUnique) != 3 || wantedUnique[0] != "/home/tester/a.png" || wantedUnique[1] != "/home/tester/b.JPG" || wantedUnique[2] != "/home/tester/c.webp" {
-		t.Fatalf("scheduler priority order = %v, want a,b,c", wantedUnique)
-	}
-
 	first := waitValue(t, started, "first thumbnail request")
 	second := waitValue(t, started, "second thumbnail request")
 	if (first != "/home/tester/a.png" && first != "/home/tester/b.JPG") || (second != "/home/tester/a.png" && second != "/home/tester/b.JPG") || first == second {

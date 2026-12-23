@@ -244,16 +244,6 @@ func (s *fakeSecrets) failSet(key string, err error) {
 	}
 }
 
-func (s *fakeSecrets) failDelete(key string, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err == nil {
-		delete(s.delErr, key)
-	} else {
-		s.delErr[key] = err
-	}
-}
-
 func (s *fakeSecrets) put(key, value string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -365,7 +355,6 @@ type fakeReader struct {
 	ctx      context.Context
 	mu       sync.Mutex
 	readHook readerHook
-	reads    int
 	closes   int
 	closeErr error
 }
@@ -393,7 +382,6 @@ func readAtBytes(data []byte, p []byte, off int64) (int, error) {
 
 func (r *fakeReader) ReadAt(p []byte, off int64) (int, error) {
 	r.mu.Lock()
-	r.reads++
 	hook := r.readHook
 	ctx := r.ctx
 	r.mu.Unlock()
@@ -415,12 +403,6 @@ func (r *fakeReader) Close() error {
 	defer r.mu.Unlock()
 	r.closes++
 	return r.closeErr
-}
-
-func (r *fakeReader) readCount() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.reads
 }
 
 func (r *fakeReader) closeCount() int {
@@ -720,10 +702,6 @@ func (f *fakeFS) statCount(p string) int {
 	return f.callCount(f.statCallSnapshot(), p)
 }
 
-func (f *fakeFS) realCount(p string) int {
-	return f.callCount(f.realCallSnapshot(), p)
-}
-
 func (f *fakeFS) readerSnapshot() []*fakeReader {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1000,16 +978,6 @@ func (e *testEnv) waitTabReady(desc string, t *BrowserTab, wantPath string) {
 	e.pumpUntil(desc, func() bool {
 		return t.CurrentPath.Peek() == wantPath && t.NavPhase.Peek() == NavReady
 	})
-}
-
-// readyVideoURL returns the video URL of a viewer whose preview is ready.
-func readyVideoURL(t *testing.T, v *Viewer) string {
-	t.Helper()
-	m := v.Preview.Peek()
-	if m == nil || m.Phase != PreviewReady || m.Kind != PreviewVideo || m.Token == "" || m.VideoURL == "" {
-		t.Fatalf("viewer %s is not a ready video: %+v", v.ID, m)
-	}
-	return m.VideoURL
 }
 
 func (e *testEnv) savedConfig() config.Config {

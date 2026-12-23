@@ -53,7 +53,7 @@ func TestClassifyImagesAndVideosCaseInsensitive(t *testing.T) {
 			if got := Classify(candidate); got != KindImage {
 				t.Errorf("Classify(%q) = %v, want KindImage", candidate, got)
 			}
-			if !IsImageExt(candidate) || IsVideoExt(candidate) || IsKnownBinary(candidate) {
+			if !IsImageExt(candidate) || IsAmbiguousVideoExt(candidate) {
 				t.Errorf("extension helpers disagree for %q", candidate)
 			}
 		}
@@ -65,7 +65,7 @@ func TestClassifyImagesAndVideosCaseInsensitive(t *testing.T) {
 			if got := Classify(candidate); got != KindVideo {
 				t.Errorf("Classify(%q) = %v, want KindVideo", candidate, got)
 			}
-			if !IsVideoExt(candidate) || IsImageExt(candidate) || IsKnownBinary(candidate) {
+			if IsImageExt(candidate) || IsAmbiguousVideoExt(candidate) != (ext == "ts") {
 				t.Errorf("extension helpers disagree for %q", candidate)
 			}
 		}
@@ -85,13 +85,10 @@ func TestKnownBinaryExtensions(t *testing.T) {
 	}
 	for _, ext := range required {
 		for _, candidate := range []string{"payload." + ext, "payload." + strings.ToUpper(ext)} {
-			if !IsKnownBinary(candidate) {
-				t.Errorf("IsKnownBinary(%q) = false, want true", candidate)
-			}
 			if got := Classify(candidate); got != KindOther {
 				t.Errorf("Classify(%q) = %v, want KindOther", candidate, got)
 			}
-			if IsImageExt(candidate) || IsVideoExt(candidate) {
+			if IsImageExt(candidate) || IsAmbiguousVideoExt(candidate) {
 				t.Errorf("%q must not be classified as an image or video extension", candidate)
 			}
 		}
@@ -107,7 +104,7 @@ func TestKnownBinaryExtras(t *testing.T) {
 		"audio.opus", "audio.mka", "audio.wma", "cert.der", "cert.p12", "cert.jks",
 		"model.onnx", "model.pt", "model.safetensors", "movie.ogv",
 	} {
-		if !IsKnownBinary(name) || Classify(name) != KindOther {
+		if Classify(name) != KindOther {
 			t.Errorf("%q should be a known binary (KindOther)", name)
 		}
 	}
@@ -118,7 +115,7 @@ func TestAmbiguousVideoExtensions(t *testing.T) {
 		if !IsAmbiguousVideoExt(candidate) {
 			t.Errorf("IsAmbiguousVideoExt(%q) = false, want true", candidate)
 		}
-		if !IsVideoExt(candidate) || Classify(candidate) != KindVideo {
+		if Classify(candidate) != KindVideo {
 			t.Errorf("%q must remain a video extension (content preflight happens in app)", candidate)
 		}
 	}
@@ -152,51 +149,39 @@ func TestExtensionSetsAreDisjoint(t *testing.T) {
 
 func TestExtensionHelpersIgnoreLeadingDotOnlyName(t *testing.T) {
 	for _, name := range []string{".bashrc", ".exe", ".png", "README", "file."} {
-		if IsImageExt(name) || IsVideoExt(name) || IsKnownBinary(name) {
+		if IsImageExt(name) || IsAmbiguousVideoExt(name) || Classify(name) != KindText {
 			t.Errorf("%q should not have a classified extension", name)
 		}
 	}
 }
 
-func TestExtOfTreatsBackslashAsOrdinaryFilenameCharacter(t *testing.T) {
+func TestClassifyTreatsBackslashAsOrdinaryFilenameCharacter(t *testing.T) {
 	tests := []struct {
 		name    string
-		ext     string
 		kind    Kind
 		image   bool
-		video   bool
-		known   bool
 		ambigTS bool
 	}{
-		{name: `foo\.exe`, ext: ".exe", kind: KindOther, known: true},
-		{name: `/home/u/foo\.exe`, ext: ".exe", kind: KindOther, known: true},
-		{name: `dir/file\.exe`, ext: ".exe", kind: KindOther, known: true},
-		{name: `a\b\c.ZIP`, ext: ".zip", kind: KindOther, known: true},
-		{name: `foo\.png`, ext: ".png", kind: KindImage, image: true},
-		{name: `/home/u/foo\.JPG`, ext: ".jpg", kind: KindImage, image: true},
-		{name: `foo\.ts`, ext: ".ts", kind: KindVideo, video: true, ambigTS: true},
-		{name: `dir\sub/photo.WebP`, ext: ".webp", kind: KindImage, image: true},
-		{name: `dir\.bashrc`, ext: ".bashrc", kind: KindText},
-		{name: `\.bashrc`, ext: ".bashrc", kind: KindText},
-		{name: `dir.png/README`, ext: "", kind: KindText},
-		{name: `/var/log/.hidden.md`, ext: ".md", kind: KindText},
+		{name: `foo\.exe`, kind: KindOther},
+		{name: `/home/u/foo\.exe`, kind: KindOther},
+		{name: `dir/file\.exe`, kind: KindOther},
+		{name: `a\b\c.ZIP`, kind: KindOther},
+		{name: `foo\.png`, kind: KindImage, image: true},
+		{name: `/home/u/foo\.JPG`, kind: KindImage, image: true},
+		{name: `foo\.ts`, kind: KindVideo, ambigTS: true},
+		{name: `dir\sub/photo.WebP`, kind: KindImage, image: true},
+		{name: `dir\.bashrc`, kind: KindText},
+		{name: `\.bashrc`, kind: KindText},
+		{name: `dir.png/README`, kind: KindText},
+		{name: `/var/log/.hidden.md`, kind: KindText},
 	}
 	for _, tc := range tests {
 		t.Run(fmt.Sprintf("%q", tc.name), func(t *testing.T) {
-			if got := extOf(tc.name); got != tc.ext {
-				t.Fatalf("extOf(%q) = %q, want %q", tc.name, got, tc.ext)
-			}
 			if got := Classify(tc.name); got != tc.kind {
 				t.Fatalf("Classify(%q) = %v, want %v", tc.name, got, tc.kind)
 			}
 			if IsImageExt(tc.name) != tc.image {
 				t.Errorf("IsImageExt(%q) = %v, want %v", tc.name, !tc.image, tc.image)
-			}
-			if IsVideoExt(tc.name) != tc.video {
-				t.Errorf("IsVideoExt(%q) = %v, want %v", tc.name, !tc.video, tc.video)
-			}
-			if IsKnownBinary(tc.name) != tc.known {
-				t.Errorf("IsKnownBinary(%q) = %v, want %v", tc.name, !tc.known, tc.known)
 			}
 			if IsAmbiguousVideoExt(tc.name) != tc.ambigTS {
 				t.Errorf("IsAmbiguousVideoExt(%q) = %v, want %v", tc.name, !tc.ambigTS, tc.ambigTS)

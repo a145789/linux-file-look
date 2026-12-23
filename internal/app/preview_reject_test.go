@@ -13,13 +13,6 @@ import (
 	"linux-file-look/internal/remote"
 )
 
-func noticeSeqOf(a *App) uint64 {
-	if n := a.Notice.Peek(); n != nil {
-		return n.Seq
-	}
-	return 0
-}
-
 func waitNoticeAfter(env *testEnv, after uint64, desc string) *Notice {
 	env.t.Helper()
 	env.pumpUntil(desc, func() bool {

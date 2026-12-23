@@ -505,10 +505,6 @@ func (a *App) acquirePreviewSlot(ctx context.Context, gate *previewGate, epoch u
 	}
 }
 
-func (a *App) runPreviewTask(ctx context.Context, gate *previewGate, epoch uint64, fs remote.FS, entry remote.Entry, kind preview.Kind) (*previewTaskResult, error) {
-	return a.runPreviewTaskWithHelper(ctx, gate, epoch, fs, entry, kind, nil, 0)
-}
-
 func (a *App) runPreviewTaskWithHelper(ctx context.Context, gate *previewGate, epoch uint64, fs remote.FS, entry remote.Entry, kind preview.Kind, helper thumbhelper.Session, helperEpoch uint64) (*previewTaskResult, error) {
 	release, ok := a.acquirePreviewSlot(ctx, gate, epoch)
 	if !ok {

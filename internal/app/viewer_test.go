@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"linux-file-look/internal/preview"
 	"linux-file-look/internal/remote"
 )
 
@@ -612,8 +613,8 @@ func TestOpenPreviewEntriesSkipsNonPreviewableEntries(t *testing.T) {
 		if !ok {
 			t.Fatalf("unexpected fixture entry %+v", entry)
 		}
-		if got := IsPreviewableEntry(entry); got != want {
-			t.Fatalf("IsPreviewableEntry(%s, dir=%v symlink=%v mode=%v) = %v, want %v", entry.Name, entry.IsDir, entry.IsSymlink, entry.Mode, got, want)
+		if got := IsPreviewCandidate(entry) && preview.Classify(entry.Name) != preview.KindOther; got != want {
+			t.Fatalf("preview candidate (%s, dir=%v symlink=%v mode=%v) = %v, want %v", entry.Name, entry.IsDir, entry.IsSymlink, entry.Mode, got, want)
 		}
 	}
 

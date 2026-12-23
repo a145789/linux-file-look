@@ -77,11 +77,6 @@ func tabPathTooltip(t *app.BrowserTab) string {
 	return p
 }
 
-// browserWindowTitle is the native window title derived from the active tab.
-func browserWindowTitle(win *app.BrowserWindow) string {
-	return browserWindowTitleFor(win.ActiveTab())
-}
-
 func browserWindowTitleFor(t *app.BrowserTab) string {
 	if t == nil {
 		return "Linux File Look"

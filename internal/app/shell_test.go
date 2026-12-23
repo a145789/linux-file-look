@@ -91,9 +91,6 @@ func TestOpenShellRegistersSessionsAndDisconnectClosesThem(t *testing.T) {
 	a := env.app
 	env.connectOK()
 
-	type openedCall struct {
-		dir string
-	}
 	var mu sync.Mutex
 	var dirs []string
 	fsys.setShellOpenHook(func(ctx context.Context, dir string) (remote.ShellConn, error) {

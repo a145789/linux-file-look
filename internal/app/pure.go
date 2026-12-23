@@ -4,7 +4,6 @@ import (
 	"errors"
 	"path"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -382,13 +381,6 @@ func SortEntries(entries []remote.Entry, order ui.SortOrder) []remote.Entry {
 	for i, src := range indices {
 		out[i] = entries[src]
 	}
-	return out
-}
-
-func sortedKeys(keys []string) []string {
-	out := make([]string, len(keys))
-	copy(out, keys)
-	sort.Strings(out)
 	return out
 }
 

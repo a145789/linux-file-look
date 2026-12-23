@@ -12,7 +12,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"linux-file-look/internal/preview"
 	"linux-file-look/internal/remote"
 )
 
@@ -24,17 +23,6 @@ func isOrdinaryFile(entry remote.Entry) bool {
 // directory, symlink or special file). It is the only entry kind that can be
 // dragged out to Windows Explorer or uploaded as a file.
 func IsOrdinaryFile(entry remote.Entry) bool { return isOrdinaryFile(entry) }
-
-// IsPreviewableEntry reports whether entry is a regular file whose extension
-// names a potentially previewable type (text candidate, image or video). It
-// excludes known-binary extensions but does not sniff file content. Actual
-// opening uses IsPreviewCandidate and the preview preflight policy.
-func IsPreviewableEntry(entry remote.Entry) bool {
-	if !isOrdinaryFile(entry) {
-		return false
-	}
-	return preview.Classify(entry.Name) != preview.KindOther
-}
 
 // IsPreviewCandidate reports whether entry is an ordinary file that belongs
 // in a multi-selection preview request. Known-binary extensions are included

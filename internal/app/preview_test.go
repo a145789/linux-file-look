@@ -265,7 +265,7 @@ func TestRunPreviewTaskPreparesImageBitmap(t *testing.T) {
 	// The task is CPU-bound preparation, as in Viewer.reload's background goroutine.
 	a := &App{previewRuntime: previewRuntime{previewSlots: make(chan struct{}, previewTaskSlots)}}
 	go func() {
-		result, err := a.runPreviewTask(context.Background(), &previewGate{}, 0, fsys, entry, preview.KindImage)
+		result, err := a.runPreviewTaskWithHelper(context.Background(), &previewGate{}, 0, fsys, entry, preview.KindImage, nil, 0)
 		done <- outcome{result: result, err: err}
 	}()
 
@@ -273,13 +273,13 @@ func TestRunPreviewTaskPreparesImageBitmap(t *testing.T) {
 	select {
 	case got = <-done:
 	case <-time.After(defaultWait):
-		t.Fatal("runPreviewTask did not finish")
+		t.Fatal("runPreviewTaskWithHelper did not finish")
 	}
 	if got.err != nil {
-		t.Fatalf("runPreviewTask: %v", got.err)
+		t.Fatalf("runPreviewTaskWithHelper: %v", got.err)
 	}
 	if got.result == nil || got.result.bitmap == nil {
-		t.Fatalf("runPreviewTask result = %+v, want prepared bitmap", got.result)
+		t.Fatalf("runPreviewTaskWithHelper result = %+v, want prepared bitmap", got.result)
 	}
 	if got.result.imageWidth != 5000 || got.result.imageHeight != 8 {
 		t.Fatalf("original dimensions = %dx%d, want 5000x8", got.result.imageWidth, got.result.imageHeight)
@@ -1139,9 +1139,9 @@ func TestRunPreviewTaskRejectsOversizedImageBeforeOpen(t *testing.T) {
 	fsys := newFakeFS(home)
 	entry := fileEntryWithSize(path, preview.ImageMaxBytes+1, time.Time{})
 	a := &App{previewRuntime: previewRuntime{previewSlots: make(chan struct{}, previewTaskSlots)}}
-	result, err := a.runPreviewTask(context.Background(), &previewGate{}, 0, fsys, entry, preview.KindImage)
+	result, err := a.runPreviewTaskWithHelper(context.Background(), &previewGate{}, 0, fsys, entry, preview.KindImage, nil, 0)
 	if result != nil || !errors.Is(err, preview.ErrImageTooLarge) {
-		t.Fatalf("runPreviewTask oversized image = (%+v, %v), want nil and ErrImageTooLarge", result, err)
+		t.Fatalf("runPreviewTaskWithHelper oversized image = (%+v, %v), want nil and ErrImageTooLarge", result, err)
 	}
 	if got := fsys.openCount(path); got != 0 {
 		t.Fatalf("oversized image fallback opened remote file %d times", got)

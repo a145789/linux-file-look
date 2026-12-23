@@ -214,23 +214,6 @@ var knownBinaryExts = map[string]struct{}{
 	".zst":         {},
 }
 
-// extOf 返回用于分类的小写扩展名。远程路径是 POSIX 路径，因此只把 '/' 当作
-// 目录分隔符；反斜杠是合法 Linux 文件名中的普通字符，不参与切分（例如
-// foo\.exe 的扩展名是 .exe，而不是没有扩展名的隐藏文件）。
-//
-// 路径的最后一段才参与判断；仅有一个前导点的隐藏文件（如 .bashrc）视为没有
-// 扩展名，而 .cover.PNG 仍取 .png。
-func extOf(name string) string {
-	if i := strings.LastIndexByte(name, '/'); i >= 0 {
-		name = name[i+1:]
-	}
-	dot := strings.LastIndexByte(name, '.')
-	if dot <= 0 {
-		return ""
-	}
-	return strings.ToLower(name[dot:])
-}
-
 // maxKnownExtLen bounds all keys in the classification extension maps
 // (currently ".safetensors" at 12 bytes).
 const maxKnownExtLen = 12
@@ -280,11 +263,6 @@ func IsImageExt(name string) bool {
 	return hasExt(name, imageExts)
 }
 
-// IsVideoExt 报告文件名是否以受支持的视频扩展名结尾（不区分大小写）。
-func IsVideoExt(name string) bool {
-	return hasExt(name, videoExts)
-}
-
 // IsAmbiguousVideoExt 报告文件名是否以需要内容嗅探才能区分视频与文本的
 // 扩展名结尾（目前仅 .ts，不区分大小写）。
 func IsAmbiguousVideoExt(name string) bool {
@@ -295,12 +273,6 @@ func IsAmbiguousVideoExt(name string) bool {
 // 仅有一个前导点的隐藏文件名（如 .md）不视为带扩展名。
 func IsMarkdown(name string) bool {
 	return hasExt(name, markdownExts)
-}
-
-// IsKnownBinary 报告文件名是否具有已知的、无需嗅探的二进制扩展名。
-// 受支持的图片和视频扩展名不属于该集合。
-func IsKnownBinary(name string) bool {
-	return hasExt(name, knownBinaryExts)
 }
 
 // Classify 按最后一个扩展名（不区分大小写）给出预览候选类型。已知二进制

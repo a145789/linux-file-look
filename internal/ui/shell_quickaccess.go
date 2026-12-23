@@ -72,40 +72,13 @@ func shellQuickAccessSection(a *app.App, win *app.BrowserWindow, activeTab *mgo.
 	})
 }
 
-// quickAccessMenuTarget resolves the directory a context-menu Quick Access
+// quickAccessMenuTargetWith resolves the directory a context-menu Quick Access
 // command acts on. target is the entry under the pointer for a cell menu, or
 // nil for blank areas and headers. Non-directory entries never offer the
 // command. On a blank area a single selected directory is used; with nothing
 // selected the tab's current directory is used while its listing is ready. A
 // blank area with no target (for example while disconnected) still returns
 // ok so the menu can show a disabled hint.
-func quickAccessMenuTarget(a *app.App, tab *app.BrowserTab, target *remote.Entry) (dir string, show bool) {
-	if target != nil {
-		if target.IsDir && target.Path != "" {
-			return target.Path, true
-		}
-		return "", false
-	}
-	if a.Phase.Peek() != app.PhaseConnected {
-		return "", true
-	}
-	if tab.NavPhase.Peek() != app.NavReady {
-		return "", false
-	}
-	keys := tab.Selected.PeekKeys()
-	var single remote.Entry
-	hasSingle := false
-	if len(keys) == 1 {
-		for _, e := range tab.Entries.Peek() {
-			if e.Path == keys[0] {
-				single, hasSingle = e, true
-				break
-			}
-		}
-	}
-	return quickAccessMenuTargetWith(a, tab, target, keys, single, hasSingle)
-}
-
 func quickAccessMenuTargetWith(a *app.App, tab *app.BrowserTab, target *remote.Entry, keys []string, single remote.Entry, hasSingle bool) (dir string, show bool) {
 	if target != nil {
 		if target.IsDir && target.Path != "" {

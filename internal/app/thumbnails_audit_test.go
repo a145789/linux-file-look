@@ -107,7 +107,6 @@ type auditThumbProvider struct {
 	version   string
 	available bool
 	startFn   func(context.Context, thumbhelper.ConnectConfig) (thumbhelper.Session, error)
-	starts    int
 	configs   []thumbhelper.ConnectConfig
 }
 
@@ -135,7 +134,6 @@ func (p *auditThumbProvider) Available() bool {
 
 func (p *auditThumbProvider) Start(ctx context.Context, cfg thumbhelper.ConnectConfig) (thumbhelper.Session, error) {
 	p.mu.Lock()
-	p.starts++
 	p.configs = append(p.configs, cfg)
 	fn := p.startFn
 	p.mu.Unlock()
@@ -143,12 +141,6 @@ func (p *auditThumbProvider) Start(ctx context.Context, cfg thumbhelper.ConnectC
 		return nil, errors.New("auditThumbProvider: startFn not configured")
 	}
 	return fn(ctx, cfg)
-}
-
-func (p *auditThumbProvider) startCount() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.starts
 }
 
 func (p *auditThumbProvider) configsSnapshot() []thumbhelper.ConnectConfig {

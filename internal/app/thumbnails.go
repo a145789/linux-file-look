@@ -10,7 +10,6 @@ import (
 	_ "image/png"
 	"io"
 	"path"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -253,28 +252,6 @@ func (a *App) clearThumbnailViewsForTab(tab *BrowserTab) {
 	if removed && a.thumbActive {
 		a.reconcileThumbnailJobs()
 	}
-}
-
-func (a *App) wantedThumbnailRows() []*thumbVisibleRow {
-	if !a.thumbActive || a.thumbSession == nil || a.Phase.Peek() != PhaseConnected {
-		return nil
-	}
-	rows := make([]*thumbVisibleRow, 0, len(a.thumbVisible))
-	for _, row := range a.thumbVisible {
-		if row.tab == nil || row.tab.closed || !IsThumbnailEntry(row.entry) {
-			continue
-		}
-		key := thumbnailKey(row.entry)
-		if _, done := a.thumbCache[key]; done {
-			continue
-		}
-		if _, failed := a.thumbFailed[key]; failed {
-			continue
-		}
-		rows = append(rows, row)
-	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].order < rows[j].order })
-	return rows
 }
 
 // reconcileThumbnailJobs cancels jobs that no longer have any visible row

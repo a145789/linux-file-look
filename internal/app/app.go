@@ -179,13 +179,6 @@ type Connector interface {
 	Connect(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (fs remote.FS, closer io.Closer, warning string, err error)
 }
 
-// ConnectorFunc adapts a function to Connector.
-type ConnectorFunc func(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (fs remote.FS, closer io.Closer, warning string, err error)
-
-func (f ConnectorFunc) Connect(ctx context.Context, cfg sftpfs.Config, prompt sftpfs.HostKeyPrompt) (remote.FS, io.Closer, string, error) {
-	return f(ctx, cfg, prompt)
-}
-
 // Options configures an App instance.
 type Options struct {
 	ConfigPath     string
