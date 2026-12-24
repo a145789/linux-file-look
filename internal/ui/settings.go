@@ -23,10 +23,13 @@ type settingsUI struct {
 
 	defaultChoice *mgo.Signal[string]
 	defaultError  *mgo.Signal[string]
-	helperOn      *mgo.Signal[bool]
-	confirming    *mgo.Signal[bool]
-	helperError   *mgo.Signal[string]
-	confirmClear  *mgo.Signal[bool]
+	helperOn       *mgo.Signal[bool]
+	confirming     *mgo.Signal[bool]
+	helperError    *mgo.Signal[string]
+	confirmClear   *mgo.Signal[bool]
+	autoCheckOn    *mgo.Signal[bool]
+	silentUpdateOn *mgo.Signal[bool]
+	prereleasesOn  *mgo.Signal[bool]
 }
 
 type defaultConnectionInfo struct {
@@ -36,15 +39,19 @@ type defaultConnectionInfo struct {
 }
 
 func newSettingsUI(a *app.App) *settingsUI {
+	upd := a.UpdateState.Peek()
 	u := &settingsUI{
-		a:             a,
-		Open:          mgo.NewSignal(false),
-		defaultChoice: mgo.NewSignal(""),
-		defaultError:  mgo.NewSignal(""),
-		helperOn:      mgo.NewSignal(false),
-		confirming:    mgo.NewSignal(false),
-		helperError:   mgo.NewSignal(""),
-		confirmClear:  mgo.NewSignal(false),
+		a:              a,
+		Open:           mgo.NewSignal(false),
+		defaultChoice:  mgo.NewSignal(""),
+		defaultError:   mgo.NewSignal(""),
+		helperOn:       mgo.NewSignal(false),
+		confirming:     mgo.NewSignal(false),
+		helperError:    mgo.NewSignal(""),
+		confirmClear:   mgo.NewSignal(false),
+		autoCheckOn:    mgo.NewSignal(upd.AutoCheck),
+		silentUpdateOn: mgo.NewSignal(upd.SilentUpdate),
+		prereleasesOn:  mgo.NewSignal(upd.Prereleases),
 	}
 	mgo.Watch(u.Open.Get, func(open, prev bool) {
 		if open && !prev {
@@ -54,6 +61,10 @@ func newSettingsUI(a *app.App) *settingsUI {
 			u.confirming.Set(false)
 			u.helperError.Set("")
 			u.confirmClear.Set(false)
+			curUpd := a.UpdateState.Peek()
+			u.autoCheckOn.Set(curUpd.AutoCheck)
+			u.silentUpdateOn.Set(curUpd.SilentUpdate)
+			u.prereleasesOn.Set(curUpd.Prereleases)
 			a.RefreshThumbnailCache()
 		}
 		if !open && prev {
@@ -102,6 +113,39 @@ func newSettingsUI(a *app.App) *settingsUI {
 		u.helperError.Set("")
 		u.confirming.Set(false)
 		a.DisableThumbnails()
+	})
+	mgo.Watch(func() bool { return a.UpdateState.Get().AutoCheck }, func(on, _ bool) {
+		if u.autoCheckOn.Peek() != on {
+			u.autoCheckOn.Set(on)
+		}
+	})
+	mgo.Watch(u.autoCheckOn.Get, func(on, prev bool) {
+		if on == prev || on == a.UpdateState.Peek().AutoCheck {
+			return
+		}
+		a.SetUpdateAutoCheck(on)
+	})
+	mgo.Watch(func() bool { return a.UpdateState.Get().SilentUpdate }, func(on, _ bool) {
+		if u.silentUpdateOn.Peek() != on {
+			u.silentUpdateOn.Set(on)
+		}
+	})
+	mgo.Watch(u.silentUpdateOn.Get, func(on, prev bool) {
+		if on == prev || on == a.UpdateState.Peek().SilentUpdate {
+			return
+		}
+		a.SetUpdateSilent(on)
+	})
+	mgo.Watch(func() bool { return a.UpdateState.Get().Prereleases }, func(on, _ bool) {
+		if u.prereleasesOn.Peek() != on {
+			u.prereleasesOn.Set(on)
+		}
+	})
+	mgo.Watch(u.prereleasesOn.Get, func(on, prev bool) {
+		if on == prev || on == a.UpdateState.Peek().Prereleases {
+			return
+		}
+		a.SetUpdatePrereleases(on)
 	})
 	return u
 }
@@ -186,12 +230,13 @@ func (u *settingsUI) dialog(panel mgo.Element) {
 	}
 
 	mgo.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0), s.Background(s.Palette.Surface)).Children(func() {
-		dialogHeader(icoGear, "设置", "默认连接与图片缩略图 helper", "关闭设置", func() { u.Open.Set(false) })
+		dialogHeader(icoGear, "设置", "默认连接、缩略图 helper 与软件更新", "关闭设置", func() { u.Open.Set(false) })
 
 		mgo.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
 			mgo.Column().Style(s.Width(s.Fill), s.Padding(14, 20, 14, 20), s.Gap(14)).Children(func() {
 				u.defaultSection(defaultOptions, optionName)
 				u.helperSection()
+				u.updateSection()
 			})
 		})
 

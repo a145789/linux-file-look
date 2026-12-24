@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
@@ -46,6 +48,7 @@ jobs:
           ./internal/stream
           ./internal/preview
           ./internal/config
+          ./internal/buildinfo
           -timeout 300s
 
   windows:
@@ -95,3 +98,16 @@ jobs:
 
       - name: Offline unified build (installer skipped)
         run: pwsh -NoProfile -File .\build.ps1 -SkipInstaller
+
+      - name: Upload Windows CI snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-file-look-windows-amd64-snapshot
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            build/windows-amd64/*
+            !build/windows-amd64/*.tar.gz
+            !build/windows-amd64/*.delta
+            !build/windows-amd64/update-*.json
+            !build/windows-amd64/install.ps1

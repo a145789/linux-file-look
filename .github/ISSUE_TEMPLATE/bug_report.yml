@@ -1,0 +1,37 @@
+name: Bug Report
+description: 反馈程序错误、崩溃或异常行为
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      placeholder: 例如 v0.1.0 (abc1234)
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 系统与远端环境
+      placeholder: 例如 Windows 11 x64 / Ubuntu 24.04 x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: 1. ...\n2. ...\n3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为与实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（请务必脱敏，不要包含密码、私钥或主机敏感信息）
+      render: text

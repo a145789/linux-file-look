@@ -9,9 +9,9 @@ Windows x64 原生桌面工具（MyGo 原生 UI，无 WebView），经 SSH/SFTP 
 - 唯一活动连接；多同级浏览窗 / 标签共享连接（无主窗），支持标签重排、拖出独立窗、新窗打开、Quick Access、单文件下载、复制路径、通知 / 横幅。
 - 普通浏览只读；仅 3 处受限远端写 / 执行例外：① 拖入上传（唯一主连接写路径）；② 显式右键交互式 Shell；③ 按连接显式启用的可选缩略图 helper。
 - 双视图（每标签独立，不落盘）：列表（`Table`）与大图标（虚拟化 `GridView`），共享选区 / 排序，切换不重列目录。
-- 设置在左侧栏底部（与“连接/断开”“管理连接…”并列）：默认连接 + 可选 helper。
+- 设置在左侧栏底部（与“连接/断开”“管理连接…”并列）：默认连接 + 可选 helper + 应用更新（签名校验、静默后台更新、预发布开关、异常启动自动回滚）。
 
-**明确不做**：除拖入上传外的远程写（删 / 重命名 / 编辑保存 / 新建）；任意远程命令 / 脚本接口；额外视图档位、自定义缩略图尺寸、视频缩略图、文件夹拼图；搜索、多连接并发、分栏、文件夹 / 批量下载、断点续传；PDF / Office / 压缩包 / 十六进制预览；插件、本机持久缩略图缓存、自动更新、多语言、自定义主题、托盘 / 开机启动 / 系统右键集成、SSH config / agent / ProxyJump / 端口转发 / 键盘交互认证、非 Windows x64。
+**明确不做**：除拖入上传外的远程写（删 / 重命名 / 编辑保存 / 新建）；任意远程命令 / 脚本接口；额外视图档位、自定义缩略图尺寸、视频缩略图、文件夹拼图；搜索、多连接并发、分栏、文件夹 / 批量下载、断点续传；PDF / Office / 压缩包 / 十六进制预览；插件、本机持久缩略图缓存、多语言、自定义主题、托盘 / 开机启动 / 系统右键集成、SSH config / agent / ProxyJump / 端口转发 / 键盘交互认证、非 Windows x64。
 
 ## 工具链与常用命令
 
@@ -34,22 +34,26 @@ pwsh ./helper/build.ps1                # 仅构建 helper 与 manifest
 ```
 
 - `automation_e2e.go` 仅 `-tags e2e` 编译；本地只读夹具 `tools/testsftp`（`127.0.0.1:18022`，见其 `README.md`）。
-- CI（`.github/workflows/ci.yml`）：Ubuntu 跑 Rust + Go `-race`（含 `TestEmbeddedHelperLinux`）；Windows 装 mingw-w64 跑 `-race`、`vet` / `mygo vet`、helper 与 `-SkipInstaller` 构建。本机无 C 编译器 / Linux 时须如实说明未本地跑 `-race` 与 Linux 实机测试。
+- CI（`.github/workflows/ci.yml`）：推送 `main` / PR / 手动触发；Ubuntu 跑 Rust + Go `-race`（含 `TestEmbeddedHelperLinux`）；Windows 装 mingw-w64 跑 `-race`、`vet` / `mygo vet`、helper 与 `-SkipInstaller` 构建并上传 7 天快照产物。
+- Release（`.github/workflows/release.yml`）：推送 `v*.*.*` 标签或手动触发；先跑 Linux `-race`，再在 Windows 校验版本号与 `CHANGELOG.md`、跑 `-race` / `vet` / `mygo vet`、用 `MYGO_UPDATER_PRIVATE_KEY` 签名构建 NSIS 安装包 + 便携 ZIP + `install.ps1` + delta + `update-windows-amd64.json` + `SHA256SUMS`、执行 `verify-release-assets.ps1`，最后创建草稿并**最后上传 `update-windows-amd64.json`** 后发布。
+- 本机无 C 编译器 / Linux 时须如实说明未本地跑 `-race` 与 Linux 实机测试。
 
 ## 代码地图与依赖边界
 
 ```text
-main.go                  入口、MyGo 生命周期、app.log（5 MiB 轮转）、mygoSecrets / sftpConnector
-internal/config/         Config、Normalize/Validate、default_connection_id、quick_access、原子写/损坏备份
+main.go                  入口、MyGo 生命周期、app.log（5 MiB 轮转）、mygoSecrets / sftpConnector / mygoUpdater
+internal/buildinfo/      编译期 Commit/BuildDate 注入与 GitHub 仓库/发行版/变更日志常量
+internal/config/         Config、Normalize/Validate、default_connection_id、quick_access、updates、原子写/损坏备份
 internal/remote/         Entry、只读 FS/Reader、可选 UploadFS/Writer 与 ShellFS/ShellConn、ErrorKind 映射
 internal/remote/sftpfs/  认证、known_hosts、取消隔离 Client/fileReader、keepalive；upload.go、shell.go
 internal/preview/        扩展名分类（含 .ts）、嗅探、ReadText 单缓冲、图片上限/EXIF/DownscaleImage
 internal/stream/         127.0.0.1:0 回环 Range 服务、多 token 撤销；prefetch.go 有界预读
 internal/thumbhelper/    内嵌 Rust 二进制与 SHA-256 清单、协议 v1、信用流控、钉定公钥伴随 SSH 部署/清理
 helper/                  独立 Rust Linux helper：协议、安全打开/源身份校验、解码、私有缓存 cache/
-internal/app/            App 状态机（session/download/thumbnail/drag/upload/shell/window/preview，UI 独占）
+internal/app/            App 状态机（session/download/thumbnail/drag/upload/shell/window/preview/updater，UI 独占）
 internal/ui/             MyGo 视图：主窗/标签(tab_menu.go)、列表/网格(shell_filelist/filegrid.go)、
-                         drag/upload/settings/connectionUI、preview_*、shell_terminal.go、theme/icons
+                         drag/upload/settings(settings_updates.go)/connectionUI、preview_*、shell_terminal.go、theme/icons
+scripts/                 发版控制（release.ps1）、变更日志提取（extract-changelog.ps1）、发行资产校验（verify-release-assets.ps1）
 tools/testsftp/          只读 SFTP 验收夹具
 ```
 

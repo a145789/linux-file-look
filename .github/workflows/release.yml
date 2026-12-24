@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and publish (e.g. v0.1.0)
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  verify-linux:
+    name: Linux helper and Go race verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Rust helper tests (Linux unix paths)
+        working-directory: helper
+        run: cargo test --offline --locked
+
+      - name: Download Go modules
+        run: go mod download
+
+      - name: Go tests with race detector and embedded helper
+        run: >-
+          go test -race -count=1
+          ./internal/thumbhelper
+          ./internal/remote/...
+          ./internal/stream
+          ./internal/preview
+          ./internal/config
+          ./internal/buildinfo
+          -timeout 300s
+
+  release-windows:
+    name: Build, sign and publish Windows release
+    needs: verify-linux
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate release tag, version, changelog and signing key
+        id: meta
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}".Trim()
+          if ($tag -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw "Invalid release tag format: '$tag' (expected vX.Y.Z or vX.Y.Z-prerelease)"
+          }
+          $version = $tag.Substring(1)
+          $isPre = $version.Contains('-')
+          $cfg = Get-Content -Raw -LiteralPath .\mygo.json | ConvertFrom-Json
+          if ([string]$cfg.version -ne $version) {
+            throw "mygo.json version '$($cfg.version)' does not match tag '$tag' (expected '$version')"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:MYGO_UPDATER_PRIVATE_KEY)) {
+            throw "Secret MYGO_UPDATER_PRIVATE_KEY is missing. Configure it in GitHub repository settings before releasing."
+          }
+          pwsh -NoProfile -File .\scripts\extract-changelog.ps1 -Version $version -OutFile .\changelog-section.md
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$($isPre.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: Install pinned Rust toolchain with Linux musl targets
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install MinGW GCC for cgo race tests
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Rust helper tests (Windows)
+        run: pwsh -NoProfile -File .\helper\test.ps1
+
+      - name: Go tests with race detector
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          $env:CGO_ENABLED = "1"
+          $env:CC = "gcc"
+          gcc --version
+          go test -race -count=1 ./... -timeout 360s
+
+      - name: Go vet and MyGo ownership vet
+        run: |
+          go vet ./...
+          go tool mygo vet ./...
+
+      - name: Build signed installer, portable zip and update metadata
+        run: pwsh -NoProfile -File .\build.ps1 -Version "${{ steps.meta.outputs.version }}" -PortableZip
+
+      - name: Verify release artifacts and SHA256SUMS
+        run: pwsh -NoProfile -File .\scripts\verify-release-assets.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Compose GitHub Release notes
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $repo = "${{ github.repository }}"
+          $notes = (Get-Content -Raw -LiteralPath .\changelog-section.md).Trim()
+          $fence = '```'
+          $bt = '`'
+          $body = @(
+            $notes,
+            '',
+            '## 下载与安装（Windows x64）',
+            '',
+            '| 类型 | 文件 | 说明 |',
+            '| --- | --- | --- |',
+            "| 安装版（推荐） | [${bt}linux-file-look-setup-$ver-amd64.exe${bt}](https://github.com/$repo/releases/download/$tag/linux-file-look-setup-$ver-amd64.exe) | Per-user 安装，支持签名自动更新与静默后台更新 |",
+            "| 便携版 | [${bt}linux-file-look-$ver-windows-amd64-portable.zip${bt}](https://github.com/$repo/releases/download/$tag/linux-file-look-$ver-windows-amd64-portable.zip) | 解压即用，无需安装 |",
+            "| 校验清单 | [${bt}SHA256SUMS${bt}](https://github.com/$repo/releases/download/$tag/SHA256SUMS) | 所有发布文件的 SHA-256 校验值 |",
+            '',
+            '### PowerShell 一键安装 / 更新',
+            '',
+            "${fence}powershell",
+            "irm https://github.com/$repo/releases/latest/download/install.ps1 | iex",
+            $fence,
+            '',
+            '> 所有应用内更新包与 delta 均经 Ed25519 签名校验，并在首次启动异常时自动回滚。'
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'release-notes.md'), $body + "`n", [System.Text.UTF8Encoding]::new($false))
+
+      - name: Upload assets and publish GitHub Release
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $repo = "${{ github.repository }}"
+          $isPre = "${{ steps.meta.outputs.prerelease }}" -eq 'true'
+
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -ne 0) {
+            $createArgs = @('release', 'create', $tag, '--repo', $repo, '--draft', '--title', "Linux File Look $tag", '--notes-file', 'release-notes.md')
+            if ($isPre) { $createArgs += '--prerelease' }
+            gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          } else {
+            gh release edit $tag --repo $repo --title "Linux File Look $tag" --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit notes failed" }
+          }
+
+          $winDir = Join-Path $PWD 'build\windows-amd64'
+          $payload = @(
+            (Join-Path $winDir "linux-file-look-setup-$ver-amd64.exe"),
+            (Join-Path $winDir "linux-file-look-$ver-windows-amd64-portable.zip"),
+            (Join-Path $winDir "linux-file-look-$ver-windows-amd64.tar.gz"),
+            (Join-Path $winDir 'install.ps1'),
+            (Join-Path $PWD 'build\SHA256SUMS')
+          )
+          $deltas = @(Get-ChildItem -LiteralPath $winDir -File -Filter '*.delta' -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          $payload += $deltas
+
+          # Upload payload files first, then manifest last so clients never see
+          # an update manifest referencing an asset that has not been uploaded.
+          gh release upload $tag --repo $repo --clobber @payload
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload payload failed" }
+
+          $manifest = Join-Path $winDir 'update-windows-amd64.json'
+          gh release upload $tag --repo $repo --clobber $manifest
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload manifest failed" }
+
+          $publishArgs = @('release', 'edit', $tag, '--repo', $repo, '--draft=false')
+          if ($isPre) {
+            $publishArgs += '--prerelease'
+          } else {
+            $publishArgs += '--latest'
+          }
+          gh @publishArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed" }

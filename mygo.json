@@ -1,6 +1,16 @@
 {
   "name": "Linux File Look",
+  "slug": "linux-file-look",
   "identifier": "dev.linuxfilelook.app",
   "version": "0.1.0",
-  "out": "build"
+  "publisher": "a145789",
+  "license": "MIT",
+  "copyright": "Copyright (c) 2026 a145789",
+  "out": "build",
+  "updates": {
+    "publicKey": "25mUjWq90bMLxWTA0T02ClIlAMo5c+uB4E/P20zh8fE=",
+    "github": "a145789/linux-file-look",
+    "changelog": "CHANGELOG.md",
+    "deltas": 3
+  }
 }

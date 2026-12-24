@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Releases & 下载
+    url: https://github.com/a145789/linux-file-look/releases
+    about: 下载最新版本安装器、便携版 ZIP 与查看更新说明
+  - name: 安全漏洞私下报告
+    url: https://github.com/a145789/linux-file-look/security/advisories/new
+    about: 安全相关问题请勿公开提交 Issue

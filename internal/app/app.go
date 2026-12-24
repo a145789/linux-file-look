@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/richtext"
 
+	"linux-file-look/internal/buildinfo"
 	"linux-file-look/internal/config"
 	"linux-file-look/internal/remote"
 	"linux-file-look/internal/remote/sftpfs"
@@ -193,6 +194,15 @@ type Options struct {
 	Thumbnails thumbhelper.Provider
 	// ThumbnailSettings overrides the optional config.json budget in tests.
 	ThumbnailSettings thumbhelper.Settings
+	// Updater optionally enables signed/silent self-updates. Nil disables
+	// update checks (used by unit tests and builds without an updater).
+	Updater UpdateClient
+	// BuildInfo supplies compile-time version/commit metadata and repo links.
+	BuildInfo buildinfo.Metadata
+	// UpdateInitialDelay and UpdateCheckInterval tune background checks.
+	// Zero values use safe production defaults (8 s and 6 h).
+	UpdateInitialDelay  time.Duration
+	UpdateCheckInterval time.Duration
 }
 
 type sessionCreds struct {
@@ -304,6 +314,7 @@ type App struct {
 	shellRuntime
 	windowRuntime
 	previewRuntime
+	updateRuntime
 
 	logger         *log.Logger
 	cfgPath        string
@@ -349,6 +360,7 @@ type App struct {
 	Notice            *ui.Signal[*Notice]
 	ThumbnailState    *ui.Signal[ThumbnailStatus]
 	ThumbnailRevision *ui.Signal[uint64]
+	UpdateState       *ui.Signal[UpdateStatus]
 	PendingHostKey    *ui.Signal[*HostKeyRequest]
 	CanBack           *ui.Signal[bool]
 	CanForward        *ui.Signal[bool]
@@ -429,6 +441,7 @@ func New(opts Options) (*App, error) {
 		Notice:              ui.NewSignal[*Notice](nil),
 		ThumbnailState:      ui.NewSignal(ThumbnailStatus{}),
 		ThumbnailRevision:   ui.NewSignal(uint64(0)),
+		UpdateState:         ui.NewSignal(UpdateStatus{}),
 		PendingHostKey:      ui.NewSignal[*HostKeyRequest](nil),
 		RetryAvailable:      ui.NewSignal(false),
 		Dropped:             ui.NewSignal(false),
@@ -469,6 +482,7 @@ func New(opts Options) (*App, error) {
 		return func() { t.Stop() }
 	}
 	a.rootCtx, a.rootCancel = context.WithCancel(context.Background())
+	a.initUpdater(opts)
 	if warning != "" {
 		a.Notify(NoticeWarning, warning, "")
 	}
@@ -696,6 +710,7 @@ func (a *App) Shutdown() {
 	a.shutdownOnce.Do(func() {
 		a.closed = true
 		a.gen++
+		a.stopUpdater()
 		a.teardownSession(true)
 		done := make(chan struct{})
 		go func() {

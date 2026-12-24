@@ -1,5 +1,8 @@
 /build/
+/dist/
 /.mygo/
 /.gocache/
 /.gotmp/
 mygo_windows_*.syso
+mygo-update.key
+*.key

@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # Go/MyGo and Rust offline-vendored dependencies are intentionally pinned
+  # (see AGENTS.md). Only keep GitHub Actions versions updated automatically.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "ci"
+      - "dependencies"

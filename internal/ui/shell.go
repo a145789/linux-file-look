@@ -43,8 +43,11 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 		mgr.attachDispatcher(win.ID, c.Post, c.After)
 		if replayStartup {
 			// Run after the window's dispatcher is installed and the initial
-			// view is built. App performs this at most once per process.
-			c.Post(func() { _ = a.AutoConnectDefault() })
+			// view is built. App performs each action at most once per process.
+			c.Post(func() {
+				_ = a.AutoConnectDefault()
+				a.StartAutoUpdateCheck()
+			})
 		}
 		native := mygo.CurrentWindow()
 		if native != nil {

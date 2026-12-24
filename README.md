@@ -1,5 +1,9 @@
 # Linux File Look
 
+[![CI](https://github.com/a145789/linux-file-look/actions/workflows/ci.yml/badge.svg)](https://github.com/a145789/linux-file-look/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/a145789/linux-file-look?sort=semver)](https://github.com/a145789/linux-file-look/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 一个轻量的 Windows 64 位桌面工具，用来**像逛本地文件夹一样查看 Linux 服务器上的文件**。
 
 默认只读：普通浏览、预览和下载不会修改服务器上的文件，也不会自动执行命令。只有在以下三种主动操作时才会执行额外行为：**把本地文件/文件夹拖进窗口上传**、**在设置里主动开启图片缩略图**、**在文件夹上右键打开远程 Shell**。
@@ -18,10 +22,26 @@
 - 右键目录或空白处打开交互式远程 Shell。
 - 左侧栏「快速访问」固定常用目录（按服务器分开保存），左下角「设置」支持默认自动连接与可选图片缩略图。
 
-## 安装与快速开始
+## 下载、安装与自动更新
 
-- **安装版**：双击 `linux-file-look-setup-0.1.0-amd64.exe`，按提示完成安装。
-- **绿色版**：直接双击 `Linux File Look.exe` 运行，无需安装其他环境。
+前往 [GitHub Releases](https://github.com/a145789/linux-file-look/releases/latest) 获取最新版本（查看完整 [变更日志](CHANGELOG.md)）：
+
+- **安装版（推荐）**：下载 `linux-file-look-setup-<version>-amd64.exe` 双击安装，支持完整签名自动更新与静默后台更新。
+- **PowerShell 一键安装**：
+  ```powershell
+  irm https://github.com/a145789/linux-file-look/releases/latest/download/install.ps1 | iex
+  ```
+- **便携版**：下载 `linux-file-look-<version>-windows-amd64-portable.zip`，解压后直接双击 `Linux File Look.exe` 运行，无需安装其他环境。
+- **完整性校验**：每个发行版均提供 `SHA256SUMS`，可用以下命令核对：
+  ```powershell
+  Get-FileHash -Algorithm SHA256 .\linux-file-look-setup-<version>-amd64.exe
+  ```
+
+### 自动更新与静默更新
+
+- 安装版默认开启**自动检查更新**与**后台静默更新**：应用启动后及运行期间会自动检查 GitHub Releases 上的 Ed25519 签名更新（支持增量 delta 包），并在后台静默下载安装，下次启动自动生效，也可在左下角「设置 → 应用更新」中点击「立即重启」。
+- 如需关闭自动检查或静默安装，或订阅 beta/rc 预发布版本，可在「设置 → 应用更新」中随时切换。
+- 若新版本首次启动异常，软件会自动回滚到上一版本并跳过该异常版本。
 
 ### 三步上手
 
@@ -85,4 +105,4 @@
 - **双击文件只弹提示 / 大文件截断 / 视频黑屏**：不支持预览的格式或超限文件请下载到本地打开；视频黑屏或只有声音通常是缺少系统解码器，建议下载后用 VLC 等播放器观看。
 - **开启缩略图后没显示**：确认已在左下角「设置」中点「同意并启用」；账号为 `root`、服务器不允许执行程序、家目录不可写，或图片损坏 / 超限时都会退回原图标，不影响浏览。
 - **重启后没有自动连接**：确认在「设置」中选了默认连接，且该连接勾选了「记住密码/口令」；首次连接仍需确认主机指纹。
-- **密码安全与隐私**：记住的密码仅保存在 Windows 凭据管理器中。软件只连接你填写的服务器，没有账号系统、广告或自动更新，也不会向其他地方发送数据。
+- **密码安全与隐私**：记住的密码仅保存在 Windows 凭据管理器中。除你主动连接的目标服务器外，软件仅在启用自动更新时访问 GitHub Releases 检查签名更新（可在「设置 → 应用更新」中关闭）；没有账号系统、广告或遥测上报。

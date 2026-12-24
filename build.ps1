@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$SkipInstaller,
+    [string]$Version,
+    [switch]$PortableZip,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$MyGoArgs
 )
@@ -157,6 +159,11 @@ try {
         Write-Host '==> [2/2] Building Windows app, executable and MyGo installer'
     }
     $goArgs = @('tool', 'mygo', 'build')
+    if ($Version) {
+        $cleanVersion = $Version.Trim().TrimStart('v')
+        $goArgs += '-version'
+        $goArgs += $cleanVersion
+    }
     if ($SkipInstaller) {
         $goArgs += '-skip-installer'
     }
@@ -164,6 +171,27 @@ try {
         $goArgs += $MyGoArgs
     }
     $goArgs += '.'
+
+    # Inject build commit and UTC timestamp into internal/buildinfo while
+    # preserving any caller-supplied MYGO_LDFLAGS.
+    $commit = ''
+    try {
+        $gitOut = (& git -C $root rev-parse --short=7 HEAD 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $gitOut -match '^[0-9a-f]+$') {
+            $commit = $gitOut
+        }
+    } catch {}
+    $buildDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $extraLd = "-X linux-file-look/internal/buildinfo.BuildDate=$buildDate"
+    if ($commit) {
+        $extraLd = "-X linux-file-look/internal/buildinfo.Commit=$commit " + $extraLd
+    }
+    if ($env:MYGO_LDFLAGS) {
+        $env:MYGO_LDFLAGS = "$env:MYGO_LDFLAGS $extraLd"
+    } else {
+        $env:MYGO_LDFLAGS = $extraLd
+    }
+
     Push-Location $root
     try {
         & go @goArgs
@@ -175,12 +203,60 @@ try {
     }
 
     $outDir = Join-Path $root 'build\windows-amd64'
+    $buildRoot = Join-Path $root 'build'
     $exe = Join-Path $outDir 'Linux File Look.exe'
     $installers = @()
     if (-not $SkipInstaller -and (Test-Path -LiteralPath $outDir)) {
         $installers = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*-setup-*.exe' -ErrorAction SilentlyContinue | ForEach-Object FullName)
     }
-    Reset-BuildOutputIntegrity -Paths (@($exe) + $installers)
+
+    $portableZipPath = ''
+    if ($PortableZip -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        $cfgJson = Get-Content -Raw -LiteralPath (Join-Path $root 'mygo.json') | ConvertFrom-Json
+        $pkgSlug = if ($cfgJson.slug) { [string]$cfgJson.slug } else { 'linux-file-look' }
+        $pkgVersion = if ($Version) { $Version.Trim().TrimStart('v') } else { [string]$cfgJson.version }
+        $zipName = "$pkgSlug-$pkgVersion-windows-amd64-portable.zip"
+        $portableZipPath = Join-Path $outDir $zipName
+        if (Test-Path -LiteralPath $portableZipPath) {
+            Remove-Item -LiteralPath $portableZipPath -Force
+        }
+        $portableItems = @(Get-ChildItem -LiteralPath $outDir -Force | Where-Object {
+            if ($_.PSIsContainer) { return $true }
+            $n = $_.Name
+            if ($n -like '*-setup-*.exe') { return $false }
+            if ($n -like '*.tar.gz') { return $false }
+            if ($n -like '*.delta') { return $false }
+            if ($n -like 'update-*.json') { return $false }
+            if ($n -like '*-portable.zip') { return $false }
+            if ($n -eq 'install.ps1' -or $n -eq 'SHA256SUMS' -or $n -eq '.mygo-files') { return $false }
+            return $true
+        })
+        $zipStage = Join-Path $workspaceTmp ('portable-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
+        try {
+            foreach ($item in $portableItems) {
+                Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $zipStage $item.Name) -Recurse -Force
+            }
+            Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath $portableZipPath -CompressionLevel Optimal -Force
+        } finally {
+            if (Test-Path -LiteralPath $zipStage) {
+                Remove-Item -LiteralPath $zipStage -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        # Append portable zip checksum into build\SHA256SUMS if mygo build generated one.
+        $sumsPath = Join-Path $buildRoot 'SHA256SUMS'
+        if (Test-Path -LiteralPath $sumsPath -PathType Leaf) {
+            $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $portableZipPath).Hash.ToLowerInvariant()
+            $existing = @(Get-Content -LiteralPath $sumsPath | Where-Object { $_ -and ($_ -notmatch ('\s' + [regex]::Escape($zipName) + '$')) })
+            $existing += "$zipHash  $zipName"
+            $sorted = $existing | Sort-Object { ($_ -split '\s+', 2)[1] }
+            [System.IO.File]::WriteAllText($sumsPath, (($sorted -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+        }
+    }
+
+    $integrityTargets = @($exe) + $installers
+    if ($portableZipPath) { $integrityTargets += $portableZipPath }
+    Reset-BuildOutputIntegrity -Paths $integrityTargets
 
     Write-Host ''
     Write-Host "Build complete: $outDir"
@@ -191,6 +267,9 @@ try {
         foreach ($installer in $installers) {
             Write-Host "Installer:  $installer"
         }
+    }
+    if ($portableZipPath -and (Test-Path -LiteralPath $portableZipPath)) {
+        Write-Host "Portable:   $portableZipPath"
     }
 } finally {
     Restore-VendoredLineEndings

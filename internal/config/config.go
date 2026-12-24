@@ -54,6 +54,34 @@ type Config struct {
 	// Thumbnail optionally overrides the automatic list-thumbnail budget.
 	// It is nil by default; the application uses built-in safe defaults.
 	Thumbnail *ThumbnailConfig `json:"thumbnail,omitempty"`
+	// Updates stores non-sensitive software update preferences. Nil keeps
+	// the built-in defaults (auto-check on, silent background install on,
+	// prereleases off) without altering legacy config files.
+	Updates *UpdateConfig `json:"updates,omitempty"`
+}
+
+// UpdateConfig controls automatic and silent application updates.
+type UpdateConfig struct {
+	AutoCheck    *bool `json:"auto_check,omitempty"`
+	SilentUpdate *bool `json:"silent_update,omitempty"`
+	Prereleases  bool  `json:"prereleases,omitempty"`
+}
+
+// EffectiveUpdateConfig resolves u against the built-in defaults:
+// autoCheck=true, silentUpdate=true, prereleases=false.
+func EffectiveUpdateConfig(u *UpdateConfig) (autoCheck, silentUpdate, prereleases bool) {
+	autoCheck = true
+	silentUpdate = true
+	if u == nil {
+		return autoCheck, silentUpdate, false
+	}
+	if u.AutoCheck != nil {
+		autoCheck = *u.AutoCheck
+	}
+	if u.SilentUpdate != nil {
+		silentUpdate = *u.SilentUpdate
+	}
+	return autoCheck, silentUpdate, u.Prereleases
 }
 
 // ThumbnailConfig is the optional non-sensitive automatic thumbnail budget.
@@ -136,6 +164,18 @@ func Normalize(cfg Config) Config {
 	if cfg.Thumbnail != nil {
 		thumb := *cfg.Thumbnail
 		cfg.Thumbnail = &thumb
+	}
+	if cfg.Updates != nil {
+		upd := *cfg.Updates
+		if upd.AutoCheck != nil {
+			v := *upd.AutoCheck
+			upd.AutoCheck = &v
+		}
+		if upd.SilentUpdate != nil {
+			v := *upd.SilentUpdate
+			upd.SilentUpdate = &v
+		}
+		cfg.Updates = &upd
 	}
 	return cfg
 }

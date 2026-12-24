@@ -13,6 +13,7 @@ import (
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
+	"linux-file-look/internal/buildinfo"
 	"linux-file-look/internal/remote"
 	"linux-file-look/internal/remote/sftpfs"
 	"linux-file-look/internal/thumbhelper"
@@ -52,6 +53,32 @@ func (sftpConnector) Connect(ctx context.Context, cfg sftpfs.Config, prompt sftp
 	}
 	return client, client, client.HostKeyWarning(), nil
 }
+
+// mygoUpdater adapts mygo.Updater to the narrow app.UpdateClient boundary.
+type mygoUpdater struct{}
+
+func (mygoUpdater) Enabled() bool { return mygo.Updater.Enabled() }
+
+func (mygoUpdater) CurrentVersion() string { return mygo.App.Version() }
+
+func (mygoUpdater) SetPrereleases(on bool) { mygo.Updater.SetPrereleases(on) }
+
+func (mygoUpdater) RolledBack() string { return mygo.Updater.RolledBack() }
+
+func (mygoUpdater) Check(ctx context.Context) (*app.UpdateRelease, error) {
+	up, err := mygo.Updater.Check(ctx)
+	if err != nil || up == nil {
+		return nil, err
+	}
+	return &app.UpdateRelease{
+		Version: up.Version,
+		Notes:   up.Notes,
+		Date:    up.Date,
+		Install: up.Install,
+	}, nil
+}
+
+func (mygoUpdater) Relaunch() { mygo.App.Relaunch() }
 
 const (
 	// appLogMaxBytes bounds app.log. A write that would exceed it rotates the
@@ -112,6 +139,8 @@ func start() {
 		Connector:      sftpConnector{},
 		Logger:         logger,
 		Thumbnails:     thumbhelper.NewProvider(),
+		Updater:        mygoUpdater{},
+		BuildInfo:      buildinfo.Resolve(mygo.App.Version()),
 	})
 	if err != nil {
 		logger.Printf("initialize app: %v", err)

@@ -112,8 +112,39 @@ func shellSidebar(a *app.App, win *app.BrowserWindow, activeTab *mgo.Memo[*app.B
 				s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.SingleLine(true),
 			)
 		})
-		navRowButton(icoGear, "设置", "默认连接与图片缩略图 helper 设置", nil,
-			func() { settingsUI.Open.Set(true) })
+		mgo.Button("").Label("设置").
+			Tooltip(func() string {
+				switch a.UpdateState.Get().Phase {
+				case app.UpdateAvailable:
+					return "发现新版本，点击打开设置查看更新"
+				case app.UpdateReady:
+					return "更新已就绪，点击打开设置重启应用"
+				default:
+					return "默认连接、缩略图 helper 与软件更新设置"
+				}
+			}).
+			OnClick(func() { settingsUI.Open.Set(true) }).
+			Style(styleNavRow).Children(func() {
+			mgo.Icon(icoGear).Style(s.FontSize(17), s.NoShrink(true))
+			mgo.Text("设置").Style(
+				s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.SingleLine(true),
+			)
+			mgo.Show(func() bool {
+				ph := a.UpdateState.Get().Phase
+				return ph == app.UpdateAvailable || ph == app.UpdateReady
+			}, func() {
+				dotColor := func() s.Color {
+					if a.UpdateState.Get().Phase == app.UpdateReady {
+						return s.Palette.Success
+					}
+					return s.Palette.Accent
+				}
+				mgo.Box().Style(
+					s.Width(7), s.Height(7), s.Radius(4), s.NoShrink(true),
+					s.Background(dotColor),
+				).AccessHidden(true)
+			})
+		})
 	})
 }
 
