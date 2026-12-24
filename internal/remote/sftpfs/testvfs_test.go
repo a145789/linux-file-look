@@ -114,8 +114,9 @@ func (v *memVFS) addRawEntry(dir, name string, mode fs.FileMode) {
 	v.mu.Lock()
 	dir = cleanVPath(dir)
 	v.extraEntries[dir] = append(v.extraEntries[dir], vfsFileInfo{
-		name: name,
-		node: &vnode{mode: mode, modTime: time.Unix(1700000000, 0).UTC()},
+		name:    name,
+		mode:    mode,
+		modTime: time.Unix(1700000000, 0).UTC(),
 	})
 	v.mu.Unlock()
 }
@@ -255,24 +256,35 @@ func (v *memVFS) eval(p string, followFinal bool) (string, *vnode, error) {
 }
 
 type vfsFileInfo struct {
-	name string
-	node *vnode
+	name    string
+	size    int64
+	mode    fs.FileMode
+	modTime time.Time
 }
 
-func (fi vfsFileInfo) Name() string { return fi.name }
-func (fi vfsFileInfo) Size() int64 {
+func snapshotVFSFileInfo(name string, node *vnode) vfsFileInfo {
+	var size int64
 	switch {
-	case fi.node.mode&fs.ModeDir != 0:
-		return 0
-	case fi.node.mode&fs.ModeSymlink != 0:
-		return int64(len(fi.node.target))
+	case node.mode&fs.ModeDir != 0:
+		size = 0
+	case node.mode&fs.ModeSymlink != 0:
+		size = int64(len(node.target))
 	default:
-		return int64(len(fi.node.data))
+		size = int64(len(node.data))
+	}
+	return vfsFileInfo{
+		name:    name,
+		size:    size,
+		mode:    node.mode,
+		modTime: node.modTime,
 	}
 }
-func (fi vfsFileInfo) Mode() fs.FileMode  { return fi.node.mode }
-func (fi vfsFileInfo) ModTime() time.Time { return fi.node.modTime }
-func (fi vfsFileInfo) IsDir() bool        { return fi.node.mode.IsDir() }
+
+func (fi vfsFileInfo) Name() string       { return fi.name }
+func (fi vfsFileInfo) Size() int64        { return fi.size }
+func (fi vfsFileInfo) Mode() fs.FileMode  { return fi.mode }
+func (fi vfsFileInfo) ModTime() time.Time { return fi.modTime }
+func (fi vfsFileInfo) IsDir() bool        { return fi.mode.IsDir() }
 func (fi vfsFileInfo) Sys() any           { return nil }
 
 type vfsListerAt []os.FileInfo
@@ -673,17 +685,17 @@ func (v *memVFS) list(r *sftp.Request) (sftp.ListerAt, error) {
 		return nil, syscall.ENOTDIR
 	}
 	// Deliberately include "." and "..": the client must filter them.
-	infos := []os.FileInfo{
-		vfsFileInfo{name: ".", node: &vnode{mode: fs.ModeDir | 0o555, modTime: node.modTime}},
-		vfsFileInfo{name: "..", node: &vnode{mode: fs.ModeDir | 0o555, modTime: node.modTime}},
-	}
 	v.mu.Lock()
+	infos := []os.FileInfo{
+		vfsFileInfo{name: ".", mode: fs.ModeDir | 0o555, modTime: node.modTime},
+		vfsFileInfo{name: "..", mode: fs.ModeDir | 0o555, modTime: node.modTime},
+	}
 	for p, child := range v.nodes {
 		if p == resolved {
 			continue
 		}
 		if path.Dir(p) == resolved {
-			infos = append(infos, vfsFileInfo{name: path.Base(p), node: child})
+			infos = append(infos, snapshotVFSFileInfo(path.Base(p), child))
 		}
 	}
 	infos = append(infos, v.extraEntries[resolved]...)
@@ -714,7 +726,10 @@ func (v *memVFS) stat(r *sftp.Request, follow bool) (sftp.ListerAt, error) {
 	if resolved == "/" {
 		name = "/"
 	}
-	return vfsListerAt{vfsFileInfo{name: name, node: node}}, nil
+	v.mu.Lock()
+	info := snapshotVFSFileInfo(name, node)
+	v.mu.Unlock()
+	return vfsListerAt{info}, nil
 }
 
 // Lstat implements sftp.LstatFileLister (lstat semantics for final symlink).
