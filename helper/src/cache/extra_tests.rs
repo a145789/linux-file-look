@@ -107,8 +107,11 @@ fn zero_ttl_disables_persistent_cache_without_touching_entries() {
 #[test]
 fn startup_reconcile_indexes_more_than_eight_thousand_entries() {
     let temp = tempdir().unwrap();
+    // Initialize the cache hierarchy first so Unix directory modes are strictly 0700.
+    let (init_cache, _) = manual_cache(temp.path(), 128 * 1024 * 1024, 10_000, 1000);
+    assert!(init_cache.stats().enabled && init_cache.stats().safe);
+    drop(init_cache);
     let entries = entries_dir(temp.path());
-    std::fs::create_dir_all(&entries).unwrap();
     let count = 8200u64;
     let mut expected_used = 0u64;
     for seed in 0..count {
@@ -123,7 +126,13 @@ fn startup_reconcile_indexes_more_than_eight_thousand_entries() {
             &data,
         );
         expected_used += raw.len() as u64;
-        std::fs::write(entries.join(key_to_name(&key_for(seed))), raw).unwrap();
+        let path = entries.join(key_to_name(&key_for(seed)));
+        std::fs::write(&path, raw).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
     let (cache, _) = manual_cache(temp.path(), 128 * 1024 * 1024, 10_000, 1000);
     let stats = cache.stats();
