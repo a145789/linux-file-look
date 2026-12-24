@@ -566,6 +566,14 @@ func TestShellStatusBarUploadAndCancel(t *testing.T) {
 		t.Fatalf("FileData: %v", err)
 	}
 	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
 	fs.mu.Lock()
 	fs.uploadWriteHook = func(ctx context.Context, p string, b []byte) (int, error) {
 		select {
@@ -573,6 +581,7 @@ func TestShellStatusBarUploadAndCancel(t *testing.T) {
 		default:
 		}
 		<-ctx.Done()
+		<-release
 		return 0, remote.Wrap(remote.KindCanceled, "write", ctx.Err())
 	}
 	fs.mu.Unlock()
@@ -602,6 +611,7 @@ func TestShellStatusBarUploadAndCancel(t *testing.T) {
 	if info := shellTestButton(t, tt, "取消中…"); !info.Disabled {
 		t.Errorf("取消中… must be disabled")
 	}
+	close(release)
 	h.waitFor("canceled upload finished", func() bool {
 		tt.Frame()
 		return h.a.Upload.Peek() == nil

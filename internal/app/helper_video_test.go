@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,11 +14,11 @@ type stubVideoSession struct {
 	*stubStreamSession
 	probeRes   thumbhelper.VideoProbeResult
 	probeErr   error
-	probeCalls int
+	probeCalls atomic.Int32
 }
 
 func (s *stubVideoSession) VideoProbe(ctx context.Context, req thumbhelper.VideoProbeRequest) (thumbhelper.VideoProbeResult, error) {
-	s.probeCalls++
+	s.probeCalls.Add(1)
 	if s.probeErr != nil {
 		return thumbhelper.VideoProbeResult{}, s.probeErr
 	}
@@ -93,7 +94,7 @@ func TestViewerVideoProbePublishesHintAndPrefetchesMoov(t *testing.T) {
 	}
 	defer viewer.Close()
 	env.pumpUntil("video probe hint published and moov warmed", func() bool {
-		if sess.probeCalls != 1 || viewer.VideoHint.Peek() == "" {
+		if sess.probeCalls.Load() != 1 || viewer.VideoHint.Peek() == "" {
 			return false
 		}
 		key := videoWarmupKeyFor(entry)
