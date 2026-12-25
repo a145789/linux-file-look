@@ -471,11 +471,21 @@ func (t *BrowserTab) close() {
 		return
 	}
 	t.closed = true
+	large := len(t.allEntries) >= 1000
 	t.cancelWork()
 	t.allEntries = nil
 	t.back = nil
 	t.forward = nil
 	t.lastSelection = nil
+	if t.app != nil && !t.app.closed {
+		if t.Entries != nil {
+			t.Entries.Set(nil)
+		}
+		clearSelectionRelease(t.Selected)
+		if large {
+			t.app.scheduleMemoryTrim()
+		}
+	}
 }
 
 // Closed reports whether the tab has been closed (or is nil).

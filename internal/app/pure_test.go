@@ -608,3 +608,38 @@ func sortedKeys(keys []string) []string {
 	sort.Strings(out)
 	return out
 }
+
+func TestFormatModifiedMatchesTimeFormat(t *testing.T) {
+	if got := FormatModified(time.Time{}); got != "—" {
+		t.Fatalf("FormatModified(zero) = %q, want —", got)
+	}
+	samples := []time.Time{
+		time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC),
+		time.Date(1999, 7, 10, 0, 0, 0, 0, time.Local),
+		time.Date(500, 3, 9, 8, 7, 0, 0, time.UTC),
+		time.Date(10000, 1, 1, 12, 30, 0, 0, time.UTC),
+	}
+	for _, ts := range samples {
+		want := ts.Local().Format("2006-01-02 15:04")
+		if got := FormatModified(ts); got != want {
+			t.Fatalf("FormatModified(%v) = %q, want %q", ts, got, want)
+		}
+	}
+}
+
+func TestEntryTypeLabelMatchesToUpper(t *testing.T) {
+	names := []string{
+		"a.txt", "a.TXT", "a.log", "a.md", "a.json", "a.yaml", "a.yml", "a.toml",
+		"a.go", "a.py", "a.rs", "a.png", "a.jpg", "a.jpeg", "a.mp4", "a.tar.gz",
+		"a.service", "a.customext", "a.éxt", "a.verylongextensionname12345",
+	}
+	for _, name := range names {
+		e := remote.Entry{Name: name}
+		ext := entryTypeExt(name)
+		want := strings.ToUpper(ext)
+		if got := EntryTypeLabel(e); got != want {
+			t.Fatalf("EntryTypeLabel(%q) = %q, want %q", name, got, want)
+		}
+	}
+}

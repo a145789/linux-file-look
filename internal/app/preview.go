@@ -240,14 +240,24 @@ func (v *Viewer) Close() {
 		a.stream.Revoke(v.token)
 		v.token = ""
 	}
-	if v.VideoHint != nil {
-		v.VideoHint.Set("")
+	if !a.closed {
+		if v.VideoHint != nil {
+			v.VideoHint.Set("")
+		}
+		if v.Preview != nil {
+			if cur := v.Preview.Peek(); cur != nil && (cur.Image != nil || cur.MarkdownText != nil || cur.Text != "") {
+				v.Preview.Set(idlePreview())
+			}
+		}
 	}
 	delete(a.viewers, v.ID)
 	if a.viewerByPath[v.entry.Path] == v {
 		delete(a.viewerByPath, v.entry.Path)
 	}
 	a.logf("viewer closed id=%s path=%q", v.ID, v.entry.Path)
+	if !a.closed {
+		a.scheduleMemoryTrim()
+	}
 	if hook := a.viewerClosed; hook != nil {
 		hook(v)
 	}
@@ -520,6 +530,9 @@ func (a *App) runPreviewTaskWithHelper(ctx context.Context, gate *previewGate, e
 	}
 	if kind == preview.KindImage && helper != nil {
 		if res, fallback, fatal, err := previewImageViaHelper(ctx, helper, entry, helperEpoch); !fallback {
+			if err == nil && res != nil && (entry.Size >= 4<<20 || int64(res.imageWidth)*int64(res.imageHeight) >= 4_000_000) {
+				a.scheduleMemoryTrim()
+			}
 			return res, err
 		} else {
 			// Fall through to the existing pure-SFTP path. The fatal helper
@@ -605,7 +618,7 @@ func (a *App) runImageSftpOpened(ctx context.Context, reader remote.Reader, entr
 	// Release the remote handle before CPU-bound decode/downscale work.
 	readerClosed = true
 	_ = reader.Close()
-	decoded, err := preview.DecodeImage(buf)
+	decoded, err := preview.DecodeImageForDisplay(buf, preview.ImageDisplayMaxSide)
 	buf = nil
 	if err != nil {
 		return nil, err
@@ -613,17 +626,17 @@ func (a *App) runImageSftpOpened(ctx context.Context, reader remote.Reader, entr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	imgW, imgH := decoded.Width, decoded.Height
-	// Downscale and bitmap conversion are CPU-bound; doing both here keeps
-	// them off the UI thread. finish only publishes the prepared bitmap.
-	display := preview.DownscaleImage(decoded.Image, preview.ImageDisplayMaxSide)
+	imgW, imgH, display := decoded.Width, decoded.Height, decoded.Image
 	decoded = nil
+	// Bitmap conversion is CPU-bound; doing it here keeps it off the UI
+	// thread. finish only publishes the prepared bitmap.
+	bitmap := ui.NewBitmap(display)
+	display = nil
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	bitmap := ui.NewBitmap(display)
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if entry.Size >= 4<<20 || int64(imgW)*int64(imgH) >= 4_000_000 {
+		a.scheduleMemoryTrim()
 	}
 	return &previewTaskResult{
 		bitmap:      bitmap,

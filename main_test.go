@@ -302,3 +302,36 @@ func TestNewAppLoggerDegradesGracefully(t *testing.T) {
 		}
 	})
 }
+
+func TestAsyncLogWriterFlushesOnCloseAndRejectsAfterClose(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.log")
+	base, err := openAppLog(path, 64<<10)
+	if err != nil {
+		t.Fatalf("openAppLog: %v", err)
+	}
+	aw := newAsyncLogWriter(base)
+	for i := 0; i < 100; i++ {
+		line := fmt.Sprintf("async-line-%03d\n", i)
+		n, werr := aw.Write([]byte(line))
+		if werr != nil || n != len(line) {
+			t.Fatalf("Write %d = (%d, %v), want (%d, nil)", i, n, werr, len(line))
+		}
+	}
+	if err := aw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := aw.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := aw.Write([]byte("late\n")); !errors.Is(err, errAppLogClosed) {
+		t.Fatalf("Write after Close = %v, want errAppLogClosed", err)
+	}
+	data := string(mustReadFileForTest(t, path))
+	for i := 0; i < 100; i++ {
+		want := fmt.Sprintf("async-line-%03d\n", i)
+		if !strings.Contains(data, want) {
+			t.Fatalf("flushed log missing %q", want)
+		}
+	}
+}

@@ -138,6 +138,8 @@ func thumbnailSettingsFromConfig(cfg *config.ThumbnailConfig, override thumbhelp
 
 func (a *App) initThumbnails() {
 	a.thumbVisible = make(map[uint64]*thumbVisibleRow)
+	a.thumbVisibleByKey = make(map[thumbCacheKey]int)
+	a.thumbSignals = make(map[thumbCacheKey]*ui.Signal[ThumbnailView])
 	a.thumbJobs = make(map[thumbCacheKey]*thumbJob)
 	a.thumbCache = make(map[thumbCacheKey]*thumbCached)
 	a.thumbFailed = make(map[thumbCacheKey]uint64)
@@ -185,23 +187,59 @@ func (a *App) bumpThumbnailRevision() {
 // The table's virtualization calls this only while a row's first cell is
 // mounted, so only currently visible rows become eligible for requests.
 func (a *App) ThumbnailRowVisible(tab *BrowserTab, entry remote.Entry) uint64 {
+	token, _ := a.ThumbnailSignal(tab, entry)
+	return token
+}
+
+// ThumbnailSignal registers a mounted image row and returns its token along
+// with a per-key reactive ThumbnailView signal so thumbnail arrivals only
+// invalidate cells showing that image instead of fanning out to every mounted
+// row via ThumbnailRevision.
+func (a *App) ThumbnailSignal(tab *BrowserTab, entry remote.Entry) (uint64, *ui.Signal[ThumbnailView]) {
 	if a == nil {
-		return 0
+		return 0, nil
 	}
 	a.thumbNextView++
 	token := a.thumbNextView
 	if a.closed || tab == nil || tab.closed || !IsThumbnailEntry(entry) {
-		return token
+		return token, nil
 	}
 	if a.thumbVisible == nil {
 		a.thumbVisible = make(map[uint64]*thumbVisibleRow)
 	}
+	if a.thumbVisibleByKey == nil {
+		a.thumbVisibleByKey = make(map[thumbCacheKey]int)
+	}
+	if a.thumbSignals == nil {
+		a.thumbSignals = make(map[thumbCacheKey]*ui.Signal[ThumbnailView])
+	}
+	key := thumbnailKey(entry)
+	sig := a.thumbSignals[key]
+	if sig == nil {
+		sig = ui.NewSignal(ThumbnailView{})
+		a.thumbSignals[key] = sig
+	}
 	a.thumbUseSeq++
 	a.thumbVisible[token] = &thumbVisibleRow{token: token, tab: tab, entry: entry, order: a.thumbUseSeq}
+	a.thumbVisibleByKey[key]++
 	if a.thumbActive && a.thumbSession != nil && a.Phase.Peek() == PhaseConnected {
-		a.scheduleThumbnails()
+		if c := a.thumbCache[key]; c != nil && c.bitmap != nil {
+			a.thumbUseSeq++
+			c.lastUsed = a.thumbUseSeq
+			sig.Set(ThumbnailView{Bitmap: c.bitmap, Width: c.width, Height: c.height})
+			return token, sig
+		}
+		if _, failed := a.thumbFailed[key]; failed {
+			return token, sig
+		}
+		if _, running := a.thumbJobs[key]; running {
+			return token, sig
+		}
+		if a.thumbRunning < thumbnailConcurrency {
+			a.scheduleThumbnails()
+		}
 	}
-	return token
+	return token, sig
 }
 
 // ThumbnailRowHidden unregisters a row that scrolled out, closed or changed
@@ -215,8 +253,20 @@ func (a *App) ThumbnailRowHidden(tab *BrowserTab, token uint64) {
 		return
 	}
 	delete(a.thumbVisible, token)
+	key := thumbnailKey(row.entry)
+	if a.thumbVisibleByKey != nil {
+		if n := a.thumbVisibleByKey[key]; n > 1 {
+			a.thumbVisibleByKey[key] = n - 1
+			return
+		}
+		delete(a.thumbVisibleByKey, key)
+	}
+	delete(a.thumbSignals, key)
 	if a.thumbActive {
-		a.reconcileThumbnailJobs()
+		if job := a.thumbJobs[key]; job != nil {
+			a.retireThumbJob(job)
+			a.scheduleThumbnails()
+		}
 	}
 }
 
@@ -242,15 +292,32 @@ func (a *App) clearThumbnailViewsForTab(tab *BrowserTab) {
 	if a == nil || tab == nil {
 		return
 	}
+	var emptiedKeys []thumbCacheKey
 	removed := false
 	for token, row := range a.thumbVisible {
-		if row.tab == tab {
-			delete(a.thumbVisible, token)
-			removed = true
+		if row.tab != tab {
+			continue
 		}
+		delete(a.thumbVisible, token)
+		removed = true
+		key := thumbnailKey(row.entry)
+		if a.thumbVisibleByKey != nil {
+			if n := a.thumbVisibleByKey[key]; n > 1 {
+				a.thumbVisibleByKey[key] = n - 1
+				continue
+			}
+			delete(a.thumbVisibleByKey, key)
+		}
+		delete(a.thumbSignals, key)
+		emptiedKeys = append(emptiedKeys, key)
 	}
 	if removed && a.thumbActive {
-		a.reconcileThumbnailJobs()
+		for _, key := range emptiedKeys {
+			if job := a.thumbJobs[key]; job != nil {
+				a.retireThumbJob(job)
+			}
+		}
+		a.scheduleThumbnails()
 	}
 }
 
@@ -281,15 +348,7 @@ func (a *App) isThumbKeyWanted(key thumbCacheKey) bool {
 	if _, failed := a.thumbFailed[key]; failed {
 		return false
 	}
-	for _, row := range a.thumbVisible {
-		if row.tab == nil || row.tab.closed || !IsThumbnailEntry(row.entry) {
-			continue
-		}
-		if thumbnailKey(row.entry) == key {
-			return true
-		}
-	}
-	return false
+	return a.thumbVisibleByKey[key] > 0
 }
 
 func (a *App) retireThumbJob(job *thumbJob) {
@@ -504,6 +563,9 @@ func (a *App) storeThumbnail(key thumbCacheKey, bmp *ui.Bitmap, width, height in
 	if a.thumbCacheBytes < 0 {
 		a.thumbCacheBytes = 0
 	}
+	if sig := a.thumbSignals[key]; sig != nil {
+		sig.Set(ThumbnailView{Bitmap: bmp, Width: width, Height: height})
+	}
 	a.evictThumbnailCache()
 }
 
@@ -552,6 +614,9 @@ func (a *App) clearThumbnailClientCache() {
 		a.thumbFailed = make(map[thumbCacheKey]uint64)
 	}
 	a.thumbCacheBytes = 0
+	if a.videoWarmups != nil {
+		a.videoWarmups.clear()
+	}
 }
 
 // invalidateThumbnailDirectory drops cached/failed results for a directory
@@ -566,6 +631,9 @@ func (a *App) invalidateThumbnailDirectory(dir string) {
 		if path.Dir(k.path) == dir {
 			a.thumbCacheBytes -= c.bytes
 			delete(a.thumbCache, k)
+			if sig := a.thumbSignals[k]; sig != nil {
+				sig.Set(ThumbnailView{})
+			}
 			changed = true
 		}
 	}
@@ -785,8 +853,23 @@ func (a *App) stopThumbnailRuntimeMode(clearViews, keepEnabled, writeSignals boo
 	sess := a.thumbSession
 	a.thumbSession = nil
 	a.clearThumbnailClientCache()
-	if clearViews && (len(a.thumbVisible) > 0 || a.thumbVisible == nil) {
-		a.thumbVisible = make(map[uint64]*thumbVisibleRow)
+	if writeSignals {
+		for _, sig := range a.thumbSignals {
+			if sig != nil {
+				sig.Set(ThumbnailView{})
+			}
+		}
+	}
+	if clearViews {
+		if len(a.thumbVisible) > 0 || a.thumbVisible == nil {
+			a.thumbVisible = make(map[uint64]*thumbVisibleRow)
+		}
+		if len(a.thumbVisibleByKey) > 0 || a.thumbVisibleByKey == nil {
+			a.thumbVisibleByKey = make(map[thumbCacheKey]int)
+		}
+		if len(a.thumbSignals) > 0 || a.thumbSignals == nil {
+			a.thumbSignals = make(map[thumbCacheKey]*ui.Signal[ThumbnailView])
+		}
 	}
 	if writeSignals && a.ThumbnailRevision != nil {
 		a.bumpThumbnailRevision()
@@ -957,6 +1040,11 @@ func (a *App) ClearThumbnailCache() {
 				return
 			}
 			a.clearThumbnailClientCache()
+			for _, sig := range a.thumbSignals {
+				if sig != nil {
+					sig.Set(ThumbnailView{})
+				}
+			}
 			a.bumpThumbnailRevision()
 			a.Notify(NoticeSuccess, "已清空缩略图缓存", fmt.Sprintf("删除 %d 项，共 %s", res.RemovedEntries, FormatSize(int64(res.RemovedBytes), false)))
 			a.scheduleThumbnails()

@@ -55,16 +55,16 @@ func shellFileGrid(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.En
 		mgo.GridView(sorted, func(e remote.Entry) string { return e.Path },
 			func(e remote.Entry, r mgo.ListRow) {
 				entry := e
-				draggable, asHandle, nameTip := fileDragHandle(dragCtl, tab, entry, dragOpts)
+				dragData, nameTip := fileDragHandle(dragCtl, tab, entry)
 
 				r.Element().ContextMenu(shellMenuBuilder(a, tab, connUI, &entry))
 				dragCtl.attachGridSelectionGuard(tab, entry, r.Element())
-				if draggable {
-					asHandle(r.Element())
+				if dragData != nil {
+					attachFileDrag(r.Element(), dragData, dragOpts)
 				}
 				mgo.Column().Style(styleGridCellColumn).Children(func() {
 					visual := mgo.Box().Style(styleGridVisualSlot)
-					if draggable {
+					if dragData != nil {
 						visual = visual.Tooltip(dragHandleIconTooltip)
 					}
 					visual.Children(func() {

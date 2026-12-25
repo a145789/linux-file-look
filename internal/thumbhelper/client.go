@@ -760,7 +760,19 @@ func (s *stdioSession) ImagePreview(ctx context.Context, req ImagePreviewRequest
 					s.fail(err)
 					return ImagePreviewResult{}, s.fatal()
 				}
-				data = make([]byte, int(tp.TotalLen))
+				if uint64(len(tp.Data)) > uint64(tp.TotalLen) {
+					err := protoErr("image_preview_data chunk overruns allocated result")
+					s.fail(err)
+					return ImagePreviewResult{}, s.fatal()
+				}
+				if uint32(len(tp.Data)) == tp.TotalLen {
+					// Common single-chunk preview: reuse the frame payload
+					// slice directly instead of copying into a fresh buffer.
+					data = tp.Data
+				} else {
+					data = make([]byte, int(tp.TotalLen))
+					copy(data, tp.Data)
+				}
 				totalLen = tp.TotalLen
 				meta = ImagePreviewResult{
 					Status:     StatusOK,
@@ -782,13 +794,13 @@ func (s *stdioSession) ImagePreview(ctx context.Context, req ImagePreviewRequest
 					s.fail(err)
 					return ImagePreviewResult{}, s.fatal()
 				}
+				if uint64(tp.Offset)+uint64(len(tp.Data)) > uint64(len(data)) {
+					err := protoErr("image_preview_data chunk overruns allocated result")
+					s.fail(err)
+					return ImagePreviewResult{}, s.fatal()
+				}
+				copy(data[tp.Offset:], tp.Data)
 			}
-			if uint64(tp.Offset)+uint64(len(tp.Data)) > uint64(len(data)) {
-				err := protoErr("image_preview_data chunk overruns allocated result")
-				s.fail(err)
-				return ImagePreviewResult{}, s.fatal()
-			}
-			copy(data[tp.Offset:], tp.Data)
 			received += uint32(len(tp.Data))
 			nextSeq++
 			if received == totalLen {

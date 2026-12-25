@@ -216,6 +216,9 @@ type Options struct {
 	// Zero values use safe production defaults (8 s and 6 h).
 	UpdateInitialDelay  time.Duration
 	UpdateCheckInterval time.Duration
+	// EnableMemoryTrim enables debounced off-UI-thread debug.FreeOSMemory()
+	// calls after large transient allocations or viewer/tab teardowns.
+	EnableMemoryTrim bool
 }
 
 type sessionCreds struct {
@@ -259,8 +262,10 @@ type thumbnailRuntime struct {
 	thumbEpoch      uint64
 	thumbActive     bool
 	thumbStarting   bool
-	thumbVisible    map[uint64]*thumbVisibleRow
-	thumbJobs       map[thumbCacheKey]*thumbJob
+	thumbVisible      map[uint64]*thumbVisibleRow
+	thumbVisibleByKey map[thumbCacheKey]int
+	thumbSignals      map[thumbCacheKey]*ui.Signal[ThumbnailView]
+	thumbJobs         map[thumbCacheKey]*thumbJob
 	thumbCache      map[thumbCacheKey]*thumbCached
 	thumbFailed     map[thumbCacheKey]uint64
 	thumbCacheBytes int64
@@ -330,6 +335,7 @@ type App struct {
 	windowRuntime
 	previewRuntime
 	updateRuntime
+	memTrimRuntime
 
 	logger         *log.Logger
 	cfgPath        string
@@ -499,6 +505,7 @@ func New(opts Options) (*App, error) {
 		return func() { t.Stop() }
 	}
 	a.rootCtx, a.rootCancel = context.WithCancel(context.Background())
+	a.initMemoryTrim(opts.EnableMemoryTrim)
 	a.initUpdater(opts)
 	if warning != "" {
 		a.Notify(NoticeWarning, warning, "")
@@ -727,6 +734,7 @@ func (a *App) Shutdown() {
 	a.shutdownOnce.Do(func() {
 		a.closed = true
 		a.gen++
+		a.stopMemoryTrim()
 		a.stopUpdater()
 		a.teardownSession(true)
 		done := make(chan struct{})

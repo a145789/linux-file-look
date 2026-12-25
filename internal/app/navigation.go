@@ -280,7 +280,7 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 	}
 	t.lastPath = target
 	if !refresh {
-		t.Selected.Clear()
+		clearSelectionRelease(t.Selected)
 		t.setLastSelection(nil)
 		t.allEntries = nil
 	}
@@ -579,7 +579,7 @@ func (t *BrowserTab) resetForDisconnect() {
 		t.lastPath = p
 	}
 	t.cancelWork()
-	t.Selected.Clear()
+	clearSelectionRelease(t.Selected)
 	t.setLastSelection(nil)
 	t.allEntries = nil
 	t.Entries.Set([]remote.Entry{})
@@ -597,7 +597,7 @@ func (t *BrowserTab) resetForDisconnect() {
 func (t *BrowserTab) beginConnected(gen uint64, target string) {
 	a := t.app
 	t.cancelWork()
-	t.Selected.Clear()
+	clearSelectionRelease(t.Selected)
 	t.setLastSelection(nil)
 	t.allEntries = nil
 	t.Entries.Set([]remote.Entry{})
@@ -636,5 +636,13 @@ func (a *App) SaveTableLayout(layout ui.TableLayout) {
 	if err := a.persistConfig(); err != nil {
 		a.logf("save table layout: %v", err)
 		a.Notify(NoticeWarning, "无法保存表格列设置。", "")
+	}
+}
+
+// clearSelectionRelease resets a ui.Set with Replace() so Go drops any
+// oversized map backing array left behind by a large selection (e.g. Ctrl+A).
+func clearSelectionRelease(sel *ui.Set[string]) {
+	if sel != nil && sel.PeekLen() > 0 {
+		sel.Replace()
 	}
 }

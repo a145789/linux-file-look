@@ -2,6 +2,7 @@ package ui
 
 import (
 	"slices"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
@@ -26,15 +27,39 @@ type shellListState struct {
 // empty. The context menu on the pane covers its blank areas; the table's
 // cells have the same menu. While files are dragged over the window a
 // translucent overlay marks the pane as the upload target.
+const (
+	selectionSyncImmediateLimit = 64
+	selectionSyncDebounce       = 120 * time.Millisecond
+)
+
 func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dropOver *mgo.Signal[bool], dragCtl *fileDragController) {
-	// Mirror the table's selection into the tab. Selected is the source of
-	// truth, and Keys returns a fresh slice owned by this watch. SyncSelection
-	// sorts that slice once and adopts it as the normalized snapshot; the
-	// watch reruns only when the set's revision actually changes.
-	mgo.WatchFunc(func() []string {
-		return tab.Selected.Keys()
-	}, func(keys, _ []string) {
-		tab.SyncSelection(keys)
+	// Mirror the table's selection into the tab. Watching Len with nil equal
+	// wakes on every set revision without allocating a key slice on every
+	// change; small selections sync immediately while large DragSelect sweeps
+	// coalesce behind a short debounce.
+	c := mgo.Current()
+	var syncTimer func()
+	cancelSyncTimer := func() {
+		if syncTimer != nil {
+			syncTimer()
+			syncTimer = nil
+		}
+	}
+	mgo.OnCleanup(cancelSyncTimer)
+	mgo.WatchFunc(func() int {
+		return tab.Selected.Len()
+	}, func(n, _ int) {
+		cancelSyncTimer()
+		if n <= selectionSyncImmediateLimit {
+			tab.SyncSelection(tab.Selected.PeekKeys())
+			return
+		}
+		syncTimer = c.After(selectionSyncDebounce, func() {
+			syncTimer = nil
+			if !tab.Closed() {
+				tab.SyncSelection(tab.Selected.PeekKeys())
+			}
+		})
 	}, nil)
 
 	// Hoist the sorted listing memo outside the view-mode switch so toggling
@@ -230,14 +255,11 @@ func attachFileDrag(el mgo.Element, dragData func() transfer.Data, opts transfer
 	return el.DragDataFrom(dragData, opts).DragStartDistance(dragHandleStartDistance)
 }
 
-func fileDragHandle(dragCtl *fileDragController, tab *app.BrowserTab, entry remote.Entry, opts transfer.DragOptions) (draggable bool, attach func(mgo.Element) mgo.Element, nameTip string) {
+func fileDragHandle(dragCtl *fileDragController, tab *app.BrowserTab, entry remote.Entry) (dragData func() transfer.Data, nameTip string) {
 	if dragCtl == nil || !app.IsOrdinaryFile(entry) {
-		return false, func(el mgo.Element) mgo.Element { return el }, entry.Name
+		return nil, entry.Name
 	}
-	dragData := dragCtl.dragDataFor(tab, entry)
-	return true, func(el mgo.Element) mgo.Element {
-		return attachFileDrag(el, dragData, opts)
-	}, entry.Name + dragHandleNameSuffix
+	return dragCtl.dragDataFor(tab, entry), entry.Name + dragHandleNameSuffix
 }
 
 // shellFileTable is the virtualized details table for the active tab's folder.
@@ -257,12 +279,11 @@ func shellFileTable(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.E
 	cell := func(e remote.Entry, col int) {
 		switch col {
 		case 0:
-			draggable, asHandle, nameTip := fileDragHandle(dragCtl, tab, e, dragOpts)
+			dragData, nameTip := fileDragHandle(dragCtl, tab, e)
 			mgo.Row().Style(styleListCellRow).Children(func() {
 				handle := mgo.Row().Style(styleListCellDragHandle)
-				if draggable {
-					handle = handle.Tooltip(dragHandleIconTooltip)
-					handle = asHandle(handle)
+				if dragData != nil {
+					handle = attachFileDrag(handle.Tooltip(dragHandleIconTooltip), dragData, dragOpts)
 				}
 				handle.Children(func() {
 					mgo.Box().Style(styleListCellIconBox).Children(func() {

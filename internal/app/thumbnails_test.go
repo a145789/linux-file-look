@@ -789,3 +789,67 @@ func TestThumbnailSettingsFromConfig(t *testing.T) {
 		t.Fatal("accepted invalid max_side override")
 	}
 }
+
+func TestThumbnailSignalIsolationAndCleanup(t *testing.T) {
+	p := newFakeThumbProvider("build-1")
+	e, _ := newThumbTestEnv(t, p, "")
+	e.connectOK()
+	tab := e.app.BrowserWindows()[0].ActiveTabPeek()
+	imgA := remote.Entry{Path: "/home/tester/a.png", Name: "a.png", Size: 100, ModTime: time.Unix(10, 0), Mode: 0o644}
+	imgB := remote.Entry{Path: "/home/tester/b.png", Name: "b.png", Size: 200, ModTime: time.Unix(20, 0), Mode: 0o644}
+
+	tokA1, sigA1 := e.app.ThumbnailSignal(tab, imgA)
+	tokA2, sigA2 := e.app.ThumbnailSignal(tab, imgA)
+	tokB, sigB := e.app.ThumbnailSignal(tab, imgB)
+	if sigA1 == nil || sigA1 != sigA2 || sigB == nil || sigA1 == sigB {
+		t.Fatalf("unexpected thumbnail signals: A1=%p A2=%p B=%p", sigA1, sigA2, sigB)
+	}
+	keyA := thumbnailKey(imgA)
+	if got := e.app.thumbVisibleByKey[keyA]; got != 2 {
+		t.Fatalf("thumbVisibleByKey[a] = %d, want 2", got)
+	}
+
+	res := testThumbResult(t)
+	bmp, w, h, err := decodeThumbnail(res)
+	if err != nil {
+		t.Fatalf("decodeThumbnail: %v", err)
+	}
+	e.app.storeThumbnail(keyA, bmp, w, h)
+	if sigA1.Peek().Bitmap == nil {
+		t.Fatal("sigA did not receive stored thumbnail")
+	}
+	if sigB.Peek().Bitmap != nil {
+		t.Fatal("sigB was unexpectedly updated when image A arrived")
+	}
+
+	// Hiding one of two visible rows keeps the signal alive; hiding the last clears it.
+	e.app.ThumbnailRowHidden(tab, tokA1)
+	if e.app.thumbVisibleByKey[keyA] != 1 || e.app.thumbSignals[keyA] == nil {
+		t.Fatal("keyA was dropped while a second row was still visible")
+	}
+	e.app.ThumbnailRowHidden(tab, tokA2)
+	if _, ok := e.app.thumbVisibleByKey[keyA]; ok {
+		t.Fatal("keyA remained in thumbVisibleByKey after last row hidden")
+	}
+	if _, ok := e.app.thumbSignals[keyA]; ok {
+		t.Fatal("keyA remained in thumbSignals after last row hidden")
+	}
+	e.app.ThumbnailRowHidden(tab, tokB)
+	if len(e.app.thumbSignals) != 0 {
+		t.Fatalf("thumbSignals not empty after hiding all rows: %d", len(e.app.thumbSignals))
+	}
+}
+
+func TestClearThumbnailClientCacheClearsVideoWarmups(t *testing.T) {
+	p := newFakeThumbProvider("build-1")
+	e, _ := newThumbTestEnv(t, p, "")
+	key := videoWarmupKey{Path: "/home/tester/clip.mp4", Size: 100, ModTimeNS: 1}
+	e.app.videoWarmups.put(key, 64, []byte("moov"))
+	if _, ok := e.app.videoWarmups.get(key, 64, 4); !ok {
+		t.Fatal("expected warmup entry before clear")
+	}
+	e.app.clearThumbnailClientCache()
+	if _, ok := e.app.videoWarmups.get(key, 64, 4); ok {
+		t.Fatal("expected warmup entry to be cleared with thumbnail cache")
+	}
+}

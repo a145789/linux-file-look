@@ -1,10 +1,11 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"io/fs"
 	"path"
-	"sort"
+	"slices"
 	"time"
 
 	"linux-file-look/internal/remote"
@@ -59,7 +60,8 @@ func (a *App) listEntries(ctx context.Context, fsys remote.FS, target string, se
 				for _, e := range res.Entries {
 					entries = append(entries, dirEntryToRemote(target, e))
 				}
-				sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+				res.Entries = nil
+				slices.SortFunc(entries, func(a, b remote.Entry) int { return cmp.Compare(a.Name, b.Name) })
 				return entries, nil
 			}
 			if ctx.Err() != nil {

@@ -22,12 +22,13 @@ func selectedPreviewEntries(tab *app.BrowserTab, keys []string) []remote.Entry {
 		set[k] = struct{}{}
 	}
 	var out []remote.Entry
-	for _, e := range tab.Entries.Peek() {
-		if _, ok := set[e.Path]; !ok {
+	entries := tab.Entries.Peek()
+	for i := range entries {
+		if _, ok := set[entries[i].Path]; !ok {
 			continue
 		}
-		if app.IsPreviewCandidate(e) {
-			out = append(out, e)
+		if app.IsPreviewCandidate(entries[i]) {
+			out = append(out, entries[i])
 		}
 	}
 	return out
@@ -49,9 +50,10 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 		if target != nil {
 			entry, hasTarget = *target, true
 		} else if connected && nav == app.NavReady && len(keys) == 1 {
-			for _, e := range tab.Entries.Peek() {
-				if e.Path == keys[0] {
-					entry, hasTarget = e, true
+			entries := tab.Entries.Peek()
+			for i := range entries {
+				if entries[i].Path == keys[0] {
+					entry, hasTarget = entries[i], true
 					break
 				}
 			}

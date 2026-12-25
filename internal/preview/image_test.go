@@ -1106,3 +1106,80 @@ func TestJPEGEXIFOrientationMalformedAndOutOfRangeIgnored(t *testing.T) {
 		}
 	})
 }
+
+func TestDecodeImageForDisplayOrientations(t *testing.T) {
+	base := testPatternImage(40, 20)
+	baseJPEG := encodeJPEGForTest(t, base)
+
+	for _, orientation := range []uint16{1, 2, 3, 4, 5, 6, 7, 8} {
+		data := jpegWithEXIFOrientation(t, baseJPEG, orientation, binary.LittleEndian)
+		full, err := DecodeImage(data)
+		if err != nil {
+			t.Fatalf("orientation %d DecodeImage: %v", orientation, err)
+		}
+		// Non-downscaled path preserves exact bounds & dimensions.
+		same, err := DecodeImageForDisplay(data, 64)
+		if err != nil {
+			t.Fatalf("orientation %d DecodeImageForDisplay(64): %v", orientation, err)
+		}
+		if same.Width != full.Width || same.Height != full.Height {
+			t.Fatalf("orientation %d dims = %dx%d, want %dx%d", orientation, same.Width, same.Height, full.Width, full.Height)
+		}
+		sb := same.Image.Bounds()
+		if sb.Dx() != full.Width || sb.Dy() != full.Height {
+			t.Fatalf("orientation %d image bounds = %dx%d, want %dx%d", orientation, sb.Dx(), sb.Dy(), full.Width, full.Height)
+		}
+
+		// Downscaled path preserves orientation-corrected original dimensions
+		// while bounding the returned bitmap's longest edge to maxSide.
+		scaled, err := DecodeImageForDisplay(data, 20)
+		if err != nil {
+			t.Fatalf("orientation %d DecodeImageForDisplay(20): %v", orientation, err)
+		}
+		if scaled.Width != full.Width || scaled.Height != full.Height {
+			t.Fatalf("orientation %d scaled orig dims = %dx%d, want %dx%d", orientation, scaled.Width, scaled.Height, full.Width, full.Height)
+		}
+		b := scaled.Image.Bounds()
+		if b.Dx() > 20 || b.Dy() > 20 {
+			t.Fatalf("orientation %d scaled bounds = %dx%d, want max side <= 20", orientation, b.Dx(), b.Dy())
+		}
+		if orientation >= 5 && b.Dx() >= b.Dy() {
+			t.Fatalf("orientation %d expected portrait after transpose, got %dx%d", orientation, b.Dx(), b.Dy())
+		}
+		if orientation < 5 && b.Dx() <= b.Dy() {
+			t.Fatalf("orientation %d expected landscape, got %dx%d", orientation, b.Dx(), b.Dy())
+		}
+	}
+}
+
+func BenchmarkDecodeImageForDisplayRotated(b *testing.B) {
+	src := testPatternImage(4800, 3200)
+	baseJPEG := encodeJPEGForTest(&testing.T{}, src)
+	// Attach EXIF orientation 6 (90 deg CW).
+	tiff := tiffHeader(binary.LittleEndian)
+	body := make([]byte, 2+12+4)
+	binary.LittleEndian.PutUint16(body[0:2], 1)
+	binary.LittleEndian.PutUint16(body[2:4], 0x0112)
+	binary.LittleEndian.PutUint16(body[4:6], 3)
+	binary.LittleEndian.PutUint32(body[6:10], 1)
+	binary.LittleEndian.PutUint16(body[10:12], 6)
+	payload := exifAPP1Payload(append(tiff, body...))
+	n := len(payload) + 2
+	data := make([]byte, 0, len(baseJPEG)+n+2)
+	data = append(data, baseJPEG[:2]...)
+	data = append(data, 0xFF, 0xE1, byte(n>>8), byte(n))
+	data = append(data, payload...)
+	data = append(data, baseJPEG[2:]...)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := DecodeImageForDisplay(data, 2048)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if res.Width != 3200 || res.Height != 4800 {
+			b.Fatalf("unexpected orig dims %dx%d", res.Width, res.Height)
+		}
+	}
+}

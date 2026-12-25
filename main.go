@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 
 	"github.com/egoist/mygo"
@@ -95,7 +96,14 @@ var (
 	errAppLogUnavailable = errors.New("app log is unavailable")
 )
 
+func initRuntimeMemory() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(60)
+	}
+}
+
 func main() {
+	initRuntimeMemory()
 	log.SetPrefix("[startup] ")
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	mygo.App.WhenReady(func() {
@@ -138,9 +146,10 @@ func start() {
 		Secrets:        mygoSecrets{},
 		Connector:      sftpConnector{},
 		Logger:         logger,
-		Thumbnails:     thumbhelper.NewProvider(),
-		Updater:        mygoUpdater{},
-		BuildInfo:      buildinfo.Resolve(mygo.App.Version()),
+		Thumbnails:       thumbhelper.NewProvider(),
+		Updater:          mygoUpdater{},
+		BuildInfo:        buildinfo.Resolve(mygo.App.Version()),
+		EnableMemoryTrim: true,
 	})
 	if err != nil {
 		logger.Printf("initialize app: %v", err)
@@ -176,8 +185,9 @@ func newAppLogger(logsDir string, logsErr error) (*log.Logger, io.Closer) {
 	} else if w, err := openAppLog(filepath.Join(logsDir, "app.log"), appLogMaxBytes); err != nil {
 		log.Printf("open app log: %v (continuing without file logging)", err)
 	} else {
-		out = w
-		closer = w
+		aw := newAsyncLogWriter(w)
+		out = aw
+		closer = aw
 	}
 	return log.New(out, "", log.LstdFlags|log.Lmicroseconds), closer
 }
@@ -312,4 +322,71 @@ func (w *appLogWriter) Close() error {
 	err := w.file.Close()
 	w.file = nil
 	return err
+}
+
+const asyncLogQueueSize = 256
+
+// asyncLogWriter decouples file log writes from the caller (typically the UI
+// thread). Entries are copied into a bounded channel and drained by a single
+// background goroutine; when the queue is full excess lines are dropped so a
+// stalled disk can never stall a frame. Close drains queued lines before
+// closing the underlying writer.
+type asyncLogWriter struct {
+	target io.WriteCloser
+	ch     chan []byte
+	done   chan struct{}
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func newAsyncLogWriter(target io.WriteCloser) *asyncLogWriter {
+	w := &asyncLogWriter{
+		target: target,
+		ch:     make(chan []byte, asyncLogQueueSize),
+		done:   make(chan struct{}),
+	}
+	go w.loop()
+	return w
+}
+
+func (w *asyncLogWriter) loop() {
+	defer close(w.done)
+	for entry := range w.ch {
+		_, _ = w.target.Write(entry)
+	}
+	_ = w.target.Close()
+}
+
+func (w *asyncLogWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return 0, errAppLogClosed
+	}
+	cp := make([]byte, len(p))
+	copy(cp, p)
+	select {
+	case w.ch <- cp:
+	default:
+		// Queue full: drop excess log line rather than blocking the UI thread.
+	}
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *asyncLogWriter) Close() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
+	w.closed = true
+	close(w.ch)
+	w.mu.Unlock()
+	<-w.done
+	return nil
 }

@@ -116,6 +116,7 @@ func previewImageViaHelper(ctx context.Context, sess thumbhelper.Session, entry 
 		}
 	}
 	bmp, decodeErr := decodeHelperPreview(out)
+	out.Data = nil
 	if decodeErr != nil {
 		// A digest-valid but undecodable or out-of-contract output means the
 		// helper implementation is faulty. Retire it and use pure SFTP.
@@ -161,6 +162,7 @@ func decodeHelperPreview(res thumbhelper.ImagePreviewResult) (bmp *ui.Bitmap, er
 		return nil, errors.New("preview header does not match declared dimensions/format")
 	}
 	img, decodedFormat, err := image.Decode(bytes.NewReader(res.Data))
+	res.Data = nil
 	if err != nil {
 		return nil, err
 	}

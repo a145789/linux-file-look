@@ -4,7 +4,7 @@
 
 ## 开发环境
 
-- **Go**：`1.27.3+`（MyGo 锁定 `v1.0.0-beta.15`，请勿随意升级）
+- **Go**：`1.27.3+`（MyGo 锁定 `v1.0.0-beta.16`，请勿随意升级）
 - **Rust**：`1.98.1`（仅 `helper/`，需安装 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` target）
 - **OS**：产品目标为 Windows x64；Linux 仅用于 Rust helper 单元测试与 Go `-race` 检查
 

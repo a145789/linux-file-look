@@ -33,12 +33,13 @@ func fileVisualForSlot(a *app.App, tab *app.BrowserTab, e remote.Entry, slotSize
 		fileVisual(e.Name, e.IsDir, e.IsSymlink, iconSize)
 		return
 	}
-	token := a.ThumbnailRowVisible(tab, e)
+	token, view := a.ThumbnailSignal(tab, e)
 	mgo.OnCleanup(func() { a.ThumbnailRowHidden(tab, token) })
-	mgo.DynamicOn(func() app.ThumbnailView {
-		_ = a.ThumbnailRevision.Get()
-		return a.ThumbnailFor(tab, e)
-	}, func(v app.ThumbnailView) {
+	if view == nil {
+		fileVisual(e.Name, e.IsDir, e.IsSymlink, iconSize)
+		return
+	}
+	mgo.DynamicOn(view.Get, func(v app.ThumbnailView) {
 		if v.Bitmap != nil {
 			box := mgo.Box().Style(styleThumbSlotBase, s.Width(slotSize), s.Height(slotSize), s.Radius(radius))
 			if framed {

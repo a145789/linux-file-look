@@ -113,12 +113,56 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 		// Files dragged in from Windows Explorer or the desktop are uploaded
 		// to the active tab's currently displayed directory. The handlers sit
 		// on the window root so a drop anywhere in the content area counts.
+		// Cache the hover verdict across consecutive mouse-move frames while
+		// (phase, tab, navPhase, offer.Files) stay unchanged so IsStagedDragPath
+		// does not hit EvalSymlinks on every frame at 60-120 Hz.
+		type dragOverCache struct {
+			valid    bool
+			phase    app.Phase
+			tab      *app.BrowserTab
+			navPhase app.NavPhase
+			files    []string
+			accepted bool
+		}
+		var hoverCache dragOverCache
+		clearHoverCache := func() {
+			hoverCache = dragOverCache{}
+		}
 		root.OnDataDragOver(func(offer transfer.Offer, over bool) {
-			dropOver.Set(acceptsUploadDrag(a, win, offer.Files, over))
+			if !over {
+				clearHoverCache()
+				dropOver.Set(false)
+				return
+			}
+			phase := a.Phase.Peek()
+			tab := win.ActiveTabPeek()
+			var navPhase app.NavPhase
+			if tab != nil && !tab.Closed() {
+				navPhase = tab.NavPhase.Peek()
+			}
+			if hoverCache.valid &&
+				hoverCache.phase == phase &&
+				hoverCache.tab == tab &&
+				hoverCache.navPhase == navPhase &&
+				slices.Equal(hoverCache.files, offer.Files) {
+				dropOver.Set(hoverCache.accepted)
+				return
+			}
+			accepted := acceptsUploadDrag(a, win, offer.Files, true)
+			hoverCache = dragOverCache{
+				valid:    true,
+				phase:    phase,
+				tab:      tab,
+				navPhase: navPhase,
+				files:    slices.Clone(offer.Files),
+				accepted: accepted,
+			}
+			dropOver.Set(accepted)
 		}).OnDataDrop(transfer.DropOptions{
 			Formats:    []transfer.Format{transfer.FileList},
 			Operations: transfer.Copy,
 		}, func(drop transfer.Drop) {
+			clearHoverCache()
 			dropOver.Set(false)
 			files, err := drop.Data.Files()
 			if err != nil || len(files) == 0 {
@@ -126,8 +170,14 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 			}
 			handleBrowserDrop(a, win, files)
 		}).OnFileDragOver(func(over bool) {
-			dropOver.Set(acceptsUploadDrag(a, win, nil, over))
+			if !over {
+				clearHoverCache()
+				dropOver.Set(false)
+				return
+			}
+			dropOver.Set(acceptsUploadDrag(a, win, nil, true))
 		}).OnFileDrop(func(files []string) {
+			clearHoverCache()
 			dropOver.Set(false)
 			handleBrowserDrop(a, win, files)
 		})

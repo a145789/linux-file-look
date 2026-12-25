@@ -333,12 +333,13 @@ func dragOutEntries(tab *app.BrowserTab, entry remote.Entry) ([]remote.Entry, in
 	}
 	var out []remote.Entry
 	skipped := 0
-	for _, e := range tab.Entries.Peek() {
-		if _, ok := selected[e.Path]; !ok {
+	entries := tab.Entries.Peek()
+	for i := range entries {
+		if _, ok := selected[entries[i].Path]; !ok {
 			continue
 		}
-		if app.IsOrdinaryFile(e) {
-			out = append(out, e)
+		if app.IsOrdinaryFile(entries[i]) {
+			out = append(out, entries[i])
 		} else {
 			skipped++
 		}
@@ -370,12 +371,13 @@ func copyCandidates(tab *app.BrowserTab, target *remote.Entry) ([]remote.Entry, 
 	}
 	var out []remote.Entry
 	skipped := 0
-	for _, e := range tab.Entries.Peek() {
-		if _, ok := selected[e.Path]; !ok {
+	entries := tab.Entries.Peek()
+	for i := range entries {
+		if _, ok := selected[entries[i].Path]; !ok {
 			continue
 		}
-		if app.IsOrdinaryFile(e) {
-			out = append(out, e)
+		if app.IsOrdinaryFile(entries[i]) {
+			out = append(out, entries[i])
 		} else {
 			skipped++
 		}

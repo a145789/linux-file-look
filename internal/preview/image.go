@@ -84,6 +84,59 @@ func validateImageDimensions(width, height int) error {
 	return nil
 }
 
+func decodeImageChecked(data []byte) (img image.Image, format string, width, height, orientation int, err error) {
+	if err := checkImageSize(len(data)); err != nil {
+		return nil, "", 0, 0, 1, err
+	}
+
+	cfg, cfgFormat, err := decodeConfigSafely(data)
+	if err != nil {
+		if errors.Is(err, image.ErrFormat) {
+			return nil, "", 0, 0, 1, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
+		}
+		return nil, "", 0, 0, 1, fmt.Errorf("%w: DecodeConfig: %w", ErrInvalidImage, err)
+	}
+	if !isSupportedImageFormat(cfgFormat) {
+		return nil, "", 0, 0, 1, fmt.Errorf("%w: %q", ErrUnsupportedFormat, cfgFormat)
+	}
+	if err := validateImageDimensions(cfg.Width, cfg.Height); err != nil {
+		return nil, "", 0, 0, 1, err
+	}
+
+	img, decodedFormat, err := decodeSafely(data)
+	if err != nil {
+		if errors.Is(err, image.ErrFormat) {
+			return nil, "", 0, 0, 1, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
+		}
+		return nil, "", 0, 0, 1, fmt.Errorf("%w: Decode: %w", ErrInvalidImage, err)
+	}
+	if !isSupportedImageFormat(decodedFormat) {
+		return nil, "", 0, 0, 1, fmt.Errorf("%w: decoded format %q", ErrUnsupportedFormat, decodedFormat)
+	}
+	if decodedFormat != cfgFormat {
+		return nil, "", 0, 0, 1, fmt.Errorf(
+			"%w: format changed from %q to %q during decode",
+			ErrInvalidImage, cfgFormat, decodedFormat,
+		)
+	}
+	if img == nil {
+		return nil, "", 0, 0, 1, fmt.Errorf("%w: decoder returned a nil image", ErrInvalidImage)
+	}
+
+	bounds := img.Bounds()
+	width, height = bounds.Dx(), bounds.Dy()
+	if err := validateImageDimensions(width, height); err != nil {
+		return nil, "", 0, 0, 1, err
+	}
+	orientation = 1
+	if decodedFormat == "jpeg" {
+		if o := jpegEXIFOrientation(data); o > 1 {
+			orientation = o
+		}
+	}
+	return img, decodedFormat, width, height, orientation, nil
+}
+
 // DecodeImage 先检查数据大小并用 DecodeConfig 验证格式与声明尺寸，通过后才
 // 完整解码首帧，再核对实际 bounds。支持 JPEG、PNG、GIF（仅首帧）、WebP、BMP。
 // JPEG 的 APP1 EXIF Orientation（1..8）会在解码后应用对应的旋转/翻转，
@@ -94,61 +147,55 @@ func validateImageDimensions(width, height int) error {
 // ErrImageDimensions；不支持的格式返回 ErrUnsupportedFormat；损坏或解码失败
 // 返回 ErrInvalidImage。错误会保留底层原因，可用 errors.Is 匹配哨兵。
 func DecodeImage(data []byte) (*ImageResult, error) {
-	if err := checkImageSize(len(data)); err != nil {
-		return nil, err
-	}
-
-	cfg, format, err := decodeConfigSafely(data)
+	img, decodedFormat, width, height, orientation, err := decodeImageChecked(data)
 	if err != nil {
-		if errors.Is(err, image.ErrFormat) {
-			return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
-		}
-		return nil, fmt.Errorf("%w: DecodeConfig: %w", ErrInvalidImage, err)
-	}
-	if !isSupportedImageFormat(format) {
-		return nil, fmt.Errorf("%w: %q", ErrUnsupportedFormat, format)
-	}
-	if err := validateImageDimensions(cfg.Width, cfg.Height); err != nil {
 		return nil, err
 	}
-
-	img, decodedFormat, err := decodeSafely(data)
-	if err != nil {
-		if errors.Is(err, image.ErrFormat) {
-			return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
-		}
-		return nil, fmt.Errorf("%w: Decode: %w", ErrInvalidImage, err)
-	}
-	if !isSupportedImageFormat(decodedFormat) {
-		return nil, fmt.Errorf("%w: decoded format %q", ErrUnsupportedFormat, decodedFormat)
-	}
-	if decodedFormat != format {
-		return nil, fmt.Errorf(
-			"%w: format changed from %q to %q during decode",
-			ErrInvalidImage, format, decodedFormat,
-		)
-	}
-	if img == nil {
-		return nil, fmt.Errorf("%w: decoder returned a nil image", ErrInvalidImage)
-	}
-
-	bounds := img.Bounds()
-	width, height := bounds.Dx(), bounds.Dy()
-	if err := validateImageDimensions(width, height); err != nil {
-		return nil, err
-	}
-	if decodedFormat == "jpeg" {
-		if orientation := jpegEXIFOrientation(data); orientation > 1 {
-			img = orientImage(img, orientation)
-			bounds = img.Bounds()
-			width, height = bounds.Dx(), bounds.Dy()
-		}
+	if orientation > 1 {
+		img = orientImage(img, orientation)
+		bounds := img.Bounds()
+		width, height = bounds.Dx(), bounds.Dy()
 	}
 	return &ImageResult{
 		Image:  img,
 		Format: decodedFormat,
 		Width:  width,
 		Height: height,
+	}, nil
+}
+
+// DecodeImageForDisplay 执行与 DecodeImage 相同的大小、格式、声明尺寸、实际
+// 尺寸和 EXIF 校验，但当任一边超过 maxSide（且 maxSide > 0）时先等比缩放到
+// maxSide 以内再应用 EXIF 方向校正，从而避免为超大旋转 JPEG 分配全尺寸 RGBA
+// 中间缓冲。返回的 Width/Height 仍是方向校正后的原始尺寸。
+func DecodeImageForDisplay(data []byte, maxSide int) (*ImageResult, error) {
+	img, decodedFormat, width, height, orientation, err := decodeImageChecked(data)
+	if err != nil {
+		return nil, err
+	}
+	origW, origH := width, height
+	if orientation >= 5 {
+		origW, origH = height, width
+	}
+	var display image.Image
+	if maxSide > 0 && (width > maxSide || height > maxSide) {
+		display = DownscaleImage(img, maxSide)
+		img = nil
+		if orientation > 1 {
+			display = orientImage(display, orientation)
+		}
+	} else {
+		display = img
+		img = nil
+		if orientation > 1 {
+			display = orientImage(display, orientation)
+		}
+	}
+	return &ImageResult{
+		Image:  display,
+		Format: decodedFormat,
+		Width:  origW,
+		Height: origH,
 	}, nil
 }
 
@@ -314,6 +361,38 @@ func orientImage(src image.Image, orientation int) *image.RGBA {
 	// inner pixel loop to avoid per-pixel interface checks, redundant chroma
 	// offset switches, and color.Color boxing.
 	switch s := src.(type) {
+	case *image.RGBA:
+		for y := 0; y < dstH; y++ {
+			sx, sy, dsx, dsy := orientRowStartStep(w, h, orientation, y)
+			rx, ry := minX+sx, minY+sy
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+dstW*4]
+			di := 0
+			for x := 0; x < dstW; x++ {
+				si := s.PixOffset(rx, ry)
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = s.Pix[si], s.Pix[si+1], s.Pix[si+2], s.Pix[si+3]
+				rx += dsx
+				ry += dsy
+				di += 4
+			}
+		}
+	case *image.NRGBA:
+		for y := 0; y < dstH; y++ {
+			sx, sy, dsx, dsy := orientRowStartStep(w, h, orientation, y)
+			rx, ry := minX+sx, minY+sy
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+dstW*4]
+			di := 0
+			for x := 0; x < dstW; x++ {
+				si := s.PixOffset(rx, ry)
+				a := uint32(s.Pix[si+3])
+				dstRow[di] = uint8((uint32(s.Pix[si]) * a) / 255)
+				dstRow[di+1] = uint8((uint32(s.Pix[si+1]) * a) / 255)
+				dstRow[di+2] = uint8((uint32(s.Pix[si+2]) * a) / 255)
+				dstRow[di+3] = uint8(a)
+				rx += dsx
+				ry += dsy
+				di += 4
+			}
+		}
 	case *image.YCbCr:
 		for y := 0; y < dstH; y++ {
 			sx, sy, dsx, dsy := orientRowStartStep(w, h, orientation, y)

@@ -773,6 +773,7 @@ func (a *App) teardownSession(shutdown bool) {
 	if !shutdown {
 		a.clearDirectoryState()
 		a.PendingHostKey.Set(nil)
+		a.scheduleMemoryTrim()
 	}
 	a.activeProfile = nil
 	a.activeCreds = sessionCreds{}

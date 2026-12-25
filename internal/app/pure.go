@@ -133,12 +133,35 @@ func FormatSize(size int64, isDir bool) string {
 	return string(b)
 }
 
-// FormatModified renders a modification time in local time.
+// FormatModified renders a modification time in local time as YYYY-MM-DD HH:MM.
 func FormatModified(t time.Time) string {
 	if t.IsZero() {
 		return "—"
 	}
-	return t.Local().Format("2006-01-02 15:04")
+	lt := t.Local()
+	y, mo, d := lt.Date()
+	if y < 0 || y > 9999 {
+		return lt.Format("2006-01-02 15:04")
+	}
+	h, mi, _ := lt.Clock()
+	var buf [16]byte
+	buf[0] = byte('0' + y/1000)
+	buf[1] = byte('0' + (y/100)%10)
+	buf[2] = byte('0' + (y/10)%10)
+	buf[3] = byte('0' + y%10)
+	buf[4] = '-'
+	buf[5] = byte('0' + int(mo)/10)
+	buf[6] = byte('0' + int(mo)%10)
+	buf[7] = '-'
+	buf[8] = byte('0' + d/10)
+	buf[9] = byte('0' + d%10)
+	buf[10] = ' '
+	buf[11] = byte('0' + h/10)
+	buf[12] = byte('0' + h%10)
+	buf[13] = ':'
+	buf[14] = byte('0' + mi/10)
+	buf[15] = byte('0' + mi%10)
+	return string(buf[:])
 }
 
 // EntryTypeLabel is the display label for the type column.
@@ -153,7 +176,152 @@ func EntryTypeLabel(entry remote.Entry) string {
 	if ext == "" {
 		return "文件"
 	}
+	if label, ok := commonTypeLabel(ext); ok {
+		return label
+	}
 	return strings.ToUpper(ext)
+}
+
+func commonTypeLabel(ext string) (string, bool) {
+	if len(ext) == 0 || len(ext) > 16 {
+		return "", false
+	}
+	var buf [16]byte
+	for i := 0; i < len(ext); i++ {
+		c := ext[i]
+		if c >= 0x80 {
+			return "", false
+		}
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	switch string(buf[:len(ext)]) {
+	case "TXT":
+		return "TXT", true
+	case "LOG":
+		return "LOG", true
+	case "MD":
+		return "MD", true
+	case "JSON":
+		return "JSON", true
+	case "YAML":
+		return "YAML", true
+	case "YML":
+		return "YML", true
+	case "TOML":
+		return "TOML", true
+	case "INI":
+		return "INI", true
+	case "CONF":
+		return "CONF", true
+	case "CFG":
+		return "CFG", true
+	case "XML":
+		return "XML", true
+	case "CSV":
+		return "CSV", true
+	case "HTML":
+		return "HTML", true
+	case "CSS":
+		return "CSS", true
+	case "JS":
+		return "JS", true
+	case "TS":
+		return "TS", true
+	case "GO":
+		return "GO", true
+	case "PY":
+		return "PY", true
+	case "RS":
+		return "RS", true
+	case "SH":
+		return "SH", true
+	case "C":
+		return "C", true
+	case "H":
+		return "H", true
+	case "CPP":
+		return "CPP", true
+	case "JAVA":
+		return "JAVA", true
+	case "PNG":
+		return "PNG", true
+	case "JPG":
+		return "JPG", true
+	case "JPEG":
+		return "JPEG", true
+	case "GIF":
+		return "GIF", true
+	case "WEBP":
+		return "WEBP", true
+	case "BMP":
+		return "BMP", true
+	case "SVG":
+		return "SVG", true
+	case "MP4":
+		return "MP4", true
+	case "MKV":
+		return "MKV", true
+	case "WEBM":
+		return "WEBM", true
+	case "MOV":
+		return "MOV", true
+	case "AVI":
+		return "AVI", true
+	case "MP3":
+		return "MP3", true
+	case "WAV":
+		return "WAV", true
+	case "FLAC":
+		return "FLAC", true
+	case "PDF":
+		return "PDF", true
+	case "ZIP":
+		return "ZIP", true
+	case "TAR":
+		return "TAR", true
+	case "GZ":
+		return "GZ", true
+	case "BZ2":
+		return "BZ2", true
+	case "XZ":
+		return "XZ", true
+	case "7Z":
+		return "7Z", true
+	case "SO":
+		return "SO", true
+	case "BIN":
+		return "BIN", true
+	case "EXE":
+		return "EXE", true
+	case "DLL":
+		return "DLL", true
+	case "DEB":
+		return "DEB", true
+	case "RPM":
+		return "RPM", true
+	case "SQL":
+		return "SQL", true
+	case "DB":
+		return "DB", true
+	case "OUT":
+		return "OUT", true
+	case "ERR":
+		return "ERR", true
+	case "LOCK":
+		return "LOCK", true
+	case "BAK":
+		return "BAK", true
+	case "TMP":
+		return "TMP", true
+	case "PID":
+		return "PID", true
+	case "SERVICE":
+		return "SERVICE", true
+	}
+	return "", false
 }
 
 // entryTypeExt returns the extension (without the dot) that names a regular
@@ -385,9 +553,9 @@ func SortEntries(entries []remote.Entry, order ui.SortOrder) []remote.Entry {
 }
 
 func findEntry(entries []remote.Entry, p string) (remote.Entry, bool) {
-	for _, entry := range entries {
-		if entry.Path == p {
-			return entry, true
+	for i := range entries {
+		if entries[i].Path == p {
+			return entries[i], true
 		}
 	}
 	return remote.Entry{}, false

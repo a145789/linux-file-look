@@ -90,6 +90,19 @@ func (s *videoWarmupStore) get(key videoWarmupKey, offset uint64, length int) ([
 	return entry.data[start:end], true
 }
 
+func (s *videoWarmupStore) clear() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if len(s.entries) > 0 || s.entries == nil {
+		s.entries = make(map[videoWarmupKey]*videoWarmup)
+	}
+	s.order = nil
+	s.bytes = 0
+	s.mu.Unlock()
+}
+
 func (a *App) videoProbeHelper() (thumbhelper.Session, uint64, bool) {
 	if a == nil || a.closed || !a.thumbActive || a.thumbSession == nil || a.Phase.Peek() != PhaseConnected {
 		return nil, 0, false
