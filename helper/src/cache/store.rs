@@ -79,7 +79,7 @@ impl CacheInner {
             }
         };
         let now_secs = unix_secs(now);
-        let mut new_inventory = HashMap::new();
+        let mut new_inventory = HashMap::with_capacity(self.inventory.len());
         let mut new_used = 0u64;
         let total_names = names.len();
         let bounded = max_entries.is_some();
@@ -241,39 +241,39 @@ impl CacheInner {
         } else {
             (start + to_process) % total_names
         };
-        let _ = backend.cleanup_stale_temps(now);
+        let _ = backend.cleanup_stale_temps_from(&names, now);
     }
 
     fn evict_to_budget(&mut self) {
         if self.used_bytes <= self.max_bytes {
             return;
         }
-        while self.used_bytes > self.max_bytes {
-            let Some(backend) = self.backend.as_ref() else {
-                return;
-            };
-            let victim = self
-                .inventory
-                .iter()
-                .min_by(|(ka, a), (kb, b)| a.mtime.cmp(&b.mtime).then_with(|| ka.cmp(kb)))
-                .map(|(key, meta)| (*key, *meta));
-            let Some((key, meta)) = victim else {
-                self.used_bytes = 0;
-                return;
-            };
-            let name = key_to_name(&key);
-            match backend.remove(&name) {
-                Ok(()) => {
-                    self.inventory.remove(&key);
-                    self.used_bytes = self.used_bytes.saturating_sub(meta.size);
-                    self.evictions = self.evictions.saturating_add(1);
-                }
-                Err(_) => {
-                    self.inventory.remove(&key);
-                    self.used_bytes = self.used_bytes.saturating_sub(meta.size);
-                    self.errors = self.errors.saturating_add(1);
-                }
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        let mut victims: Vec<(SystemTime, [u8; 32], u64)> = self
+            .inventory
+            .iter()
+            .map(|(key, meta)| (meta.mtime, *key, meta.size))
+            .collect();
+        victims.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, key, size) in victims {
+            if self.used_bytes <= self.max_bytes {
+                break;
             }
+            let name = key_to_name(&key);
+            if backend.remove(&name).is_ok() {
+                self.inventory.remove(&key);
+                self.used_bytes = self.used_bytes.saturating_sub(size);
+                self.evictions = self.evictions.saturating_add(1);
+            } else {
+                self.inventory.remove(&key);
+                self.used_bytes = self.used_bytes.saturating_sub(size);
+                self.errors = self.errors.saturating_add(1);
+            }
+        }
+        if self.inventory.is_empty() {
+            self.used_bytes = 0;
         }
     }
 
@@ -324,7 +324,7 @@ impl CacheInner {
                 return None;
             }
         };
-        let (header, payload) = match validate_full(&read.data, Some(key), Some(identity)) {
+        let (header, _payload) = match validate_full(&read.data, Some(key), Some(identity)) {
             Ok(parsed) => parsed,
             Err(_) => {
                 let _ = self.backend.as_ref().unwrap().remove(&name);
@@ -353,6 +353,13 @@ impl CacheInner {
             self.ops_since_maint = self.ops_since_maint.saturating_add(1);
             return None;
         }
+        let payload_len = header.total_len as usize;
+        let full_size = read.full_size;
+        let created_unix_secs = header.created_unix_secs;
+        let format = header.format;
+        let width = header.width;
+        let height = header.height;
+        let payload_sha256 = header.payload_sha256;
         // Refresh LRU time on the already-open, validated descriptor (Unix
         // futimens); the Windows test backend falls back to a writable handle.
         if self
@@ -364,26 +371,33 @@ impl CacheInner {
         {
             self.errors = self.errors.saturating_add(1);
         }
+        // Drop the file handle and reuse the read buffer in place instead of
+        // allocating a second Vec for the thumbnail payload.
+        drop(read.file);
+        let mut data = read.data;
+        data.copy_within(CACHE_HEADER_LEN..CACHE_HEADER_LEN + payload_len, 0);
+        data.truncate(payload_len);
         self.inventory_put(
             *key,
             EntryMeta {
-                size: read.full_size,
+                size: full_size,
                 mtime: now,
-                created_unix_secs: header.created_unix_secs,
+                created_unix_secs,
             },
         );
         self.hits = self.hits.saturating_add(1);
         self.ops_since_maint = self.ops_since_maint.saturating_add(1);
         Some(CachedThumbnail {
-            format: header.format,
-            width: header.width,
-            height: header.height,
-            data: payload.to_vec(),
-            sha256: header.payload_sha256,
+            format,
+            width,
+            height,
+            data,
+            sha256: payload_sha256,
         })
     }
 
-    fn store(
+    #[allow(clippy::too_many_arguments)]
+    fn store_with_digest(
         &mut self,
         key: &[u8; 32],
         identity: &SourceIdentity,
@@ -391,6 +405,7 @@ impl CacheInner {
         width: u16,
         height: u16,
         payload: &[u8],
+        payload_digest: Option<[u8; 32]>,
     ) -> bool {
         if !self.enabled() {
             return false;
@@ -417,7 +432,12 @@ impl CacheInner {
         }
         let now = self.clock.now();
         let created = unix_secs(now);
-        let bytes = build_entry(format, width, height, created, identity, key, payload);
+        let bytes = match payload_digest {
+            Some(digest) => {
+                build_entry_with_digest(format, width, height, created, identity, key, payload, digest)
+            }
+            None => build_entry(format, width, height, created, identity, key, payload),
+        };
         let name = key_to_name(key);
         if self
             .backend
@@ -571,7 +591,32 @@ impl Cache {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .store(key, identity, format, width, height, payload)
+            .store_with_digest(key, identity, format, width, height, payload, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_with_digest(
+        &self,
+        key: &[u8; 32],
+        identity: &SourceIdentity,
+        format: ThumbFormat,
+        width: u16,
+        height: u16,
+        payload: &[u8],
+        payload_digest: [u8; 32],
+    ) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store_with_digest(
+                key,
+                identity,
+                format,
+                width,
+                height,
+                payload,
+                Some(payload_digest),
+            )
     }
 
     pub fn stats(&self) -> CacheStats {

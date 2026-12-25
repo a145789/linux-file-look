@@ -477,7 +477,6 @@ impl Backend {
             let write_result = (|| -> std::io::Result<()> {
                 file.write_all(bytes)?;
                 file.set_modified(mtime)?;
-                file.sync_all()?;
                 Ok(())
             })();
             drop(file);
@@ -511,10 +510,6 @@ impl Backend {
                 unsafe { libc::unlinkat(self.entries.as_raw_fd(), ctmp.as_ptr(), 0) };
                 break;
             }
-            // Best-effort directory durability. The entry is already
-            // atomically visible and fully fsynced.
-            // SAFETY: fsync on an open directory fd.
-            unsafe { libc::fsync(self.entries.as_raw_fd()) };
             return Ok(());
         }
         Err(last_error.unwrap_or_else(|| {
@@ -635,14 +630,11 @@ impl Backend {
         Ok(result)
     }
 
-    pub fn cleanup_stale_temps(&self, now: SystemTime) -> (u64, u64) {
-        let Ok(names) = self.list_cache_names() else {
-            return (0, 0);
-        };
+    pub fn cleanup_stale_temps_from(&self, names: &[String], now: SystemTime) -> (u64, u64) {
         let mut bytes = 0u64;
         let mut count = 0u64;
         for name in names {
-            if !is_temp_name(&name) {
+            if !is_temp_name(name) {
                 continue;
             }
             let Ok(cname) = CString::new(name.as_str()) else {
@@ -664,7 +656,7 @@ impl Backend {
             } else {
                 0
             };
-            if self.remove(&name).is_ok() {
+            if self.remove(name).is_ok() {
                 bytes = bytes.saturating_add(size);
                 count += 1;
             }

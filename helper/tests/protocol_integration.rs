@@ -490,7 +490,7 @@ fn handshake_ping_cache_query_shutdown_and_binary_digest() {
     assert_ne!(ack.uid, 0);
     assert!(ack.cache_enabled && ack.cache_safe);
     assert_eq!(ack.version, "1.0.0");
-    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r7");
+    assert_eq!(ack.build_id, "lfl-thumb-1.0.0-r8");
     let exe_digest = sha256(&std::fs::read(BIN).unwrap());
     assert_eq!(ack.binary_sha256, exe_digest);
 

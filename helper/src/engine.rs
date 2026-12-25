@@ -2,7 +2,7 @@
 //! two-worker bounded thumbnail pool.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -10,11 +10,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cache::{cache_key, Cache, CacheConfig, CACHE_SPEC_VERSION};
-use crate::codec::lz4_compress;
-use crate::image::{process_image, process_preview_image, PreviewImage, Thumbnail};
+use crate::codec::{lz4_compress, Lz4Compressor};
+use crate::image::{process_image_owned, process_preview_image_owned, PreviewImage, Thumbnail};
 use crate::probe::looks_binary;
 use crate::protocol::{
-    decode_client_frame, encode_error_payload, write_frame, ClientMessage, Frame, FrameType, Hello,
+    decode_client_frame, encode_error_payload, write_frame, write_frame_parts, ClientMessage, Frame,
+    FrameType, Hello,
     HelloAck, ImagePreviewDataInfo, ImagePreviewRequest, ListDirDataInfo, ListDirRequest,
     ProbeDataInfo, ProbeReadRequest, Status, StreamDataInfo, StreamReadRequest, ThumbDataInfo,
     VideoProbeDataInfo, VideoProbeRequest, ALL_CAPABILITIES, IMAGE_PREVIEW_DATA_HEADER_LEN,
@@ -36,11 +37,11 @@ const WORKER_COUNT: usize = 2;
 const MAX_QUEUE: usize = 16;
 const PREVIEW_WORKER_COUNT: usize = 2;
 const PREVIEW_MAX_QUEUE: usize = 4;
-const PROBE_WORKER_COUNT: usize = 4;
+const PROBE_WORKER_COUNT: usize = 2;
 const PROBE_MAX_QUEUE: usize = 32;
 const STREAM_QUEUED_FRAME_LIMIT: u64 = 128 * 1024;
 const MAX_ACTIVE_REQUESTS: usize = 128;
-const RECV_TICK: Duration = Duration::from_millis(500);
+const RECV_TICK: Duration = Duration::from_secs(10);
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 macro_rules! diag {
@@ -175,11 +176,7 @@ impl StreamFlow {
                 state.queued_bytes += need;
                 return Some(need);
             }
-            let (guard, _) = self
-                .wake
-                .wait_timeout(state, Duration::from_millis(50))
-                .unwrap_or_else(|e| e.into_inner());
-            state = guard;
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -243,8 +240,7 @@ enum Event {
     ListBatch {
         rid: u32,
         cancel: Arc<AtomicBool>,
-        count: u32,
-        data: Vec<u8>,
+        payload: Vec<u8>,
     },
     ListDone {
         rid: u32,
@@ -262,62 +258,83 @@ enum Event {
     },
 }
 
-struct PoolShared {
-    queue: Mutex<VecDeque<Job>>,
+struct PoolState<T> {
+    queue: VecDeque<T>,
+    spawned: usize,
+    idle: usize,
+}
+
+struct PoolShared<T> {
+    state: Mutex<PoolState<T>>,
     ready: Condvar,
     stop: AtomicBool,
     tx: mpsc::Sender<Event>,
 }
 
 struct WorkerPool {
-    shared: Arc<PoolShared>,
+    shared: Arc<PoolShared<Job>>,
     handles: Vec<JoinHandle<()>>,
 }
 
 impl WorkerPool {
     fn new(tx: mpsc::Sender<Event>) -> Result<Self, String> {
         let shared = Arc::new(PoolShared {
-            queue: Mutex::new(VecDeque::new()),
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                spawned: 0,
+                idle: 0,
+            }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
             tx,
         });
-        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(WORKER_COUNT);
-        for index in 0..WORKER_COUNT {
-            let worker_shared = Arc::clone(&shared);
-            let handle = match thread::Builder::new()
-                .name(format!("lfl-thumb-worker-{index}"))
-                .spawn(move || worker_loop(worker_shared))
-            {
-                Ok(handle) => handle,
-                Err(err) => {
-                    shared.stop.store(true, Ordering::SeqCst);
-                    shared.ready.notify_all();
-                    for handle in handles {
-                        let _ = handle.join();
-                    }
-                    return Err(format!("failed to spawn thumbnail worker: {err}"));
-                }
-            };
-            handles.push(handle);
-        }
-        Ok(Self { shared, handles })
+        Ok(Self {
+            shared,
+            handles: Vec::new(),
+        })
     }
 
-    fn try_submit(&self, job: Job) -> bool {
-        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.len() >= MAX_QUEUE {
-            return false;
+    fn try_submit(&mut self, job: Job) -> bool {
+        let should_spawn = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.queue.len() >= MAX_QUEUE {
+                return false;
+            }
+            state.queue.push_back(job);
+            let need_thread = state.idle == 0 && state.spawned < WORKER_COUNT;
+            if need_thread {
+                state.spawned += 1;
+            }
+            need_thread
+        };
+        if should_spawn {
+            let idx = self.handles.len();
+            let worker_shared = Arc::clone(&self.shared);
+            match thread::Builder::new()
+                .name(format!("lfl-thumb-worker-{idx}"))
+                .spawn(move || worker_loop(worker_shared))
+            {
+                Ok(handle) => {
+                    self.handles.push(handle);
+                }
+                Err(_) => {
+                    let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.spawned = state.spawned.saturating_sub(1);
+                    if state.spawned == 0 {
+                        let _ = state.queue.pop_back();
+                        return false;
+                    }
+                }
+            }
         }
-        queue.push_back(job);
         self.shared.ready.notify_one();
         true
     }
 
     fn cancel_queued(&self, rid: u32) -> bool {
-        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(position) = queue.iter().position(|job| job.rid == rid) {
-            queue.remove(position);
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(position) = state.queue.iter().position(|job| job.rid == rid) {
+            state.queue.remove(position);
             true
         } else {
             false
@@ -327,47 +344,51 @@ impl WorkerPool {
     fn shutdown(self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.ready.notify_all();
-        // Decode reads observe the cancellation flags set by the caller, so a
-        // worker normally exits almost immediately. Never block shutdown
-        // forever on an uninterruptible decoder or a stuck kernel call:
-        // wait a bounded grace period, reap finished threads, then detach the
-        // rest and let process exit terminate them.
-        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
-        let mut pending = self.handles;
-        loop {
-            let mut still_running = Vec::new();
-            for handle in pending {
-                if handle.is_finished() {
-                    let _ = handle.join();
-                } else {
-                    still_running.push(handle);
-                }
-            }
-            if still_running.is_empty() {
-                break;
-            }
-            if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                drop(still_running);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-            pending = still_running;
-        }
+        wait_handles_bounded(self.handles);
     }
 }
 
-fn worker_loop(shared: Arc<PoolShared>) {
+fn wait_handles_bounded(handles: Vec<JoinHandle<()>>) {
+    if handles.is_empty() {
+        return;
+    }
+    let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
+    let mut pending = handles;
+    loop {
+        let mut still_running = Vec::new();
+        for handle in pending {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                still_running.push(handle);
+            }
+        }
+        if still_running.is_empty() {
+            break;
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            drop(still_running);
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+        pending = still_running;
+    }
+}
+
+fn worker_loop(shared: Arc<PoolShared<Job>>) {
     loop {
         let job = {
-            let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if shared.stop.load(Ordering::SeqCst) {
                     return;
                 }
-                if let Some(job) = queue.pop_front() {
+                if let Some(job) = state.queue.pop_front() {
                     break job;
                 }
-                queue = shared.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+                state.idle += 1;
+                state = shared.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                state.idle = state.idle.saturating_sub(1);
             }
         };
         if shared.stop.load(Ordering::SeqCst) {
@@ -390,62 +411,70 @@ fn worker_loop(shared: Arc<PoolShared>) {
     }
 }
 
-struct PreviewPoolShared {
-    queue: Mutex<VecDeque<PreviewJob>>,
-    ready: Condvar,
-    stop: AtomicBool,
-    tx: mpsc::Sender<Event>,
-}
-
 struct PreviewPool {
-    shared: Arc<PreviewPoolShared>,
+    shared: Arc<PoolShared<PreviewJob>>,
     handles: Vec<JoinHandle<()>>,
 }
 
 impl PreviewPool {
     fn new(tx: mpsc::Sender<Event>) -> Result<Self, String> {
-        let shared = Arc::new(PreviewPoolShared {
-            queue: Mutex::new(VecDeque::new()),
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                spawned: 0,
+                idle: 0,
+            }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
             tx,
         });
-        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(PREVIEW_WORKER_COUNT);
-        for index in 0..PREVIEW_WORKER_COUNT {
-            let worker_shared = Arc::clone(&shared);
-            let handle = match thread::Builder::new()
-                .name(format!("lfl-preview-worker-{index}"))
-                .spawn(move || preview_worker_loop(worker_shared))
-            {
-                Ok(handle) => handle,
-                Err(err) => {
-                    shared.stop.store(true, Ordering::SeqCst);
-                    shared.ready.notify_all();
-                    for handle in handles {
-                        let _ = handle.join();
-                    }
-                    return Err(format!("failed to spawn preview worker: {err}"));
-                }
-            };
-            handles.push(handle);
-        }
-        Ok(Self { shared, handles })
+        Ok(Self {
+            shared,
+            handles: Vec::new(),
+        })
     }
 
-    fn try_submit(&self, job: PreviewJob) -> bool {
-        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.len() >= PREVIEW_MAX_QUEUE {
-            return false;
+    fn try_submit(&mut self, job: PreviewJob) -> bool {
+        let should_spawn = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.queue.len() >= PREVIEW_MAX_QUEUE {
+                return false;
+            }
+            state.queue.push_back(job);
+            let need_thread = state.idle == 0 && state.spawned < PREVIEW_WORKER_COUNT;
+            if need_thread {
+                state.spawned += 1;
+            }
+            need_thread
+        };
+        if should_spawn {
+            let idx = self.handles.len();
+            let worker_shared = Arc::clone(&self.shared);
+            match thread::Builder::new()
+                .name(format!("lfl-preview-worker-{idx}"))
+                .spawn(move || preview_worker_loop(worker_shared))
+            {
+                Ok(handle) => {
+                    self.handles.push(handle);
+                }
+                Err(_) => {
+                    let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.spawned = state.spawned.saturating_sub(1);
+                    if state.spawned == 0 {
+                        let _ = state.queue.pop_back();
+                        return false;
+                    }
+                }
+            }
         }
-        queue.push_back(job);
         self.shared.ready.notify_one();
         true
     }
 
     fn cancel_queued(&self, rid: u32) -> bool {
-        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(position) = queue.iter().position(|job| job.rid == rid) {
-            queue.remove(position);
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(position) = state.queue.iter().position(|job| job.rid == rid) {
+            state.queue.remove(position);
             true
         } else {
             false
@@ -455,42 +484,24 @@ impl PreviewPool {
     fn shutdown(self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.ready.notify_all();
-        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
-        let mut pending = self.handles;
-        loop {
-            let mut still_running = Vec::new();
-            for handle in pending {
-                if handle.is_finished() {
-                    let _ = handle.join();
-                } else {
-                    still_running.push(handle);
-                }
-            }
-            if still_running.is_empty() {
-                break;
-            }
-            if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                drop(still_running);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-            pending = still_running;
-        }
+        wait_handles_bounded(self.handles);
     }
 }
 
-fn preview_worker_loop(shared: Arc<PreviewPoolShared>) {
+fn preview_worker_loop(shared: Arc<PoolShared<PreviewJob>>) {
     loop {
         let job = {
-            let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if shared.stop.load(Ordering::SeqCst) {
                     return;
                 }
-                if let Some(job) = queue.pop_front() {
+                if let Some(job) = state.queue.pop_front() {
                     break job;
                 }
-                queue = shared.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+                state.idle += 1;
+                state = shared.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                state.idle = state.idle.saturating_sub(1);
             }
         };
         if shared.stop.load(Ordering::SeqCst) {
@@ -558,9 +569,12 @@ fn process_preview_job(job: &PreviewJob) -> PreviewOutcome {
     if !opened.is_unchanged() {
         return PreviewOutcome::Error(Status::SourceChanged);
     }
-    let result = process_preview_image(&data, job.request.max_side, job.jpeg_quality, &mut check);
-    drop(data);
-    let image = match result {
+    let image = match process_preview_image_owned(
+        data,
+        job.request.max_side,
+        job.jpeg_quality,
+        &mut check,
+    ) {
         Ok(image) => image,
         Err(status) => return PreviewOutcome::Error(status),
     };
@@ -573,62 +587,70 @@ fn process_preview_job(job: &PreviewJob) -> PreviewOutcome {
     PreviewOutcome::Image(image)
 }
 
-struct ProbePoolShared {
-    queue: Mutex<VecDeque<ProbeJob>>,
-    ready: Condvar,
-    stop: AtomicBool,
-    tx: mpsc::Sender<Event>,
-}
-
 struct ProbePool {
-    shared: Arc<ProbePoolShared>,
+    shared: Arc<PoolShared<ProbeJob>>,
     handles: Vec<JoinHandle<()>>,
 }
 
 impl ProbePool {
     fn new(tx: mpsc::Sender<Event>) -> Result<Self, String> {
-        let shared = Arc::new(ProbePoolShared {
-            queue: Mutex::new(VecDeque::new()),
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                spawned: 0,
+                idle: 0,
+            }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
             tx,
         });
-        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(PROBE_WORKER_COUNT);
-        for index in 0..PROBE_WORKER_COUNT {
-            let worker_shared = Arc::clone(&shared);
-            let handle = match thread::Builder::new()
-                .name(format!("lfl-probe-worker-{index}"))
-                .spawn(move || probe_worker_loop(worker_shared))
-            {
-                Ok(handle) => handle,
-                Err(err) => {
-                    shared.stop.store(true, Ordering::SeqCst);
-                    shared.ready.notify_all();
-                    for handle in handles {
-                        let _ = handle.join();
-                    }
-                    return Err(format!("failed to spawn probe worker: {err}"));
-                }
-            };
-            handles.push(handle);
-        }
-        Ok(Self { shared, handles })
+        Ok(Self {
+            shared,
+            handles: Vec::new(),
+        })
     }
 
-    fn try_submit(&self, job: ProbeJob) -> bool {
-        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.len() >= PROBE_MAX_QUEUE {
-            return false;
+    fn try_submit(&mut self, job: ProbeJob) -> bool {
+        let should_spawn = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.queue.len() >= PROBE_MAX_QUEUE {
+                return false;
+            }
+            state.queue.push_back(job);
+            let need_thread = state.idle == 0 && state.spawned < PROBE_WORKER_COUNT;
+            if need_thread {
+                state.spawned += 1;
+            }
+            need_thread
+        };
+        if should_spawn {
+            let idx = self.handles.len();
+            let worker_shared = Arc::clone(&self.shared);
+            match thread::Builder::new()
+                .name(format!("lfl-probe-worker-{idx}"))
+                .spawn(move || probe_worker_loop(worker_shared))
+            {
+                Ok(handle) => {
+                    self.handles.push(handle);
+                }
+                Err(_) => {
+                    let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.spawned = state.spawned.saturating_sub(1);
+                    if state.spawned == 0 {
+                        let _ = state.queue.pop_back();
+                        return false;
+                    }
+                }
+            }
         }
-        queue.push_back(job);
         self.shared.ready.notify_one();
         true
     }
 
     fn cancel_queued(&self, rid: u32) -> bool {
-        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(position) = queue.iter().position(|job| job.rid == rid) {
-            queue.remove(position);
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(position) = state.queue.iter().position(|job| job.rid == rid) {
+            state.queue.remove(position);
             true
         } else {
             false
@@ -638,42 +660,24 @@ impl ProbePool {
     fn shutdown(self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.ready.notify_all();
-        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
-        let mut pending = self.handles;
-        loop {
-            let mut still_running = Vec::new();
-            for handle in pending {
-                if handle.is_finished() {
-                    let _ = handle.join();
-                } else {
-                    still_running.push(handle);
-                }
-            }
-            if still_running.is_empty() {
-                break;
-            }
-            if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                drop(still_running);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-            pending = still_running;
-        }
+        wait_handles_bounded(self.handles);
     }
 }
 
-fn probe_worker_loop(shared: Arc<ProbePoolShared>) {
+fn probe_worker_loop(shared: Arc<PoolShared<ProbeJob>>) {
     loop {
         let job = {
-            let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if shared.stop.load(Ordering::SeqCst) {
                     return;
                 }
-                if let Some(job) = queue.pop_front() {
+                if let Some(job) = state.queue.pop_front() {
                     break job;
                 }
-                queue = shared.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+                state.idle += 1;
+                state = shared.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                state.idle = state.idle.saturating_sub(1);
             }
         };
         if shared.stop.load(Ordering::SeqCst) {
@@ -744,15 +748,19 @@ fn process_probe_job(job: &ProbeJob) -> Result<ProbeOutcome, Status> {
         flags |= PROBE_RESULT_TRUNCATED;
     }
     let mut codec = PROBE_CODEC_RAW;
-    let mut encoded = raw.clone();
-    if job.request.flags & PROBE_REQUEST_FLAG_ALLOW_COMPRESSION != 0 && bytes_read >= 64 {
+    let encoded = if job.request.flags & PROBE_REQUEST_FLAG_ALLOW_COMPRESSION != 0 && bytes_read >= 64
+    {
         let compressed = lz4_compress(&raw);
         if compressed.len() + 16 < raw.len() && compressed.len() <= PROBE_MAX_BYTES {
-            encoded = compressed;
             codec = PROBE_CODEC_LZ4;
             flags |= PROBE_RESULT_COMPRESSED;
+            compressed
+        } else {
+            raw
         }
-    }
+    } else {
+        raw
+    };
     if encoded.len() > PROBE_MAX_BYTES || bytes_read > PROBE_MAX_BYTES {
         return Err(Status::TooLarge);
     }
@@ -850,6 +858,9 @@ fn stream_copy(job: &StreamJob) -> Result<(), Status> {
     }
     let mut hasher = Sha256::new();
     let mut adaptive = job.request.flags & STREAM_REQUEST_FLAG_ADAPTIVE != 0;
+    let mut compressor = adaptive.then(Lz4Compressor::new);
+    let mut raw_buf = Vec::new();
+    let mut comp_buf = Vec::new();
     while cursor < target_end {
         check()?;
         let remaining = target_end - cursor;
@@ -857,29 +868,60 @@ fn stream_copy(job: &StreamJob) -> Result<(), Status> {
         if raw_len == 0 {
             break;
         }
-        let raw = opened.read_prefix_exact(raw_len, &mut check)?;
-        hasher.update(&raw);
-        let mut codec = PROBE_CODEC_RAW;
-        let mut wire = raw;
-        if adaptive {
-            let compressed = lz4_compress(&wire);
-            if compressed.len().saturating_mul(10) < wire.len().saturating_mul(9)
-                && STREAM_DATA_HEADER_LEN + compressed.len() <= MAX_PAYLOAD_BYTES
-            {
-                wire = compressed;
-                codec = PROBE_CODEC_LZ4;
-            } else {
-                adaptive = false;
-            }
-        }
-        let reserved = (STREAM_DATA_HEADER_LEN + raw_len) as u64;
-        let Some(reserved) = flow.reserve(reserved) else {
+        // Reserve client credit before reading so helper memory stays bounded
+        // by the negotiated window even when the link stalls.
+        let need_reserve = (STREAM_DATA_HEADER_LEN + raw_len) as u64;
+        let Some(reserved) = flow.reserve(need_reserve) else {
             return Err(Status::Canceled);
         };
-        let info = StreamDataInfo::data(codec, cursor, raw_len as u32, wire.len() as u32);
-        let mut payload = Vec::with_capacity(STREAM_DATA_HEADER_LEN + wire.len());
-        payload.extend_from_slice(&info.encode());
-        payload.extend_from_slice(&wire);
+        let payload = if adaptive {
+            raw_buf.resize(raw_len, 0);
+            if let Err(status) = opened.read_exact_into(&mut raw_buf, &mut check) {
+                flow.complete(reserved, reserved);
+                return Err(status);
+            }
+            hasher.update(&raw_buf);
+            let mut codec = PROBE_CODEC_RAW;
+            let mut wire: &[u8] = &raw_buf;
+            let mut drop_adaptive = false;
+            if let Some(comp) = compressor.as_mut() {
+                comp.compress_into(&raw_buf, &mut comp_buf);
+                if comp_buf.len().saturating_mul(10) < raw_len.saturating_mul(9)
+                    && STREAM_DATA_HEADER_LEN + comp_buf.len() <= MAX_PAYLOAD_BYTES
+                {
+                    wire = &comp_buf;
+                    codec = PROBE_CODEC_LZ4;
+                } else {
+                    drop_adaptive = true;
+                }
+            }
+            let info = StreamDataInfo::data(codec, cursor, raw_len as u32, wire.len() as u32);
+            let mut payload = Vec::with_capacity(STREAM_DATA_HEADER_LEN + wire.len());
+            payload.extend_from_slice(&info.encode());
+            payload.extend_from_slice(wire);
+            if drop_adaptive {
+                adaptive = false;
+                compressor = None;
+                raw_buf = Vec::new();
+                comp_buf = Vec::new();
+            }
+            payload
+        } else {
+            // Non-adaptive fast path: read straight into the outbound frame
+            // payload after the 56-byte header with zero extra copy.
+            let mut payload = vec![0u8; STREAM_DATA_HEADER_LEN + raw_len];
+            if let Err(status) =
+                opened.read_exact_into(&mut payload[STREAM_DATA_HEADER_LEN..], &mut check)
+            {
+                flow.complete(reserved, reserved);
+                return Err(status);
+            }
+            hasher.update(&payload[STREAM_DATA_HEADER_LEN..]);
+            let info =
+                StreamDataInfo::data(PROBE_CODEC_RAW, cursor, raw_len as u32, raw_len as u32);
+            payload[..STREAM_DATA_HEADER_LEN].copy_from_slice(&info.encode());
+            payload
+        };
         if let Err(status) = emit_stream_frame(job, reserved, payload, false) {
             flow.complete(reserved, 0);
             return Err(status);
@@ -900,8 +942,16 @@ fn stream_copy(job: &StreamJob) -> Result<(), Status> {
     Ok(())
 }
 
-fn encode_dir_batch(entries: &[DirEntryRecord]) -> Vec<u8> {
-    let mut out = Vec::new();
+fn encode_dir_batch_frame(entries: &[DirEntryRecord]) -> Vec<u8> {
+    let data_len: usize = entries.iter().map(|entry| 28 + entry.name.len()).sum();
+    let mut out = Vec::with_capacity(LIST_DIR_DATA_HEADER_LEN + data_len);
+    let info = ListDirDataInfo {
+        status: Status::Ok,
+        flags: 0,
+        entry_count: entries.len() as u32,
+        data_len: data_len as u32,
+    };
+    out.extend_from_slice(&info.encode());
     for entry in entries {
         let name = entry.name.as_bytes();
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -939,14 +989,12 @@ fn list_dir_worker_loop(job: ListDirJob) {
             if job.cancel.load(Ordering::SeqCst) {
                 return Err(Status::Canceled);
             }
-            let count = entries.len() as u32;
-            let data = encode_dir_batch(&entries);
+            let payload = encode_dir_batch_frame(&entries);
             job.tx
                 .send(Event::ListBatch {
                     rid: job.rid,
                     cancel: Arc::clone(&job.cancel),
-                    count,
-                    data,
+                    payload,
                 })
                 .map_err(|_| Status::Canceled)
         },
@@ -1084,15 +1132,13 @@ fn process_job(job: &Job) -> Outcome {
     if let Err(status) = check() {
         return Outcome::Error(status);
     }
-    let thumb_result = process_image(
-        &data,
+    let thumb = match process_image_owned(
+        data,
         job.request.max_side,
         job.hello.jpeg_quality,
         job.hello.source_max_pixels,
         &mut check,
-    );
-    drop(data);
-    let thumb = match thumb_result {
+    ) {
         Ok(thumb) => thumb,
         Err(status) => return Outcome::Error(status),
     };
@@ -1103,14 +1149,15 @@ fn process_job(job: &Job) -> Outcome {
         return Outcome::Error(status);
     }
     // Store only after the source identity was re-verified after decode and
-    // encoding. Store failures never fail the request.
-    job.cache.store(
+    // encoding. Reuse the already-computed SHA-256 digest.
+    job.cache.store_with_digest(
         &key,
         &identity,
         thumb.format,
         thumb.width,
         thumb.height,
         &thumb.data,
+        thumb.sha256,
     );
     if let Err(status) = check() {
         return Outcome::Error(status);
@@ -1311,7 +1358,7 @@ impl PreparedResult {
 }
 
 struct Connection<W: Write> {
-    writer: W,
+    writer: BufWriter<W>,
     tx: mpsc::Sender<Event>,
     binary_sha256: [u8; 32],
     cache_base_override: Option<PathBuf>,
@@ -1343,7 +1390,7 @@ impl<W: Write> Connection<W> {
         let preview_pool = PreviewPool::new(tx.clone())?;
         let probe_pool = ProbePool::new(tx.clone())?;
         Ok(Self {
-            writer,
+            writer: BufWriter::with_capacity(65_536, writer),
             tx,
             binary_sha256,
             cache_base_override,
@@ -1420,31 +1467,39 @@ impl<W: Write> Connection<W> {
                 break;
             }
             let seq = prep.next_seq;
-            let header_bytes: Vec<u8> = match &prep.header {
+            let body = if chunk_len > 0 {
+                &prep.data[prep.offset..prep.offset + chunk_len]
+            } else {
+                &[]
+            };
+            let send_res = match &prep.header {
                 PreparedHeader::Thumb(info) => {
                     let mut info = *info;
                     info.offset = prep.offset as u32;
-                    info.encode().to_vec()
+                    let hdr = info.encode();
+                    write_frame_parts(&mut self.writer, frame_type, rid, seq, &hdr, body)
                 }
                 PreparedHeader::Image(info) => {
                     let mut info = *info;
                     info.offset = prep.offset as u32;
-                    info.encode().to_vec()
+                    let hdr = info.encode();
+                    write_frame_parts(&mut self.writer, frame_type, rid, seq, &hdr, body)
                 }
                 PreparedHeader::Probe(info) => {
                     let mut info = *info;
                     info.offset = prep.offset as u32;
-                    info.encode().to_vec()
+                    let hdr = info.encode();
+                    write_frame_parts(&mut self.writer, frame_type, rid, seq, &hdr, body)
                 }
-                PreparedHeader::Video(info) => info.encode(),
+                PreparedHeader::Video(info) => {
+                    let hdr = info.encode();
+                    write_frame_parts(&mut self.writer, frame_type, rid, seq, &hdr, body)
+                }
             };
-            let mut payload = Vec::with_capacity(payload_len);
-            payload.extend_from_slice(&header_bytes);
-            if chunk_len > 0 {
-                payload.extend_from_slice(&prep.data[prep.offset..prep.offset + chunk_len]);
-            }
-            debug_assert_eq!(payload.len(), payload_len);
-            self.send_frame(frame_type, rid, seq, &payload)?;
+            send_res.map_err(|e| format!("stdout write failed: {e}"))?;
+            self.writer
+                .flush()
+                .map_err(|e| format!("stdout flush failed: {e}"))?;
             self.outstanding_credit -= payload_len as u64;
 
             let finished = {
@@ -1479,9 +1534,10 @@ impl<W: Write> Connection<W> {
             if needed > self.outstanding_credit {
                 return Ok(());
             }
+            let Some(front) = self.list_outputs.pop_front() else {
+                return Ok(());
+            };
             let final_frame = front.final_frame;
-            let payload = front.payload.clone();
-            self.list_outputs.pop_front();
             let Some(seq) = self.lists.get_mut(&rid).map(|next| {
                 let current = *next;
                 *next = next.wrapping_add(1);
@@ -1489,7 +1545,7 @@ impl<W: Write> Connection<W> {
             }) else {
                 continue;
             };
-            self.send_frame(FrameType::ListDirData, rid, seq, &payload)?;
+            self.send_frame(FrameType::ListDirData, rid, seq, &front.payload)?;
             self.outstanding_credit -= needed;
             if final_frame {
                 self.lists.remove(&rid);
@@ -1982,21 +2038,11 @@ impl<W: Write> Connection<W> {
         &mut self,
         rid: u32,
         cancel: Arc<AtomicBool>,
-        count: u32,
-        data: Vec<u8>,
+        payload: Vec<u8>,
     ) -> Result<(), String> {
         if self.list_cancelled(rid, &cancel) {
             return Ok(());
         }
-        let info = ListDirDataInfo {
-            status: Status::Ok,
-            flags: 0,
-            entry_count: count,
-            data_len: data.len() as u32,
-        };
-        let mut payload = Vec::with_capacity(LIST_DIR_DATA_HEADER_LEN + data.len());
-        payload.extend_from_slice(&info.encode());
-        payload.extend_from_slice(&data);
         self.list_outputs.push_back(ListOutFrame {
             rid,
             payload,
@@ -2199,69 +2245,9 @@ impl<W: Write> Connection<W> {
         self.pool.shutdown();
         self.preview_pool.shutdown();
         self.probe_pool.shutdown();
-        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
-        let mut pending = self.stream_handles;
-        loop {
-            let mut still_running = Vec::new();
-            for handle in pending {
-                if handle.is_finished() {
-                    let _ = handle.join();
-                } else {
-                    still_running.push(handle);
-                }
-            }
-            if still_running.is_empty() {
-                break;
-            }
-            if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                drop(still_running);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-            pending = still_running;
-        }
-        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
-        let mut pending = self.list_handles;
-        loop {
-            let mut still_running = Vec::new();
-            for handle in pending {
-                if handle.is_finished() {
-                    let _ = handle.join();
-                } else {
-                    still_running.push(handle);
-                }
-            }
-            if still_running.is_empty() {
-                break;
-            }
-            if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                drop(still_running);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-            pending = still_running;
-        }
-        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE);
-        let mut pending = self.video_handles;
-        loop {
-            let mut still_running = Vec::new();
-            for handle in pending {
-                if handle.is_finished() {
-                    let _ = handle.join();
-                } else {
-                    still_running.push(handle);
-                }
-            }
-            if still_running.is_empty() {
-                break;
-            }
-            if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                drop(still_running);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-            pending = still_running;
-        }
+        wait_handles_bounded(self.stream_handles);
+        wait_handles_bounded(self.list_handles);
+        wait_handles_bounded(self.video_handles);
     }
 }
 
@@ -2399,10 +2385,9 @@ pub fn run<R: Read + Send + 'static, W: Write>(
             Event::ListBatch {
                 rid,
                 cancel,
-                count,
-                data,
+                payload,
             } => {
-                if let Err(message) = conn.on_list_batch(rid, cancel, count, data) {
+                if let Err(message) = conn.on_list_batch(rid, cancel, payload) {
                     diag!("lfl-thumb-helper: fatal: {message}");
                     exit_code = 3;
                     break;

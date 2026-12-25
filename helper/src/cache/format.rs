@@ -244,6 +244,30 @@ pub(super) fn build_entry(
     key: &[u8; 32],
     payload: &[u8],
 ) -> Vec<u8> {
+    let payload_digest: [u8; 32] = Sha256::digest(payload).into();
+    build_entry_with_digest(
+        format,
+        width,
+        height,
+        created_unix_secs,
+        identity,
+        key,
+        payload,
+        payload_digest,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_entry_with_digest(
+    format: ThumbFormat,
+    width: u16,
+    height: u16,
+    created_unix_secs: u64,
+    identity: &SourceIdentity,
+    key: &[u8; 32],
+    payload: &[u8],
+    payload_digest: [u8; 32],
+) -> Vec<u8> {
     let mut header = [0u8; CACHE_HEADER_LEN];
     header[0..8].copy_from_slice(&CACHE_HEADER_MAGIC);
     header[8..10].copy_from_slice(&CACHE_ENTRY_VERSION.to_le_bytes());
@@ -260,7 +284,6 @@ pub(super) fn build_entry(
     header[56..64].copy_from_slice(&identity.mtime_ns.to_le_bytes());
     header[64..72].copy_from_slice(&identity.ctime_ns.to_le_bytes());
     header[72..104].copy_from_slice(key);
-    let payload_digest: [u8; 32] = Sha256::digest(payload).into();
     header[104..136].copy_from_slice(&payload_digest);
     let mut crc = Crc32::new();
     crc.update(&header[..CRC_OFFSET]);

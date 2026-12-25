@@ -180,10 +180,14 @@ fn jpeg_has_eoi(data: &[u8]) -> bool {
             return false;
         }
         if marker == 0xDA {
-            let entropy_start = pos + seg_len;
-            return data[entropy_start..]
+            let entropy = &data[pos + seg_len..];
+            if entropy.ends_with(&[0xFF, 0xD9]) {
+                return true;
+            }
+            return entropy
                 .windows(2)
-                .any(|pair| pair[0] == 0xFF && pair[1] == 0xD9);
+                .rposition(|pair| pair[0] == 0xFF && pair[1] == 0xD9)
+                .is_some();
         }
         pos += seg_len;
     }
@@ -232,9 +236,12 @@ pub(crate) fn encode_jpeg_capped(
     check: &mut dyn FnMut() -> Result<(), Status>,
 ) -> Result<Vec<u8>, Status> {
     let mut quality = requested_quality.clamp(1, 100);
+    let init_cap = ((rgb.width() as usize).saturating_mul(rgb.height() as usize) / 2)
+        .max(4096)
+        .min(max_output_bytes);
     loop {
         check()?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(init_cap);
         let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
         encoder
             .encode(
@@ -255,16 +262,16 @@ pub(crate) fn encode_jpeg_capped(
     }
 }
 
-fn encode_png_rgba(
+fn encode_png_with_settings(
     rgba: &image::RgbaImage,
-    max_output_bytes: usize,
-    check: &mut dyn FnMut() -> Result<(), Status>,
+    compression: CompressionType,
+    filter: PngFilterType,
 ) -> Result<Vec<u8>, Status> {
-    check()?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(
+        ((rgba.width() as usize).saturating_mul(rgba.height() as usize)).clamp(4096, 1024 * 1024),
+    );
     {
-        let encoder =
-            PngEncoder::new_with_quality(&mut out, CompressionType::Best, PngFilterType::Adaptive);
+        let encoder = PngEncoder::new_with_quality(&mut out, compression, filter);
         encoder
             .write_image(
                 rgba.as_raw(),
@@ -274,11 +281,36 @@ fn encode_png_rgba(
             )
             .map_err(|_| Status::IoError)?;
     }
+    Ok(out)
+}
+
+fn encode_png_rgba(
+    rgba: &image::RgbaImage,
+    max_output_bytes: usize,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<Vec<u8>, Status> {
     check()?;
-    if out.len() > max_output_bytes {
+    if max_output_bytes > MAX_THUMB_BYTES {
+        // Large manual previews favor encoding speed over squeezing every byte.
+        let out = encode_png_with_settings(rgba, CompressionType::Fast, PngFilterType::Sub)?;
+        check()?;
+        if out.len() > max_output_bytes {
+            return Err(Status::TooLarge);
+        }
+        return Ok(out);
+    }
+    let out = encode_png_with_settings(rgba, CompressionType::Default, PngFilterType::Paeth)?;
+    check()?;
+    if out.len() <= max_output_bytes {
+        return Ok(out);
+    }
+    // Retry once at maximum compression before rejecting as too large.
+    let best = encode_png_with_settings(rgba, CompressionType::Best, PngFilterType::Adaptive)?;
+    check()?;
+    if best.len() > max_output_bytes {
         return Err(Status::TooLarge);
     }
-    Ok(out)
+    Ok(best)
 }
 
 pub fn process_image(
@@ -296,6 +328,27 @@ pub fn process_image(
         MAX_THUMB_BYTES,
         check,
     )
+}
+
+/// Consume an owned encoded source buffer so it is freed immediately after
+/// decoding, before transparency scanning, resizing, and encoding.
+pub fn process_image_owned(
+    data: Vec<u8>,
+    max_side: u16,
+    jpeg_quality: u8,
+    max_pixels: u64,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<Thumbnail, Status> {
+    let config = ImageProcessConfig {
+        min_max_side: MIN_MAX_SIDE,
+        max_max_side: MAX_MAX_SIDE,
+        max_source_bytes: MAX_SOURCE_BYTES as usize,
+        max_pixels: MAX_SOURCE_PIXELS,
+        max_source_side: MAX_SOURCE_PIXELS.min(u64::from(u32::MAX)) as u32,
+        max_output_bytes: MAX_THUMB_BYTES,
+    };
+    process_image_inner_owned(Some(data), &[], max_side, jpeg_quality, max_pixels, config, check)
+        .map(|processed| processed.thumbnail)
 }
 
 pub fn process_image_with_limit(
@@ -346,6 +399,33 @@ pub fn process_preview_image(
     )
 }
 
+/// Owned variant of `process_preview_image` that releases the compressed input
+/// immediately after decoding to lower peak RSS on large images.
+pub fn process_preview_image_owned(
+    data: Vec<u8>,
+    max_side: u16,
+    jpeg_quality: u8,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<PreviewImage, Status> {
+    let config = ImageProcessConfig {
+        min_max_side: 1,
+        max_max_side: MAX_IMAGE_PREVIEW_SIDE,
+        max_source_bytes: MAX_IMAGE_SOURCE_BYTES,
+        max_pixels: MAX_IMAGE_SOURCE_PIXELS,
+        max_source_side: MAX_IMAGE_SOURCE_SIDE,
+        max_output_bytes: MAX_IMAGE_PREVIEW_BYTES,
+    };
+    process_image_inner_owned(
+        Some(data),
+        &[],
+        max_side,
+        jpeg_quality,
+        MAX_IMAGE_SOURCE_PIXELS,
+        config,
+        check,
+    )
+}
+
 fn process_image_inner(
     data: &[u8],
     max_side: u16,
@@ -354,6 +434,19 @@ fn process_image_inner(
     config: ImageProcessConfig,
     check: &mut dyn FnMut() -> Result<(), Status>,
 ) -> Result<PreviewImage, Status> {
+    process_image_inner_owned(None, data, max_side, jpeg_quality, max_pixels, config, check)
+}
+
+fn process_image_inner_owned(
+    owned_data: Option<Vec<u8>>,
+    borrowed_data: &[u8],
+    max_side: u16,
+    jpeg_quality: u8,
+    max_pixels: u64,
+    config: ImageProcessConfig,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<PreviewImage, Status> {
+    let data: &[u8] = owned_data.as_deref().unwrap_or(borrowed_data);
     if !(config.min_max_side..=config.max_max_side).contains(&max_side)
         || !(1..=100).contains(&jpeg_quality)
         || config.max_output_bytes == 0
@@ -467,6 +560,8 @@ fn process_image_inner(
             (width, height, own_dynamic_image(decoded)?)
         }
     };
+    // Release the encoded source bytes before scanning, resizing, and encoding.
+    drop(owned_data);
     check()?;
 
     let (actual_width, actual_height) = owned.dimensions();
@@ -500,13 +595,27 @@ fn process_image_inner(
         (out_width, out_height)
     };
     let needs_resize = (pre_width, pre_height) != (actual_width, actual_height);
+    let use_area_pre = actual_width >= pre_width.saturating_mul(2)
+        && actual_height >= pre_height.saturating_mul(2);
 
     match owned {
         OwnedPixels::Rgba(rgba) => {
-            let transparent = rgba.pixels().any(|pixel| pixel.0[3] != 255);
-            if transparent {
+            if has_transparency(rgba.as_raw()) {
                 let resized = if needs_resize {
-                    resize(&rgba, pre_width, pre_height, FilterType::Triangle)
+                    if use_area_pre {
+                        let mid_w = pre_width.saturating_mul(2).min(actual_width);
+                        let mid_h = pre_height.saturating_mul(2).min(actual_height);
+                        let mid = downscale_area_rgba(&rgba, mid_w, mid_h, check)?;
+                        drop(rgba);
+                        check()?;
+                        if (mid_w, mid_h) == (pre_width, pre_height) {
+                            mid
+                        } else {
+                            resize(&mid, pre_width, pre_height, FilterType::Triangle)
+                        }
+                    } else {
+                        resize(&rgba, pre_width, pre_height, FilterType::Triangle)
+                    }
                 } else {
                     rgba
                 };
@@ -529,17 +638,37 @@ fn process_image_inner(
                     orig_height,
                 })
             } else {
-                let rgb = rgba_to_rgb_in_place(rgba)?;
-                let thumbnail = encode_rgb_thumbnail(
-                    rgb,
-                    needs_resize,
-                    (pre_width, pre_height),
-                    (out_width, out_height),
-                    orientation,
-                    jpeg_quality,
-                    config.max_output_bytes,
-                    check,
-                )?;
+                let thumbnail = if needs_resize && use_area_pre {
+                    // Convert opaque RGBA -> RGB during integer area downscaling,
+                    // skipping a full-resolution compaction pass.
+                    let mid_w = pre_width.saturating_mul(2).min(actual_width);
+                    let mid_h = pre_height.saturating_mul(2).min(actual_height);
+                    let mid_rgb = downscale_area_rgba_to_rgb(&rgba, mid_w, mid_h, check)?;
+                    drop(rgba);
+                    check()?;
+                    encode_rgb_thumbnail(
+                        mid_rgb,
+                        (mid_w, mid_h) != (pre_width, pre_height),
+                        (pre_width, pre_height),
+                        (out_width, out_height),
+                        orientation,
+                        jpeg_quality,
+                        config.max_output_bytes,
+                        check,
+                    )?
+                } else {
+                    let rgb = rgba_to_rgb_in_place(rgba)?;
+                    encode_rgb_thumbnail(
+                        rgb,
+                        needs_resize,
+                        (pre_width, pre_height),
+                        (out_width, out_height),
+                        orientation,
+                        jpeg_quality,
+                        config.max_output_bytes,
+                        check,
+                    )?
+                };
                 Ok(PreviewImage {
                     thumbnail,
                     orig_width,
@@ -548,9 +677,20 @@ fn process_image_inner(
             }
         }
         OwnedPixels::Rgb(rgb) => {
+            let (rgb, still_needs_resize) = if needs_resize && use_area_pre {
+                let mid_w = pre_width.saturating_mul(2).min(actual_width);
+                let mid_h = pre_height.saturating_mul(2).min(actual_height);
+                let mid = downscale_area_rgb(&rgb, mid_w, mid_h, check)?;
+                drop(rgb);
+                check()?;
+                let need_tri = (mid_w, mid_h) != (pre_width, pre_height);
+                (mid, need_tri)
+            } else {
+                (rgb, needs_resize)
+            };
             let thumbnail = encode_rgb_thumbnail(
                 rgb,
-                needs_resize,
+                still_needs_resize,
                 (pre_width, pre_height),
                 (out_width, out_height),
                 orientation,
@@ -650,6 +790,170 @@ fn own_dynamic_image(decoded: DynamicImage) -> Result<OwnedPixels, Status> {
     } else {
         Ok(OwnedPixels::Rgb(decoded.into_rgb8()))
     }
+}
+
+fn has_transparency(raw: &[u8]) -> bool {
+    raw.as_chunks::<4>().0.iter().any(|px| px[3] != 255)
+}
+
+/// Fast integer area-box downscaler for RGB images. Processes contiguous row
+/// slices and polls cancellation every 64 output rows so huge inputs remain
+/// interruptible without float-weight allocation overhead.
+fn downscale_area_rgb(
+    src: &RgbImage,
+    dst_w: u32,
+    dst_h: u32,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<RgbImage, Status> {
+    let (src_w, src_h) = src.dimensions();
+    let raw = src.as_raw();
+    let src_stride = src_w as usize * 3;
+    let mut out = vec![0u8; dst_w as usize * dst_h as usize * 3];
+    let dst_w_u64 = u64::from(dst_w);
+    let dst_h_u64 = u64::from(dst_h);
+    let src_w_u64 = u64::from(src_w);
+    let src_h_u64 = u64::from(src_h);
+    for dy in 0..dst_h {
+        if dy & 63 == 0 {
+            check()?;
+        }
+        let y0 = ((u64::from(dy) * src_h_u64) / dst_h_u64) as usize;
+        let y1 = (((u64::from(dy + 1) * src_h_u64) / dst_h_u64) as usize)
+            .max(y0 + 1)
+            .min(src_h as usize);
+        let dst_row = &mut out[dy as usize * dst_w as usize * 3..(dy as usize + 1) * dst_w as usize * 3];
+        for dx in 0..dst_w {
+            let x0 = ((u64::from(dx) * src_w_u64) / dst_w_u64) as usize;
+            let x1 = (((u64::from(dx + 1) * src_w_u64) / dst_w_u64) as usize)
+                .max(x0 + 1)
+                .min(src_w as usize);
+            let mut r = 0u64;
+            let mut g = 0u64;
+            let mut b = 0u64;
+            for sy in y0..y1 {
+                let row = &raw[sy * src_stride..sy * src_stride + src_stride];
+                for px in row[x0 * 3..x1 * 3].as_chunks::<3>().0 {
+                    r += u64::from(px[0]);
+                    g += u64::from(px[1]);
+                    b += u64::from(px[2]);
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u64;
+            let half = count / 2;
+            let di = dx as usize * 3;
+            dst_row[di] = ((r + half) / count) as u8;
+            dst_row[di + 1] = ((g + half) / count) as u8;
+            dst_row[di + 2] = ((b + half) / count) as u8;
+        }
+    }
+    RgbImage::from_raw(dst_w, dst_h, out).ok_or(Status::Corrupt)
+}
+
+/// Fast integer area-box downscaler for transparent RGBA images.
+fn downscale_area_rgba(
+    src: &RgbaImage,
+    dst_w: u32,
+    dst_h: u32,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<RgbaImage, Status> {
+    let (src_w, src_h) = src.dimensions();
+    let raw = src.as_raw();
+    let src_stride = src_w as usize * 4;
+    let mut out = vec![0u8; dst_w as usize * dst_h as usize * 4];
+    let dst_w_u64 = u64::from(dst_w);
+    let dst_h_u64 = u64::from(dst_h);
+    let src_w_u64 = u64::from(src_w);
+    let src_h_u64 = u64::from(src_h);
+    for dy in 0..dst_h {
+        if dy & 63 == 0 {
+            check()?;
+        }
+        let y0 = ((u64::from(dy) * src_h_u64) / dst_h_u64) as usize;
+        let y1 = (((u64::from(dy + 1) * src_h_u64) / dst_h_u64) as usize)
+            .max(y0 + 1)
+            .min(src_h as usize);
+        let dst_row =
+            &mut out[dy as usize * dst_w as usize * 4..(dy as usize + 1) * dst_w as usize * 4];
+        for dx in 0..dst_w {
+            let x0 = ((u64::from(dx) * src_w_u64) / dst_w_u64) as usize;
+            let x1 = (((u64::from(dx + 1) * src_w_u64) / dst_w_u64) as usize)
+                .max(x0 + 1)
+                .min(src_w as usize);
+            let mut r = 0u64;
+            let mut g = 0u64;
+            let mut b = 0u64;
+            let mut a = 0u64;
+            for sy in y0..y1 {
+                let row = &raw[sy * src_stride..sy * src_stride + src_stride];
+                for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                    r += u64::from(px[0]);
+                    g += u64::from(px[1]);
+                    b += u64::from(px[2]);
+                    a += u64::from(px[3]);
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u64;
+            let half = count / 2;
+            let di = dx as usize * 4;
+            dst_row[di] = ((r + half) / count) as u8;
+            dst_row[di + 1] = ((g + half) / count) as u8;
+            dst_row[di + 2] = ((b + half) / count) as u8;
+            dst_row[di + 3] = ((a + half) / count) as u8;
+        }
+    }
+    RgbaImage::from_raw(dst_w, dst_h, out).ok_or(Status::Corrupt)
+}
+
+/// Fast integer area-box downscaler that compacts opaque RGBA directly into RGB.
+fn downscale_area_rgba_to_rgb(
+    src: &RgbaImage,
+    dst_w: u32,
+    dst_h: u32,
+    check: &mut dyn FnMut() -> Result<(), Status>,
+) -> Result<RgbImage, Status> {
+    let (src_w, src_h) = src.dimensions();
+    let raw = src.as_raw();
+    let src_stride = src_w as usize * 4;
+    let mut out = vec![0u8; dst_w as usize * dst_h as usize * 3];
+    let dst_w_u64 = u64::from(dst_w);
+    let dst_h_u64 = u64::from(dst_h);
+    let src_w_u64 = u64::from(src_w);
+    let src_h_u64 = u64::from(src_h);
+    for dy in 0..dst_h {
+        if dy & 63 == 0 {
+            check()?;
+        }
+        let y0 = ((u64::from(dy) * src_h_u64) / dst_h_u64) as usize;
+        let y1 = (((u64::from(dy + 1) * src_h_u64) / dst_h_u64) as usize)
+            .max(y0 + 1)
+            .min(src_h as usize);
+        let dst_row =
+            &mut out[dy as usize * dst_w as usize * 3..(dy as usize + 1) * dst_w as usize * 3];
+        for dx in 0..dst_w {
+            let x0 = ((u64::from(dx) * src_w_u64) / dst_w_u64) as usize;
+            let x1 = (((u64::from(dx + 1) * src_w_u64) / dst_w_u64) as usize)
+                .max(x0 + 1)
+                .min(src_w as usize);
+            let mut r = 0u64;
+            let mut g = 0u64;
+            let mut b = 0u64;
+            for sy in y0..y1 {
+                let row = &raw[sy * src_stride..sy * src_stride + src_stride];
+                for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                    r += u64::from(px[0]);
+                    g += u64::from(px[1]);
+                    b += u64::from(px[2]);
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u64;
+            let half = count / 2;
+            let di = dx as usize * 3;
+            dst_row[di] = ((r + half) / count) as u8;
+            dst_row[di + 1] = ((g + half) / count) as u8;
+            dst_row[di + 2] = ((b + half) / count) as u8;
+        }
+    }
+    RgbImage::from_raw(dst_w, dst_h, out).ok_or(Status::Corrupt)
 }
 
 fn rgba_to_rgb_in_place(rgba: RgbaImage) -> Result<RgbImage, Status> {
@@ -1748,5 +2052,75 @@ mod tests {
         let err = process_preview_image(&wide_bytes, 4097, 88, &mut || Ok(()))
             .expect_err("preview max_side above 4096 must be rejected");
         assert_eq!(err, Status::InvalidRequest);
+    }
+
+    #[test]
+    fn area_predownscaler_handles_rgb_rgba_aspect_ratios_and_cancel() {
+        // Large RGB & opaque RGBA trigger area pre-downscaling (src >= pre*2).
+        let rgb = quadrant_rgb(1001, 503);
+        let jpg = encode_jpeg_fixture(&rgb, 90);
+        let thumb = process_image_owned(jpg, 256, 86, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
+        assert_eq!(thumb.format, ThumbFormat::Jpeg);
+        assert_eq!((thumb.width, thumb.height), (256, 129));
+
+        let mut opaque_rgba = RgbaImage::new(1000, 500);
+        for (x, y, px) in opaque_rgba.enumerate_pixels_mut() {
+            let src = rgb.get_pixel(x, y);
+            *px = Rgba([src[0], src[1], src[2], 255]);
+        }
+        let opaque_png = encode_png_rgba_fixture(&opaque_rgba);
+        let thumb =
+            process_image_owned(opaque_png, 256, 86, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
+        assert_eq!(thumb.format, ThumbFormat::Jpeg);
+        assert_eq!((thumb.width, thumb.height), (256, 128));
+
+        // Transparent RGBA preserves alpha through area pre-downscaling.
+        let alpha = RgbaImage::from_fn(800, 400, |x, _| {
+            if x < 400 {
+                Rgba([255, 0, 0, 0])
+            } else {
+                Rgba([0, 0, 255, 180])
+            }
+        });
+        let alpha_png = encode_png_rgba_fixture(&alpha);
+        let thumb =
+            process_image_owned(alpha_png, 128, 82, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
+        assert_eq!(thumb.format, ThumbFormat::Png);
+        assert_eq!((thumb.width, thumb.height), (128, 64));
+        let decoded = image::load_from_memory_with_format(&thumb.data, ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.get_pixel(4, 32)[3], 0);
+        assert!((150..=210).contains(&decoded.get_pixel(120, 32)[3]));
+
+        // Extreme aspect ratios bypass 2x area pre-downscale cleanly.
+        let tall = encode_png_rgb_fixture(&quadrant_rgb(1, 2000));
+        let thumb =
+            process_image_owned(tall, 128, 82, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
+        assert_eq!((thumb.width, thumb.height), (1, 128));
+
+        // Cancellation is polled during area downscaling.
+        let big = RgbImage::new(1024, 1024);
+        let mut ticks = 0usize;
+        let err = downscale_area_rgb(&big, 512, 512, &mut || {
+            ticks += 1;
+            if ticks >= 3 {
+                Err(Status::Canceled)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err, Status::Canceled);
+    }
+
+    #[test]
+    fn jpeg_has_eoi_fast_path_and_trailing_bytes() {
+        let mut jpg = encode_jpeg_fixture(&quadrant_rgb(64, 64), 85);
+        assert!(jpeg_has_eoi(&jpg));
+        let truncated = jpg[..jpg.len() - 2].to_vec();
+        assert!(!jpeg_has_eoi(&truncated));
+        jpg.extend_from_slice(b"trailing-garbage");
+        assert!(jpeg_has_eoi(&jpg));
     }
 }

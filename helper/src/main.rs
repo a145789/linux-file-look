@@ -32,16 +32,29 @@ impl RunningExe {
     }
 }
 
+fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(hasher.finalize().into()),
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn sha256_running_executable(exe_path: &Path) -> Result<[u8; 32], String> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(bytes) = std::fs::read("/proc/self/exe") {
-            return Ok(Sha256::digest(&bytes).into());
+        if let Ok(digest) = sha256_file(Path::new("/proc/self/exe")) {
+            return Ok(digest);
         }
     }
-    let bytes =
-        std::fs::read(exe_path).map_err(|e| format!("cannot read running executable: {e}"))?;
-    Ok(Sha256::digest(&bytes).into())
+    sha256_file(exe_path).map_err(|e| format!("cannot read running executable: {e}"))
 }
 
 fn parse_args<I, S>(args: I) -> bool

@@ -162,7 +162,6 @@ impl Backend {
             let write_result = (|| -> std::io::Result<()> {
                 file.write_all(bytes)?;
                 file.set_modified(mtime)?;
-                file.sync_all()?;
                 Ok(())
             })();
             drop(file);
@@ -243,17 +242,14 @@ impl Backend {
         Ok(result)
     }
 
-    pub fn cleanup_stale_temps(&self, now: SystemTime) -> (u64, u64) {
-        let Ok(names) = self.list_cache_names() else {
-            return (0, 0);
-        };
+    pub fn cleanup_stale_temps_from(&self, names: &[String], now: SystemTime) -> (u64, u64) {
         let mut bytes = 0u64;
         let mut count = 0u64;
         for name in names {
-            if !is_temp_name(&name) {
+            if !is_temp_name(name) {
                 continue;
             }
-            let path = self.entries.join(&name);
+            let path = self.entries.join(name);
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
@@ -264,7 +260,7 @@ impl Backend {
                 .duration_since(mtime)
                 .map(|age| age >= Duration::from_secs(TEMP_STALE_SECS))
                 .unwrap_or(false);
-            if stale && self.remove(&name).is_ok() {
+            if stale && self.remove(name).is_ok() {
                 if meta.is_file() {
                     bytes = bytes.saturating_add(meta.len());
                 }

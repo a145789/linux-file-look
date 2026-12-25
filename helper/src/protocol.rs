@@ -339,7 +339,22 @@ pub fn write_frame<W: Write + ?Sized>(
     seq: u32,
     payload: &[u8],
 ) -> io::Result<()> {
-    if payload.len() > MAX_PAYLOAD_BYTES {
+    write_frame_parts(writer, typ, request_id, seq, payload, &[])
+}
+
+pub fn write_frame_parts<W: Write + ?Sized>(
+    writer: &mut W,
+    typ: FrameType,
+    request_id: u32,
+    seq: u32,
+    header_payload: &[u8],
+    body_payload: &[u8],
+) -> io::Result<()> {
+    let total_len = header_payload
+        .len()
+        .checked_add(body_payload.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "frame length overflow"))?;
+    if total_len > MAX_PAYLOAD_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "outbound frame exceeds protocol limit",
@@ -352,9 +367,14 @@ pub fn write_frame<W: Write + ?Sized>(
     header[6..8].copy_from_slice(&0u16.to_le_bytes());
     header[8..12].copy_from_slice(&request_id.to_le_bytes());
     header[12..16].copy_from_slice(&seq.to_le_bytes());
-    header[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    header[16..20].copy_from_slice(&(total_len as u32).to_le_bytes());
     writer.write_all(&header)?;
-    writer.write_all(payload)?;
+    if !header_payload.is_empty() {
+        writer.write_all(header_payload)?;
+    }
+    if !body_payload.is_empty() {
+        writer.write_all(body_payload)?;
+    }
     Ok(())
 }
 

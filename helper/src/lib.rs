@@ -13,4 +13,4 @@ pub mod video_probe;
 pub const HELPER_VERSION: &str = "1.0.0";
 
 /// Fixed build identifier compiled into `HelloAck` and the embedded manifest.
-pub const BUILD_ID: &str = "lfl-thumb-1.0.0-r7";
+pub const BUILD_ID: &str = "lfl-thumb-1.0.0-r8";

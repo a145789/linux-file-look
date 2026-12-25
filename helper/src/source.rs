@@ -130,62 +130,19 @@ impl OpenSource {
         max_bytes: u64,
         mut check: impl FnMut() -> Result<(), Status>,
     ) -> Result<Vec<u8>, Status> {
-        let max_bytes = max_bytes.min(crate::protocol::MAX_SOURCE_BYTES);
+        let max_bytes = max_bytes.min(crate::protocol::MAX_IMAGE_SOURCE_BYTES as u64);
         if self.identity.size > max_bytes {
             return Err(Status::TooLarge);
         }
         let initial = self.identity;
-        let capacity = usize::try_from(initial.size.min(max_bytes)).unwrap_or(0);
-        let mut out = Vec::with_capacity(capacity.min(1024 * 1024));
-        let mut chunk = vec![0u8; 64 * 1024];
-        loop {
-            check()?;
-            match std::io::Read::read(&mut self.file, &mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if (out.len() as u64).saturating_add(n as u64) > max_bytes {
-                        if !self.is_unchanged() {
-                            return Err(Status::SourceChanged);
-                        }
-                        return Err(Status::TooLarge);
-                    }
-                    out.extend_from_slice(&chunk[..n]);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    if !self.is_unchanged() {
-                        return Err(Status::SourceChanged);
-                    }
-                    return Err(Status::IoError);
-                }
-            }
-        }
-        check()?;
-        // A regular file whose byte count differs from both its opened stat
-        // size and the unchanged identity cannot be trusted. This also keeps
-        // the read bound honest for files that grew while being read.
-        if out.len() as u64 != initial.size {
-            return Err(Status::SourceChanged);
-        }
-        Ok(out)
-    }
-
-    /// Read an exact prefix of at most the opened file's verified size,
-    /// polling cancellation between small chunks. A short read means the file
-    /// no longer matches the opened identity and yields `source_changed`.
-    pub fn read_prefix_exact(
-        &mut self,
-        len: usize,
-        mut check: impl FnMut() -> Result<(), Status>,
-    ) -> Result<Vec<u8>, Status> {
-        if len as u64 > self.identity.size {
-            return Err(Status::SourceChanged);
-        }
-        let mut out = vec![0u8; len];
+        let expected = usize::try_from(initial.size.min(max_bytes)).unwrap_or(0);
+        // Allocate exact size once instead of doubling a Vec plus a 64 KiB
+        // scratch chunk on every read.
+        let mut out = vec![0u8; expected];
         let mut filled = 0usize;
-        while filled < len {
+        while filled < expected {
             check()?;
-            let end = (filled + 16 * 1024).min(len);
+            let end = (filled + 64 * 1024).min(expected);
             match std::io::Read::read(&mut self.file, &mut out[filled..end]) {
                 Ok(0) => return Err(Status::SourceChanged),
                 Ok(n) => filled += n,
@@ -199,6 +156,78 @@ impl OpenSource {
             }
         }
         check()?;
+        // Probe one trailing byte to detect files that grew past their opened
+        // stat size while being read.
+        let mut probe = [0u8; 1];
+        loop {
+            match std::io::Read::read(&mut self.file, &mut probe) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if !self.is_unchanged() {
+                        return Err(Status::SourceChanged);
+                    }
+                    if (expected as u64).saturating_add(1) > max_bytes {
+                        return Err(Status::TooLarge);
+                    }
+                    return Err(Status::SourceChanged);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    if !self.is_unchanged() {
+                        return Err(Status::SourceChanged);
+                    }
+                    return Err(Status::IoError);
+                }
+            }
+        }
+        check()?;
+        Ok(out)
+    }
+
+    /// Read exactly `dst.len()` bytes directly into the caller's buffer,
+    /// polling cancellation between 64 KiB chunks.
+    pub fn read_exact_into(
+        &mut self,
+        dst: &mut [u8],
+        mut check: impl FnMut() -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        let len = dst.len();
+        if len as u64 > self.identity.size {
+            return Err(Status::SourceChanged);
+        }
+        let mut filled = 0usize;
+        while filled < len {
+            check()?;
+            let end = (filled + 64 * 1024).min(len);
+            match std::io::Read::read(&mut self.file, &mut dst[filled..end]) {
+                Ok(0) => return Err(Status::SourceChanged),
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    if !self.is_unchanged() {
+                        return Err(Status::SourceChanged);
+                    }
+                    return Err(Status::IoError);
+                }
+            }
+        }
+        check()?;
+        Ok(())
+    }
+
+    /// Read an exact prefix of at most the opened file's verified size,
+    /// polling cancellation between small chunks. A short read means the file
+    /// no longer matches the opened identity and yields `source_changed`.
+    pub fn read_prefix_exact(
+        &mut self,
+        len: usize,
+        check: impl FnMut() -> Result<(), Status>,
+    ) -> Result<Vec<u8>, Status> {
+        if len as u64 > self.identity.size {
+            return Err(Status::SourceChanged);
+        }
+        let mut out = vec![0u8; len];
+        self.read_exact_into(&mut out, check)?;
         Ok(out)
     }
 
@@ -561,19 +590,13 @@ pub fn read_directory(
                 continue;
             }
             let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-            let mut name_c = [0 as libc::c_char; 256];
-            if name_bytes.len() + 1 > name_c.len() {
-                continue;
-            }
-            for (index, byte) in name_bytes.iter().enumerate() {
-                name_c[index] = *byte as libc::c_char;
-            }
-            // SAFETY: name_c is NUL-terminated, dirp is held by guard, and
-            // fstatat writes one stat structure without following a symlink.
+            // SAFETY: (*entry).d_name is already NUL-terminated inside dirent,
+            // dirp is held by guard, and fstatat writes one stat structure
+            // without following a symlink.
             let rc = unsafe {
                 libc::fstatat(
                     dirfd,
-                    name_c.as_ptr(),
+                    (*entry).d_name.as_ptr(),
                     st.as_mut_ptr(),
                     libc::AT_SYMLINK_NOFOLLOW,
                 )

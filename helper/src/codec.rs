@@ -13,67 +13,123 @@ fn push_len(out: &mut Vec<u8>, mut extra: usize) {
     out.push(extra as u8);
 }
 
+/// Reusable LZ4 block compressor that keeps its hash table allocated across
+/// chunks so streaming compression avoids repeated 32 KiB allocations.
+pub struct Lz4Compressor {
+    table: Vec<u32>,
+}
+
+impl Default for Lz4Compressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Lz4Compressor {
+    pub fn new() -> Self {
+        Self {
+            table: vec![0u32; HASH_SIZE],
+        }
+    }
+
+    pub fn compress_into(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        if input.is_empty() {
+            out.push(0);
+            return;
+        }
+        out.reserve(input.len() + input.len() / 255 + 16);
+        self.table.fill(0);
+        let mut anchor = 0usize;
+        let mut pos = 0usize;
+        if input.len() >= 12 {
+            let mflimit = input.len() - 12;
+            let match_limit = input.len() - 5;
+            let mut unmatched = 0usize;
+            while pos < mflimit {
+                let seq = u32::from_le_bytes([
+                    input[pos],
+                    input[pos + 1],
+                    input[pos + 2],
+                    input[pos + 3],
+                ]);
+                let hash = (seq.wrapping_mul(2_654_435_761) >> (32 - HASH_LOG)) as usize;
+                let candidate = self.table[hash] as usize;
+                self.table[hash] = (pos + 1) as u32;
+                let step = 1 + (unmatched >> 6);
+                if candidate == 0 {
+                    pos += step;
+                    unmatched += step;
+                    continue;
+                }
+                let candidate = candidate - 1;
+                let distance = pos - candidate;
+                if distance == 0
+                    || distance > 65_535
+                    || input[candidate..candidate + 4] != input[pos..pos + 4]
+                {
+                    pos += step;
+                    unmatched += step;
+                    continue;
+                }
+                unmatched = 0;
+                let mut match_len = 4usize;
+                let max_match = match_limit - pos;
+                // Compare 8 bytes at a time before finishing the tail byte-by-byte.
+                while match_len + 8 <= max_match {
+                    let a = u64::from_ne_bytes(
+                        input[candidate + match_len..candidate + match_len + 8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let b = u64::from_ne_bytes(
+                        input[pos + match_len..pos + match_len + 8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    if a != b {
+                        break;
+                    }
+                    match_len += 8;
+                }
+                while match_len < max_match
+                    && input[candidate + match_len] == input[pos + match_len]
+                {
+                    match_len += 1;
+                }
+                let literals = &input[anchor..pos];
+                let lit_len = literals.len();
+                let match_code = (match_len - 4).min(15) as u8;
+                let lit_code = lit_len.min(15) as u8;
+                out.push((lit_code << 4) | match_code);
+                if lit_len >= 15 {
+                    push_len(out, lit_len - 15);
+                }
+                out.extend_from_slice(literals);
+                out.extend_from_slice(&(distance as u16).to_le_bytes());
+                if match_len - 4 >= 15 {
+                    push_len(out, match_len - 4 - 15);
+                }
+                pos += match_len;
+                anchor = pos;
+            }
+        }
+        let tail = &input[anchor..];
+        let lit_len = tail.len();
+        out.push((lit_len.min(15) as u8) << 4);
+        if lit_len >= 15 {
+            push_len(out, lit_len - 15);
+        }
+        out.extend_from_slice(tail);
+    }
+}
+
 /// Compress one block in the standard LZ4 block format. The output is always
 /// a valid block, even when it grows by a few bytes for incompressible input.
 pub fn lz4_compress(input: &[u8]) -> Vec<u8> {
-    if input.is_empty() {
-        return vec![0];
-    }
-    let mut out = Vec::with_capacity(input.len() + input.len() / 255 + 16);
-    let mut table = vec![0u32; HASH_SIZE];
-    let mut anchor = 0usize;
-    let mut pos = 0usize;
-    if input.len() >= 12 {
-        let mflimit = input.len() - 12;
-        let match_limit = input.len() - 5;
-        while pos < mflimit {
-            let seq =
-                u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
-            let hash = (seq.wrapping_mul(2_654_435_761) >> (32 - HASH_LOG)) as usize;
-            let candidate = table[hash] as usize;
-            table[hash] = (pos + 1) as u32;
-            if candidate == 0 {
-                pos += 1;
-                continue;
-            }
-            let candidate = candidate - 1;
-            let distance = pos - candidate;
-            if distance == 0
-                || distance > 65_535
-                || input[candidate..candidate + 4] != input[pos..pos + 4]
-            {
-                pos += 1;
-                continue;
-            }
-            let mut match_len = 4usize;
-            let max_match = match_limit - pos;
-            while match_len < max_match && input[candidate + match_len] == input[pos + match_len] {
-                match_len += 1;
-            }
-            let literals = &input[anchor..pos];
-            let lit_len = literals.len();
-            let match_code = (match_len - 4).min(15) as u8;
-            let lit_code = lit_len.min(15) as u8;
-            out.push((lit_code << 4) | match_code);
-            if lit_len >= 15 {
-                push_len(&mut out, lit_len - 15);
-            }
-            out.extend_from_slice(literals);
-            out.extend_from_slice(&(distance as u16).to_le_bytes());
-            if match_len - 4 >= 15 {
-                push_len(&mut out, match_len - 4 - 15);
-            }
-            pos += match_len;
-            anchor = pos;
-        }
-    }
-    let tail = &input[anchor..];
-    let lit_len = tail.len();
-    out.push((lit_len.min(15) as u8) << 4);
-    if lit_len >= 15 {
-        push_len(&mut out, lit_len - 15);
-    }
-    out.extend_from_slice(tail);
+    let mut compressor = Lz4Compressor::new();
+    let mut out = Vec::new();
+    compressor.compress_into(input, &mut out);
     out
 }
 
@@ -216,5 +272,27 @@ mod tests {
         assert!(lz4_decompress(&[0xf0, 0xff, 0xff, 0xff, 0xff, 0x0f], 100, 256 * 1024).is_err());
         assert!(lz4_decompress(&[0x00, 0x00, 0x00], 1, 256 * 1024).is_err());
         assert!(lz4_decompress(&[0x00, 0x01, 0x00], 5, 256 * 1024).is_err());
+    }
+
+    #[test]
+    fn compressor_reuse_across_chunks_round_trips() {
+        let mut comp = Lz4Compressor::new();
+        let mut out = Vec::new();
+        let mut state = 0xDEAD_BEEFu64;
+        let noisy: Vec<u8> = (0..60 * 1024)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 33) as u8
+            })
+            .collect();
+        let repetitive = vec![b'A'; 60 * 1024];
+        let mixed: Vec<u8> = (0..60 * 1024)
+            .map(|i| if (i / 128) % 2 == 0 { b'Z' } else { (i % 251) as u8 })
+            .collect();
+        for sample in [&repetitive, &noisy, &mixed, &repetitive] {
+            comp.compress_into(sample, &mut out);
+            let decoded = lz4_decompress(&out, sample.len(), 256 * 1024).unwrap();
+            assert_eq!(&decoded, sample);
+        }
     }
 }
