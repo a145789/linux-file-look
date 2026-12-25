@@ -3,49 +3,62 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 
 	mygo "github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
+	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
 	"linux-file-look/internal/remote"
 )
 
+// dragHandleStartDistance is strictly smaller than MyGo's Table.DragSelect
+// activation slop (dragSlop = 3 DIPs) so dragging from the file icon+name
+// handle always wins over row range-selection even on smooth 1px movements.
+const dragHandleStartDistance float32 = 2.5
+
 // fileDragController coordinates dragging remote files out of one browser
-// window to Windows Explorer or the desktop. The file icon and file name
-// of an ordinary file row are the drag handles; the rest of the row (the
-// blank space after a short name and the other columns) keeps the table's
-// drag-select behavior so pressing and sliding over rows selects a range.
+// window to Windows Explorer, the desktop, or other apps.
 //
-// The system drag source only understands local paths (CF_HDROP), so the
-// chosen remote files are first staged into a private local temp directory
-// by the app. When they are already staged the drag starts immediately;
-// otherwise the empty immediate drag fails fast, staging runs in the
-// background and the native drag starts under the still-held button once the
-// copies are ready.
+// Hybrid model:
+//   - If every dragged ordinary file already has a completed local staged copy
+//     in App's session cache, DragDataFrom returns transfer.FileData(paths...)
+//     (CF_HDROP) immediately — compatible with Explorer and third-party apps.
+//   - Otherwise on Windows, DragDataFrom returns empty data so MyGo's
+//     immediate drag exits fast, and a native OLE virtual-file drag
+//     (CFSTR_FILEDESCRIPTORW + async MTA IStream CFSTR_FILECONTENTS) launches
+//     on the next main-thread turn with zero staging delay and one gesture.
+//   - Ctrl+C / "复制文件" stages ordinary files with cancelable progress in
+//     the status bar, writes CF_HDROP to the system clipboard, and exposes a
+//     draggable status-bar chip for third-party apps that require local paths.
 type fileDragController struct {
 	a      *app.App
 	win    *app.BrowserWindow
 	native *mygo.Window
 
-	seq     uint64
-	pending *pendingFileDrag
+	seq uint64
 	// immediate holds one record per drag started by MyGo's DragDataFrom for
 	// this controller, in start order. MyGo's Done callback is fixed on the
 	// element, so it pops the oldest record; each record decides on its own
 	// whether that immediate drag carried data or was an empty placeholder.
 	immediate []*dragAttempt
-	// staged holds the real native drags started after background staging,
-	// each with its own Done closure bound to its seq.
-	staged map[uint64]*dragAttempt
-	closed bool
+	// virtual tracks active virtual-file drags keyed by seq.
+	virtual map[uint64]*dragAttempt
+	// gridHold preserves a GridView multi-selection across PointerPress when
+	// dragging an already-selected item (MyGo's GridView only holds selection
+	// automatically when Reorder is enabled).
+	gridHold *gridSelectionHold
+	closed   bool
 }
 
-type pendingFileDrag struct {
-	seq     uint64
-	started bool
+type gridSelectionHold struct {
+	tab  *app.BrowserTab
+	path string
+	keys []string
 }
 
 // dragAttempt is one native drag started for a drag gesture. It counts as an
@@ -54,7 +67,7 @@ type pendingFileDrag struct {
 type dragAttempt struct {
 	a        *app.App
 	seq      uint64
-	empty    bool // an immediate placeholder drag with no data while staging
+	empty    bool // an immediate placeholder drag while virtual drag starts
 	counted  bool
 	finished bool
 }
@@ -102,13 +115,16 @@ func appFileDragActive(a *app.App) bool {
 }
 
 // leftMouseButtonDown reports whether the primary mouse button is still held
-// when staged files become ready. Tests replace it.
+// right when a virtual drag launches. Tests replace it.
 var leftMouseButtonDown = leftMouseButtonHeld
 
-// startFallbackDataDrag starts a native data drag when the controller has no
-// native window (ui.Tester). Production always has a native window and uses
-// Window.StartDataDrag; tests replace this hook to observe the async start.
-var startFallbackDataDrag func(win *app.BrowserWindow, data transfer.Data, options transfer.DragOptions) error
+// writeClipboardFiles writes local staged file paths to the system clipboard
+// as a file list (CF_HDROP). Tests replace it.
+var writeClipboardFiles = mygo.Clipboard.WriteFiles
+
+// startFallbackVirtualDrag starts a virtual-file drag when the controller has
+// no native window (ui.Tester) or on non-Windows builds. Tests replace it.
+var startFallbackVirtualDrag func(win *app.BrowserWindow, batch *app.DragStreamBatch, done func(error))
 
 func newFileDragController(a *app.App, win *app.BrowserWindow, native *mygo.Window) *fileDragController {
 	return &fileDragController{a: a, win: win, native: native}
@@ -119,21 +135,74 @@ func (d *fileDragController) close() {
 		return
 	}
 	d.closed = true
-	d.pending = nil
+	d.gridHold = nil
 	d.seq++
 	for _, rec := range d.immediate {
 		rec.finish()
 	}
 	d.immediate = nil
-	for seq, rec := range d.staged {
+	for seq, rec := range d.virtual {
 		rec.finish()
-		delete(d.staged, seq)
+		delete(d.virtual, seq)
 	}
 }
 
-// dragDataFor returns the DragDataFrom callback for the icon and name of
-// entry's row. It runs on the main thread when the pointer drags past the
-// threshold.
+// attachGridSelectionGuard wraps a GridView cell's pointer handler so
+// pressing one item inside a multi-selection keeps the entire selection alive
+// for dragging. A plain click (release without drag) collapses the selection
+// to that single item, matching Explorer and Finder.
+func (d *fileDragController) attachGridSelectionGuard(tab *app.BrowserTab, entry remote.Entry, el mgo.Element) {
+	if d == nil || tab == nil {
+		return
+	}
+	el.OnPointer(func(ev mgo.PointerEvent) {
+		switch ev.Kind {
+		case mgo.PointerPress:
+			if ev.Button != 0 {
+				return
+			}
+			d.gridHold = nil
+			if ev.Mods != 0 || ev.Clicks != 1 || tab.Closed() {
+				return
+			}
+			if tab.Selected.PeekLen() <= 1 || !tab.Selected.PeekHas(entry.Path) {
+				return
+			}
+			keys := slices.Clone(tab.Selected.PeekKeys())
+			hold := &gridSelectionHold{tab: tab, path: entry.Path, keys: keys}
+			d.gridHold = hold
+			c := mgo.Current()
+			c.Post(func() {
+				if d.closed || d.gridHold != hold || tab.Closed() {
+					return
+				}
+				tab.Selected.Replace(keys...)
+			})
+		case mgo.PointerCancel:
+			// dragger.move cancels the press right before calling DragDataFrom;
+			// restore immediately so dragOutEntries sees the full selection.
+			if hold := d.gridHold; hold != nil && hold.tab == tab && hold.path == entry.Path {
+				d.gridHold = nil
+				if !tab.Closed() {
+					tab.Selected.Replace(hold.keys...)
+				}
+			}
+		case mgo.PointerRelease:
+			if ev.Button != 0 {
+				return
+			}
+			if hold := d.gridHold; hold != nil && hold.tab == tab && hold.path == entry.Path {
+				d.gridHold = nil
+				if !tab.Closed() {
+					tab.Selected.Replace(entry.Path)
+				}
+			}
+		}
+	})
+}
+
+// dragDataFor returns the DragDataFrom callback for entry's drag handle. It
+// runs on the main thread when the pointer drags past dragHandleStartDistance.
 func (d *fileDragController) dragDataFor(tab *app.BrowserTab, entry remote.Entry) func() transfer.Data {
 	return func() transfer.Data {
 		return d.begin(tab, entry)
@@ -152,102 +221,79 @@ func (d *fileDragController) begin(tab *app.BrowserTab, entry remote.Entry) tran
 		rec.empty = true
 		return transfer.Data{}
 	}
-	entries := dragOutEntries(tab, entry)
+	entries, skipped := dragOutEntries(tab, entry)
 	if len(entries) == 0 {
 		rec.empty = true
 		return transfer.Data{}
 	}
-	d.pending = nil
-	files, err, pending := d.a.EnsureDragOut(entries, func(files []app.DragOutFile, err error) {
-		d.stagingReady(seq, files, err)
+	if skipped > 0 {
+		d.a.Notify(app.NoticeInfo,
+			fmt.Sprintf("已忽略 %d 个文件夹或非常规项", skipped),
+			fmt.Sprintf("仅拖出 %d 个普通文件", len(entries)))
+	}
+
+	// Fast path: if every selected file is already staged locally, hand out
+	// real CF_HDROP paths immediately so Explorer and third-party apps work.
+	if cached, ok := d.a.CachedDragOut(entries); ok {
+		data, derr := transfer.FileData(dragOutPaths(cached)...)
+		if derr == nil {
+			return data
+		}
+		rec.empty = true
+		d.a.Notify(app.NoticeWarning, "无法拖出文件", derr.Error())
+		return transfer.Data{}
+	}
+
+	// Primary path: launch a zero-latency Windows OLE virtual file drag on the
+	// next main-thread turn so the user drags once with native progress UI.
+	batch, err := d.a.PrepareDragStream(entries)
+	if err != nil {
+		rec.empty = true
+		if !remote.IsCanceled(err) && !errors.Is(err, context.Canceled) {
+			d.a.Notify(app.NoticeWarning, "无法拖出文件", remote.Friendly(err))
+		}
+		return transfer.Data{}
+	}
+	rec.empty = true
+	vrec := startDragAttempt(d.a, seq)
+	if d.virtual == nil {
+		d.virtual = map[uint64]*dragAttempt{}
+	}
+	d.virtual[seq] = vrec
+
+	finishVirtual := func(dragErr error) {
+		if existing := d.virtual[seq]; existing != nil {
+			delete(d.virtual, seq)
+			existing.finish()
+		} else {
+			vrec.finish()
+		}
+		if dragErr != nil && !d.closed && !remote.IsCanceled(dragErr) && !errors.Is(dragErr, context.Canceled) {
+			d.a.Notify(app.NoticeWarning, "无法拖出文件", remote.Friendly(dragErr))
+		}
+	}
+
+	post := mgo.Current().Post
+	post(func() {
+		if d.closed {
+			finishVirtual(nil)
+			return
+		}
+		switch {
+		case d.native != nil && virtualDragSupported():
+			startNativeVirtualFileDrag(batch, finishVirtual)
+		case startFallbackVirtualDrag != nil:
+			startFallbackVirtualDrag(d.win, batch, finishVirtual)
+		default:
+			finishVirtual(errors.New("当前平台不支持原生虚拟文件拖出，请使用 Ctrl+C 复制文件"))
+		}
 	})
-	if err != nil {
-		rec.empty = true
-		if !remote.IsCanceled(err) && !errors.Is(err, context.Canceled) {
-			d.a.Notify(app.NoticeWarning, "无法拖出文件", remote.Friendly(err))
-		}
-		return transfer.Data{}
-	}
-	if pending {
-		d.pending = &pendingFileDrag{seq: seq}
-		rec.empty = true
-		// No representations: the immediate system drag fails fast and Done
-		// ignores that error; stagingReady starts the real drag later.
-		return transfer.Data{}
-	}
-	data, derr := transfer.FileData(dragOutPaths(files)...)
-	if derr != nil {
-		rec.empty = true
-		d.a.Notify(app.NoticeWarning, "无法拖出文件", derr.Error())
-		return transfer.Data{}
-	}
-	return data
-}
-
-// stagingReady runs on the UI thread after the background staging request
-// finishes.
-func (d *fileDragController) stagingReady(seq uint64, files []app.DragOutFile, err error) {
-	if d.closed || d.pending == nil || d.pending.seq != seq {
-		return
-	}
-	if err != nil {
-		d.pending = nil
-		if !remote.IsCanceled(err) && !errors.Is(err, context.Canceled) {
-			d.a.Notify(app.NoticeWarning, "无法拖出文件", remote.Friendly(err))
-		}
-		return
-	}
-	if !leftMouseButtonDown() {
-		d.pending = nil
-		d.a.Notify(app.NoticeInfo, "文件已准备好", "再次按住文件名或图标拖到资源管理器或桌面即可复制")
-		return
-	}
-	data, derr := transfer.FileData(dragOutPaths(files)...)
-	if derr != nil {
-		d.pending = nil
-		d.a.Notify(app.NoticeWarning, "无法拖出文件", derr.Error())
-		return
-	}
-	d.pending.started = true
-	rec := startDragAttempt(d.a, seq)
-	if d.staged == nil {
-		d.staged = map[uint64]*dragAttempt{}
-	}
-	d.staged[seq] = rec
-	if serr := d.startNativeDrag(seq, data); serr != nil {
-		// MyGo does not run Done for an immediate validation error. Only undo
-		// our own record; a Done that already ran removed it.
-		if _, ok := d.staged[seq]; ok {
-			delete(d.staged, seq)
-			rec.finish()
-			d.pending = nil
-			d.a.Notify(app.NoticeWarning, "无法拖出文件", serr.Error())
-		}
-	}
-}
-
-// startNativeDrag starts the real native drag once staging is ready. The Done
-// closure belongs to this drag attempt only (bound to seq), so a late Done
-// from an empty placeholder drag can never be mistaken for this drag's end.
-func (d *fileDragController) startNativeDrag(seq uint64, data transfer.Data) error {
-	opts := transfer.DragOptions{
-		Operations: transfer.Copy,
-		Done: func(result transfer.Result) {
-			d.stagedDone(seq, result)
-		},
-	}
-	if d.native != nil {
-		return d.native.StartDataDrag(data, opts)
-	}
-	if startFallbackDataDrag != nil {
-		return startFallbackDataDrag(d.win, data, opts)
-	}
-	return errors.New("没有可用的原生窗口")
+	return transfer.Data{}
 }
 
 // immediateDone is the DragOptions.Done callback of the element drag sources.
 // It only ever completes an immediate drag started by MyGo's DragDataFrom;
-// the asynchronous native drag has its own seq-bound Done in startNativeDrag.
+// virtual file drags track completion through their own seq-bound callback.
 func (d *fileDragController) immediateDone(result transfer.Result) {
 	if d == nil || len(d.immediate) == 0 {
 		return
@@ -261,28 +307,6 @@ func (d *fileDragController) immediateDone(result transfer.Result) {
 	}
 	rec.finish()
 	if d.closed || rec.empty {
-		// The placeholder drag carried no data on purpose; staging continues.
-		return
-	}
-	// The cached files went out at once, so this result is the real drag's.
-	if result.Err != nil {
-		d.a.Notify(app.NoticeWarning, "无法拖出文件", result.Err.Error())
-	}
-}
-
-// stagedDone is the per-seq Done of a real native drag started after staging.
-func (d *fileDragController) stagedDone(seq uint64, result transfer.Result) {
-	if d == nil {
-		return
-	}
-	if rec := d.staged[seq]; rec != nil {
-		delete(d.staged, seq)
-		rec.finish()
-	}
-	if d.pending != nil && d.pending.seq == seq {
-		d.pending = nil
-	}
-	if d.closed {
 		return
 	}
 	if result.Err != nil {
@@ -290,33 +314,157 @@ func (d *fileDragController) stagedDone(seq uint64, result transfer.Result) {
 	}
 }
 
-// dragOutEntries returns the entries a drag from entry carries: the selected
-// ordinary files when entry is one of them, otherwise entry alone.
-func dragOutEntries(tab *app.BrowserTab, entry remote.Entry) []remote.Entry {
+// dragOutEntries returns the ordinary files a drag from entry carries and the
+// number of non-ordinary items skipped from a multi-selection.
+func dragOutEntries(tab *app.BrowserTab, entry remote.Entry) ([]remote.Entry, int) {
 	if !app.IsOrdinaryFile(entry) {
-		return nil
+		return nil, 0
 	}
 	keys := tab.Selected.PeekKeys()
 	if len(keys) <= 1 {
-		return []remote.Entry{entry}
+		return []remote.Entry{entry}, 0
 	}
 	selected := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
 		selected[k] = struct{}{}
 	}
 	if _, ok := selected[entry.Path]; !ok {
-		return []remote.Entry{entry}
+		return []remote.Entry{entry}, 0
 	}
 	var out []remote.Entry
+	skipped := 0
 	for _, e := range tab.Entries.Peek() {
-		if _, ok := selected[e.Path]; ok && app.IsOrdinaryFile(e) {
+		if _, ok := selected[e.Path]; !ok {
+			continue
+		}
+		if app.IsOrdinaryFile(e) {
 			out = append(out, e)
+		} else {
+			skipped++
 		}
 	}
 	if len(out) == 0 {
-		return []remote.Entry{entry}
+		return []remote.Entry{entry}, skipped
 	}
-	return out
+	return out, skipped
+}
+
+// copyCandidates resolves ordinary files for Ctrl+C / "复制文件".
+func copyCandidates(tab *app.BrowserTab, target *remote.Entry) ([]remote.Entry, int) {
+	if tab == nil {
+		return nil, 0
+	}
+	keys := tab.Selected.PeekKeys()
+	if target != nil && (len(keys) <= 1 || !tab.Selected.PeekHas(target.Path)) {
+		if app.IsOrdinaryFile(*target) {
+			return []remote.Entry{*target}, 0
+		}
+		return nil, 1
+	}
+	if len(keys) == 0 {
+		return nil, 0
+	}
+	selected := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		selected[k] = struct{}{}
+	}
+	var out []remote.Entry
+	skipped := 0
+	for _, e := range tab.Entries.Peek() {
+		if _, ok := selected[e.Path]; !ok {
+			continue
+		}
+		if app.IsOrdinaryFile(e) {
+			out = append(out, e)
+		} else {
+			skipped++
+		}
+	}
+	return out, skipped
+}
+
+// copySelectedFiles stages the selected ordinary files locally with progress
+// and a cancel button in the status bar, then writes CF_HDROP to the system
+// clipboard so they can be pasted or dragged into third-party apps.
+func copySelectedFiles(a *app.App, tab *app.BrowserTab, target *remote.Entry) {
+	if a == nil || tab == nil || a.Phase.Peek() != app.PhaseConnected || tab.NavPhase.Peek() != app.NavReady {
+		return
+	}
+	entries, skipped := copyCandidates(tab, target)
+	if len(entries) == 0 {
+		if skipped > 0 {
+			a.Notify(app.NoticeInfo, "仅支持复制普通文件", "文件夹或符号链接无法复制到剪贴板")
+		}
+		return
+	}
+	if skipped > 0 {
+		a.Notify(app.NoticeInfo,
+			fmt.Sprintf("已忽略 %d 个文件夹或非常规项", skipped),
+			fmt.Sprintf("正在复制 %d 个普通文件", len(entries)))
+	}
+	err := a.StartCopyFiles(entries, func(files []app.DragOutFile, err error) {
+		if err != nil {
+			if !remote.IsCanceled(err) && !errors.Is(err, context.Canceled) {
+				a.Notify(app.NoticeWarning, "复制文件失败", remote.Friendly(err))
+			}
+			return
+		}
+		paths := dragOutPaths(files)
+		if len(paths) == 0 {
+			return
+		}
+		if werr := writeClipboardFiles(paths...); werr != nil {
+			a.Notify(app.NoticeWarning, "无法写入剪贴板", werr.Error())
+			return
+		}
+		title := fmt.Sprintf("已复制 %d 个文件", len(paths))
+		if len(paths) == 1 {
+			title = "已复制 " + files[0].Entry.Name
+		}
+		a.Notify(app.NoticeSuccess, title, "可粘贴到资源管理器或其他应用，也可从底部卡片拖出")
+	})
+	if err != nil && !remote.IsCanceled(err) && !errors.Is(err, context.Canceled) {
+		a.Notify(app.NoticeWarning, "复制文件失败", remote.Friendly(err))
+	}
+}
+
+// dragCopyChipOptions builds DragDataFrom callbacks for the status-bar ready
+// chip while tracking appFileDrags so dragging it over our own window never
+// triggers the upload overlay.
+func dragCopyChipOptions(a *app.App) (func() transfer.Data, transfer.DragOptions) {
+	var attempts []*dragAttempt
+	var seq uint64
+	dataFn := func() transfer.Data {
+		dc := a.DragCopy.Peek()
+		if dc == nil || !dc.Ready || len(dc.Files) == 0 {
+			return transfer.Data{}
+		}
+		seq++
+		rec := startDragAttempt(a, seq)
+		attempts = append(attempts, rec)
+		data, err := transfer.FileData(dragOutPaths(dc.Files)...)
+		if err != nil {
+			rec.empty = true
+			a.Notify(app.NoticeWarning, "无法拖出文件", err.Error())
+			return transfer.Data{}
+		}
+		return data
+	}
+	opts := transfer.DragOptions{
+		Operations: transfer.Copy,
+		Done: func(result transfer.Result) {
+			if len(attempts) == 0 {
+				return
+			}
+			rec := attempts[0]
+			attempts = attempts[1:]
+			rec.finish()
+			if !rec.empty && result.Err != nil {
+				a.Notify(app.NoticeWarning, "无法拖出文件", result.Err.Error())
+			}
+		},
+	}
+	return dataFn, opts
 }
 
 func dragOutPaths(files []app.DragOutFile) []string {

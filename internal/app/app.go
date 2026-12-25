@@ -142,6 +142,19 @@ type Banner struct {
 	Action  BannerAction
 }
 
+// DragCopyState describes the active or recently completed Ctrl+C /
+// "复制文件" local staging operation shown in the status bar.
+type DragCopyState struct {
+	Count     int
+	DoneCount int
+	Name      string
+	Written   int64
+	Total     int64
+	Ready     bool
+	Canceling bool
+	Files     []DragOutFile
+}
+
 // DownloadState is the active download shown in the status bar.
 type DownloadState struct {
 	Name         string
@@ -259,7 +272,9 @@ type thumbnailRuntime struct {
 }
 
 type dragRuntime struct {
-	dragStage *dragStager
+	dragStage  *dragStager
+	copyCancel context.CancelFunc
+	copySeq    uint64
 }
 
 type uploadRuntime struct {
@@ -354,6 +369,7 @@ type App struct {
 	TableLayout       *ui.Signal[ui.TableLayout]
 	Selected          *ui.Set[string]
 	Download          *ui.Signal[*DownloadState]
+	DragCopy          *ui.Signal[*DragCopyState]
 	Upload            *ui.Signal[*UploadState]
 	UploadPrompt      *ui.Signal[*UploadPrompt]
 	Banner            *ui.Signal[*Banner]
@@ -435,6 +451,7 @@ func New(opts Options) (*App, error) {
 		ShowHidden:          ui.NewSignal(cfg.ShowHidden),
 		TableLayout:         ui.NewSignalFunc(layout, ui.TableLayout.Equal),
 		Download:            ui.NewSignal[*DownloadState](nil),
+		DragCopy:            ui.NewSignal[*DragCopyState](nil),
 		Upload:              ui.NewSignal[*UploadState](nil),
 		UploadPrompt:        ui.NewSignal[*UploadPrompt](nil),
 		Banner:              ui.NewSignal[*Banner](nil),

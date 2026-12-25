@@ -98,7 +98,7 @@ tools/testsftp/          只读 SFTP 验收夹具
 
 - **视频流**（`stream`）：`127.0.0.1:0`、每查看窗 32 字符 `crypto/rand` token（`/v/<token>`）、仅 GET/HEAD + `ServeContent`；有界预读（首填 64 KiB、续块 2 MiB、单路 ≤2 MiB、全局 16 MiB、按 Range span 截断、超预算降级 32 KiB 直读、Seek 丢缓冲）。
 - **下载**（`app/download.go`）：全局单任务 / 单普通文件；`.part` 校验字节后原子改名；流水线 `512 KiB × 2`（首块 64 KiB、尾探 32 KiB、短读回顺序）；保存框单飞并捕获 `SessionGen()`。
-- **拖出与框选**：仅普通文件、`transfer.Copy`；会话临时目录（`Shutdown` 清理），键 `gen+path+size+mtime`，`ReadAt ≤512 KiB`、并发 ≤2、Windows 文件名清洗；`IsStagedDragPath` 拦自拖回上传。列表启用 `Table.DragSelect()`，仅普通文件图标与名称 `Text`（必须 `Shrink(1)`）挂 `DragDataFrom`。
+- **拖出与框选**：仅普通文件、`transfer.Copy`；混合架构——已缓存时直出 `CF_HDROP`，未缓存时 Windows 原生 OLE 虚拟文件流式拖出（`CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS` + `IDataObjectAsyncCapability` + 单例 MTA `IStream`，0 延迟一次手势、无临时文件）；`Ctrl+C` / 右键“复制文件”经 `StartCopyFiles` 暂存（会话临时目录、`Shutdown` 清理，键 `gen+path+size+mtime`，`ReadAt ≤512 KiB`、并发 ≤2、Windows 文件名清洗/去重）并写入剪贴板 `CF_HDROP` 与状态栏可拖出卡片（带进度/取消）。`IsStagedDragPath` 拦自拖回上传。列表启用 `Table.DragSelect()`，普通文件图标+名称合并为连续拖拽区且 `DragStartDistance(2.5)` 抢先于 `DragSelect`（`3` DIP）；大图标整卡可拖且 `OnPointer` 守卫保持多选。
 - **预览**：单击只选，双击 / Enter / 菜单走 `requestPreview`。`.ts` 先走文本预检（非二进制 → TS 文本，二进制 → 视频）。文本预检 ≤256 KiB（`ReadText` 先 ≤8 KiB 嗅探，确认文本才单缓冲分配；`BytesRead` 在 UTF-8 修复前记；声明超限且读满才标 `Truncated`）。Markdown 仅 `http/https/mailto` 经 `SafeToOpen` 放行，禁外部资源与 HTML/JS，留 `PreviewModel.Text` 且懒建源码 `editor.State`。图片上限 64 MiB / 16384 px / 1 亿像素、JPEG APP1 EXIF 方向；后台 `DownscaleImage(≤4096)` + 后台 `ui.NewBitmap`，Model 留原始尺寸。
 - **视图与所有权**：文件夹总排文件前；`FilterHidden` 无过滤直接借用只读切片；`SortEntries` 复制输出；`SyncSelection` 接管切片所有权（`SelectionChanged` 先复制）。`App.Notify`（5 s 被动提示）与 `Banner`（断线 / 可操作错误）分离。
 

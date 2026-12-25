@@ -57,6 +57,71 @@ func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 		mgo.Text(func() string { return shellCountsText(a, tab) }).
 			Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
 		mgo.Row().Style(s.Grow(1), s.Justify(s.End), s.Align(s.Center), s.Gap(8)).Children(func() {
+			mgo.Show(func() bool { return a.DragCopy.Get() != nil }, func() {
+				copyDataFn, copyDragOpts := dragCopyChipOptions(a)
+				copyName := mgo.NewMemo(func() string {
+					if dc := a.DragCopy.Get(); dc != nil {
+						return shellEllipsizeMiddle(dc.Name, 16)
+					}
+					return ""
+				})
+				copyCanceling := mgo.NewMemo(func() bool {
+					dc := a.DragCopy.Get()
+					return dc == nil || dc.Canceling
+				})
+				mgo.Show(func() bool {
+					dc := a.DragCopy.Get()
+					return dc != nil && dc.Ready
+				}, func() {
+					mgo.Row().Style(styleStatusCard, s.Padding(0, 4, 0, 8), s.Gap(4)).Children(func() {
+						mgo.Row().Style(s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorGrab)).
+							Tooltip("按住此卡片拖到资源管理器或任意应用，或按 Ctrl+V 粘贴").
+							DragDataFrom(copyDataFn, copyDragOpts).
+							Children(func() {
+								mgo.Icon(icoCopy).Style(s.FontSize(13), s.TextColor(s.Palette.Success), s.NoShrink(true))
+								mgo.Text(func() string {
+									if dc := a.DragCopy.Get(); dc != nil {
+										return "已复制 " + shellEllipsizeMiddle(dc.Name, 14) + "（可拖出）"
+									}
+									return ""
+								}).Style(s.NoShrink(true), s.NoWrap(true), s.SingleLine(true), s.FontWeight(s.Medium))
+							})
+						mgo.Button("").Label("关闭复制卡片").Tooltip("隐藏此提示（已复制文件仍保留到退出）").
+							OnClick(a.ClearCopyFiles).
+							Style(styleStatusCancelButton, s.Width(20), s.Padding(0)).Children(func() {
+							mgo.Icon(icoClose).Style(s.FontSize(12), s.NoShrink(true))
+						})
+					})
+				}, func() {
+					mgo.Row().Style(styleStatusCard).Children(func() {
+						mgo.Icon(icoCopy).Style(s.FontSize(13), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+						mgo.Text(copyName.Get).Style(
+							s.NoShrink(true), s.NoWrap(true), s.SingleLine(true), s.FontWeight(s.Medium),
+						)
+						mgo.Text(func() string {
+							if dc := a.DragCopy.Get(); dc != nil {
+								return shellByteAmount(dc.Written, dc.Total, false)
+							}
+							return ""
+						}).Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
+						mgo.ProgressBar(func() float64 {
+							if dc := a.DragCopy.Get(); dc != nil {
+								return shellByteProgress(dc.Written, dc.Total, false)
+							}
+							return 0
+						}).Label("复制进度").Style(s.Width(72), s.Shrink(0))
+						mgo.Button(func() string {
+							if dc := a.DragCopy.Get(); dc != nil && dc.Canceling {
+								return "取消中…"
+							}
+							return "取消"
+						}).Tooltip("取消准备复制文件").
+							Disabled(copyCanceling.Get).
+							OnClick(a.CancelCopyFiles).
+							Style(styleStatusCancelButton)
+					})
+				})
+			})
 			mgo.Show(func() bool { return a.Upload.Get() != nil }, func() {
 				uploadName := mgo.NewMemo(func() string {
 					if u := a.Upload.Get(); u != nil {

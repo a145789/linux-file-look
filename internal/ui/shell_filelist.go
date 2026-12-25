@@ -202,7 +202,10 @@ var (
 		{ID: "size", Title: "大小", Width: 88, MinWidth: 64, Align: s.End, Sortable: true},
 	}
 	styleListCellRow = s.Of(
-		s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Align(s.Center), s.Gap(4),
+		s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Align(s.Center),
+	)
+	styleListCellDragHandle = s.Of(
+		s.MinWidth(0), s.Shrink(1), s.Align(s.Center), s.Gap(4),
 	)
 	styleListCellIconBox = s.Of(
 		s.Padding(2), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center),
@@ -213,27 +216,24 @@ var (
 	styleListCellMuted = s.Of(
 		s.NoWrap(true), s.SingleLine(true), s.Opacity(0.82),
 	)
-	styleDragHandle = s.Cursor(s.CursorGrab)
 )
 
 const (
-	dragHandleIconTooltip = "按住拖动到资源管理器或桌面可复制"
-	dragHandleNameSuffix  = "（按住拖动可复制到本地）"
+	dragHandleIconTooltip = "按住拖动到资源管理器或桌面可复制；Ctrl+C 可复制文件"
+	dragHandleNameSuffix  = "（按住拖动可复制到本机，Ctrl+C 可复制文件）"
 )
 
 func attachFileDrag(el mgo.Element, dragData func() transfer.Data, opts transfer.DragOptions) mgo.Element {
 	if dragData == nil {
 		return el
 	}
-	return el.Style(styleDragHandle).DragDataFrom(dragData, opts)
+	return el.DragDataFrom(dragData, opts).DragStartDistance(dragHandleStartDistance)
 }
 
 func fileDragHandle(dragCtl *fileDragController, tab *app.BrowserTab, entry remote.Entry, opts transfer.DragOptions) (draggable bool, attach func(mgo.Element) mgo.Element, nameTip string) {
 	if dragCtl == nil || !app.IsOrdinaryFile(entry) {
 		return false, func(el mgo.Element) mgo.Element { return el }, entry.Name
 	}
-	// Allocate one drag-data closure per mounted row/cell and share it across
-	// both the icon and filename handles.
 	dragData := dragCtl.dragDataFor(tab, entry)
 	return true, func(el mgo.Element) mgo.Element {
 		return attachFileDrag(el, dragData, opts)
@@ -241,11 +241,10 @@ func fileDragHandle(dragCtl *fileDragController, tab *app.BrowserTab, entry remo
 }
 
 // shellFileTable is the virtualized details table for the active tab's folder.
-// Pressing and sliding over rows selects a range (DragSelect). The file icon
-// and file name of an ordinary file row are the drag handles for dragging
-// files out to Windows Explorer or the desktop; the name text hugs short
-// names and shrinks only when it is too long for the column, so the blank
-// space after a short name still drag-selects.
+// Pressing and sliding over blank row space or non-name columns selects a
+// range (DragSelect). The icon and filename form one contiguous drag-out
+// handle whose start distance (< DragSelect slop) guarantees drag-out never
+// wipes a multi-selection or selects neighboring rows.
 func shellFileTable(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.Entry], connUI *connectionUI, dragCtl *fileDragController) {
 	var dragOpts transfer.DragOptions
 	if dragCtl != nil {
@@ -260,14 +259,17 @@ func shellFileTable(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.E
 		case 0:
 			draggable, asHandle, nameTip := fileDragHandle(dragCtl, tab, e, dragOpts)
 			mgo.Row().Style(styleListCellRow).Children(func() {
-				icon := mgo.Box().Style(styleListCellIconBox)
+				handle := mgo.Row().Style(styleListCellDragHandle)
 				if draggable {
-					icon = icon.Tooltip(dragHandleIconTooltip)
+					handle = handle.Tooltip(dragHandleIconTooltip)
+					handle = asHandle(handle)
 				}
-				icon = asHandle(icon)
-				icon.Children(func() { fileVisualForCell(a, tab, e) })
-				name := mgo.Text(e.Name).Style(styleListCellName).Tooltip(nameTip)
-				asHandle(name)
+				handle.Children(func() {
+					mgo.Box().Style(styleListCellIconBox).Children(func() {
+						fileVisualForCell(a, tab, e)
+					})
+					mgo.Text(e.Name).Style(styleListCellName).Tooltip(nameTip)
+				})
 			})
 		case 1:
 			mgo.Text(app.FormatModified(e.ModTime)).Style(styleListCellMuted)
@@ -301,5 +303,12 @@ func shellFileTable(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.E
 			}).
 			Style(s.Width(s.Fill), s.Height(s.Fill))
 		tb.Rows.SelectionColor(colRowSelected).SelectionTextColor(colRowSelectedText)
+		tb.Rows.OnKey(func(ev mgo.KeyEvent) bool {
+			if ev.Mods == mgo.Ctrl && ev.Key == mgo.KeyC {
+				copySelectedFiles(a, tab, nil)
+				return true
+			}
+			return false
+		})
 	})
 }

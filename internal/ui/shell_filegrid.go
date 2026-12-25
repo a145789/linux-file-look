@@ -58,20 +58,19 @@ func shellFileGrid(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.En
 				draggable, asHandle, nameTip := fileDragHandle(dragCtl, tab, entry, dragOpts)
 
 				r.Element().ContextMenu(shellMenuBuilder(a, tab, connUI, &entry))
+				dragCtl.attachGridSelectionGuard(tab, entry, r.Element())
+				if draggable {
+					asHandle(r.Element())
+				}
 				mgo.Column().Style(styleGridCellColumn).Children(func() {
-					// The visual and filename are the drag-out handles,
-					// matching the ordinary-file rows of the details table.
 					visual := mgo.Box().Style(styleGridVisualSlot)
 					if draggable {
 						visual = visual.Tooltip(dragHandleIconTooltip)
 					}
-					visual = asHandle(visual)
 					visual.Children(func() {
 						fileVisualForSlot(a, tab, entry, gridSlotSize, gridIconSize, 9, true)
 					})
-
-					name := mgo.Text(entry.Name).Style(styleGridCellName).Tooltip(nameTip)
-					asHandle(name)
+					mgo.Text(entry.Name).Style(styleGridCellName).Tooltip(nameTip)
 				})
 			}).
 			SelectMany(tab.Selected).
@@ -84,6 +83,13 @@ func shellFileGrid(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.En
 				s.Background(s.Palette.Surface),
 			).
 			Label("文件网格").
-			ContextMenu(shellMenuBuilder(a, tab, connUI, nil))
+			ContextMenu(shellMenuBuilder(a, tab, connUI, nil)).
+			OnKey(func(ev mgo.KeyEvent) bool {
+				if ev.Mods == mgo.Ctrl && ev.Key == mgo.KeyC {
+					copySelectedFiles(a, tab, nil)
+					return true
+				}
+				return false
+			})
 	})
 }

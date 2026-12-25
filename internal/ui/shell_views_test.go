@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"image"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -385,15 +383,12 @@ func TestShellLargeGridViewDragsOrdinaryFile(t *testing.T) {
 	tt.Frame()
 
 	var mu sync.Mutex
-	var started []transfer.Data
-	startFallbackDataDrag = func(_ *app.BrowserWindow, data transfer.Data, options transfer.DragOptions) error {
+	var batches []*app.DragStreamBatch
+	startFallbackVirtualDrag = func(_ *app.BrowserWindow, batch *app.DragStreamBatch, done func(error)) {
 		mu.Lock()
-		started = append(started, data)
+		batches = append(batches, batch)
 		mu.Unlock()
-		if options.Done != nil {
-			options.Done(transfer.Result{Operation: transfer.Copy})
-		}
-		return nil
+		done(nil)
 	}
 
 	cell := shellGridItem(t, tt, "app.log")
@@ -405,20 +400,16 @@ func TestShellLargeGridViewDragsOrdinaryFile(t *testing.T) {
 		t.Fatalf("drag did not start from the large file icon; texts=%q", tt.Texts())
 	}
 	tt.FinishDataDrag(transfer.Result{Err: errors.New("no representations")})
-	h.waitFor("native drag started from grid", func() bool {
+	h.waitFor("virtual drag started from grid", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(started) == 1
+		return len(batches) == 1
 	})
 	mu.Lock()
-	data := started[0]
+	names := batches[0].LocalNames()
 	mu.Unlock()
-	paths, err := data.Files()
-	if err != nil || len(paths) != 1 || filepath.Base(paths[0]) != "app.log" {
-		t.Fatalf("grid staged drag files = %v, %v; want app.log", paths, err)
-	}
-	if content, err := os.ReadFile(paths[0]); err != nil || string(content) != "hello log\nsecond line\n" {
-		t.Fatalf("grid staged content = %q, %v", content, err)
+	if !slices.Equal(names, []string{"app.log"}) {
+		t.Fatalf("grid virtual drag names = %v, want [app.log]", names)
 	}
 	tt.Release(mgo.Point{X: 500, Y: 500})
 	shellTestCheckDiagnostics(t, tt)

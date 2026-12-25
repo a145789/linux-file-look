@@ -881,22 +881,15 @@ func TestAcceptsUploadDragFiltersStagedPathsAndState(t *testing.T) {
 		t.Fatalf("connected ready browser should accept an external file hover")
 	}
 
-	// Start a real drag-out to obtain an app-staged path, and observe that the
-	// app's own in-flight drag (with no hover path list) is not an upload.
+	// Start a virtual drag-out (and observe that our own in-flight drag with
+	// no hover path list is not treated as an upload), and obtain a real
+	// app-staged path through StartCopyFiles.
 	var mu sync.Mutex
-	var stagedPaths []string
-	startFallbackDataDrag = func(_ *app.BrowserWindow, data transfer.Data, options transfer.DragOptions) error {
-		paths, err := data.Files()
-		if err != nil {
-			return err
-		}
+	var virtualDone func(error)
+	startFallbackVirtualDrag = func(_ *app.BrowserWindow, _ *app.DragStreamBatch, done func(error)) {
 		mu.Lock()
-		stagedPaths = append([]string(nil), paths...)
+		virtualDone = done
 		mu.Unlock()
-		if options.Done != nil {
-			options.Done(transfer.Result{Operation: transfer.Copy})
-		}
-		return nil
 	}
 	dragFromIcon(t, tt, "app.log")
 	if tt.DataDrag() == nil {
@@ -906,15 +899,40 @@ func TestAcceptsUploadDragFiltersStagedPathsAndState(t *testing.T) {
 		t.Errorf("overlay accepted while this app's own drag-out is in flight")
 	}
 	tt.FinishDataDrag(transfer.Result{Err: errors.New("no representations")})
-	h.waitFor("staged drag started", func() bool {
+	h.waitFor("virtual drag started", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(stagedPaths) == 1
+		return virtualDone != nil
 	})
-	tt.Release(mgo.Point{X: 600, Y: 400})
+	if acceptsUploadDrag(h.a, win, nil, true) {
+		t.Errorf("overlay accepted while virtual drag-out is in flight")
+	}
 	mu.Lock()
-	staged := stagedPaths[0]
+	vd := virtualDone
 	mu.Unlock()
+	vd(nil)
+	tt.Release(mgo.Point{X: 600, Y: 400})
+
+	var entry remote.Entry
+	for _, e := range h.a.Entries.Peek() {
+		if e.Name == "app.log" {
+			entry = e
+			break
+		}
+	}
+	var stagedPaths []string
+	copyDone := 0
+	if err := h.a.StartCopyFiles([]remote.Entry{entry}, func(files []app.DragOutFile, err error) {
+		if err != nil {
+			t.Errorf("StartCopyFiles: %v", err)
+		}
+		stagedPaths = dragOutPaths(files)
+		copyDone++
+	}); err != nil {
+		t.Fatalf("StartCopyFiles: %v", err)
+	}
+	h.waitFor("staged path ready", func() bool { return copyDone == 1 })
+	staged := stagedPaths[0]
 	if !h.a.IsStagedDragPath(staged) {
 		t.Fatalf("drag-out path %q is not recognized as app-staged", staged)
 	}
@@ -1017,42 +1035,42 @@ func TestDragOutLateEmptyDoneDoesNotStealStagedDrag(t *testing.T) {
 	}
 
 	var mu sync.Mutex
-	var stagedDone func(transfer.Result)
-	startFallbackDataDrag = func(_ *app.BrowserWindow, data transfer.Data, options transfer.DragOptions) error {
+	var virtualDone func(error)
+	startFallbackVirtualDrag = func(_ *app.BrowserWindow, _ *app.DragStreamBatch, done func(error)) {
 		mu.Lock()
-		stagedDone = options.Done
+		virtualDone = done
 		mu.Unlock()
-		// Hold Done: the real drag stays in flight while the immediate empty
+		// Hold Done: the virtual drag stays in flight while the immediate empty
 		// drag's Done arrives late.
-		return nil
 	}
 	dragFromIcon(t, tt, "app.log")
 	if tt.DataDrag() == nil {
 		t.Fatalf("drag gesture did not start; texts: %q", tt.Texts())
 	}
-	h.waitFor("staged native drag started", func() bool {
+	h.waitFor("virtual drag started", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return stagedDone != nil
+		return virtualDone != nil
 	})
 
 	// The immediate placeholder drag reports the expected "no representations"
-	// error AFTER the staged drag already started. It must be ignored: the
+	// error AFTER the virtual drag already started. It must be ignored: the
 	// real drag is still pending, so no warning notice may appear.
 	tt.FinishDataDrag(transfer.Result{Err: errors.New("no representations")})
 	tt.Frame()
 	if n := h.a.Notice.Peek(); n != nil && n.Seq != beforeSeq {
 		t.Fatalf("late placeholder Done leaked a notice: %#v", n)
 	}
-	// The real drag's own Done (bound to its seq) reports its error once.
+	// The virtual drag's own Done (bound to its seq) reports its error once.
 	mu.Lock()
-	done := stagedDone
+	done := virtualDone
 	mu.Unlock()
-	done(transfer.Result{Err: errors.New("destination refused")})
+	done(errors.New("destination refused"))
 	tt.Frame()
 	n := h.a.Notice.Peek()
-	if n == nil || n.Seq != beforeSeq+1 || n.Title != "无法拖出文件" || n.Description != "destination refused" {
-		t.Fatalf("staged drag Done notice = %#v, want one 无法拖出文件/destination refused", n)
+	wantDesc := remote.Friendly(errors.New("destination refused"))
+	if n == nil || n.Seq != beforeSeq+1 || n.Title != "无法拖出文件" || n.Description != wantDesc {
+		t.Fatalf("virtual drag Done notice = %#v, want one 无法拖出文件/%s", n, wantDesc)
 	}
 	// Replaying the placeholder Done (should never happen twice) changes
 	// nothing either.

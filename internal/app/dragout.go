@@ -1,7 +1,9 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"linux-file-look/internal/remote"
 	"linux-file-look/internal/thumbhelper"
@@ -41,6 +45,7 @@ type dragStageItem struct {
 	entry     remote.Entry
 	localPath string
 	done      chan struct{}
+	canceled  atomic.Bool
 
 	// finished and err are written under dragStager.mu before done closes.
 	finished bool
@@ -121,6 +126,10 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 	for i, e := range entries {
 		key := dragStageKeyForGen(gen, e)
 		it := s.items[key]
+		if it != nil && !it.finished && it.canceled.Load() {
+			delete(s.items, key)
+			it = nil
+		}
 		if it == nil {
 			s.next++
 			dir := filepath.Join(s.root, fmt.Sprintf("f%d", s.next))
@@ -238,6 +247,10 @@ func (a *App) EnsureDragOut(entries []remote.Entry, onReady func(files []DragOut
 // private .part file that is renamed into place only after a complete read;
 // any failure or cancellation removes the partial file.
 func (a *App) stageDragFile(ctx context.Context, fs remote.FS, item *dragStageItem) error {
+	return a.stageDragFileWithProgress(ctx, fs, item, nil)
+}
+
+func (a *App) stageDragFileWithProgress(ctx context.Context, fs remote.FS, item *dragStageItem, onBytes func(delta int64)) error {
 	s := a.dragStage
 	if s == nil {
 		return errors.New("无法准备拖出文件")
@@ -285,6 +298,9 @@ func (a *App) stageDragFile(ctx context.Context, fs remote.FS, item *dragStageIt
 		wn, werr := local.Write(chunk)
 		if wn > 0 {
 			written += int64(wn)
+			if onBytes != nil {
+				onBytes(int64(wn))
+			}
 		}
 		if werr != nil {
 			return werr
@@ -537,4 +553,697 @@ func stagedLocalName(name string) string {
 		out = "_" + out
 	}
 	return out
+}
+
+// uniqueStagedLocalNames sanitizes each entry's base name for Windows and
+// resolves case-insensitive collisions (for example README.txt and readme.txt
+// in the same Linux directory) by appending " (2)", " (3)", ... before the
+// extension.
+func uniqueStagedLocalNames(entries []remote.Entry) []string {
+	out := make([]string, len(entries))
+	used := make(map[string]struct{}, len(entries))
+	for i, e := range entries {
+		base := stagedLocalName(e.Name)
+		cand := base
+		if _, exists := used[strings.ToLower(cand)]; exists {
+			stem, ext := base, ""
+			if dot := strings.LastIndexByte(base, '.'); dot > 0 {
+				stem, ext = base[:dot], base[dot:]
+			}
+			for n := 2; ; n++ {
+				cand = fmt.Sprintf("%s (%d)%s", stem, n, ext)
+				if _, taken := used[strings.ToLower(cand)]; !taken {
+					break
+				}
+			}
+		}
+		used[strings.ToLower(cand)] = struct{}{}
+		out[i] = cand
+	}
+	return out
+}
+
+// CachedDragOut checks without blocking whether every entry already has a
+// completed local staged copy for the current connection generation.
+func (a *App) CachedDragOut(entries []remote.Entry) ([]DragOutFile, bool) {
+	if a == nil || a.closed || len(entries) == 0 || a.Phase.Peek() != PhaseConnected || a.dragStage == nil {
+		return nil, false
+	}
+	for _, e := range entries {
+		if !isOrdinaryFile(e) {
+			return nil, false
+		}
+	}
+	gen := a.gen
+	s := a.dragStage
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, false
+	}
+	out := make([]DragOutFile, len(entries))
+	for i, e := range entries {
+		it := s.items[dragStageKeyForGen(gen, e)]
+		if it == nil || !it.finished || it.err != nil {
+			s.mu.Unlock()
+			return nil, false
+		}
+		out[i] = DragOutFile{Entry: e, LocalPath: it.localPath}
+	}
+	s.mu.Unlock()
+	for _, f := range out {
+		info, err := os.Stat(f.LocalPath)
+		if err != nil || info.IsDir() {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// DragStreamBatch captures an immutable snapshot of remote ordinary files to
+// stream directly to a native virtual-file drag target (such as Windows
+// Explorer or the Desktop) without writing local staging files. Its methods
+// are safe to call from background/COM MTA threads.
+type DragStreamBatch struct {
+	app         *App
+	gen         uint64
+	connCtx     context.Context
+	fs          remote.FS
+	streamSess  thumbhelper.Session
+	streamEpoch uint64
+	entries     []remote.Entry
+	names       []string
+	reportOnce  sync.Once
+}
+
+// PrepareDragStream validates entries and creates a DragStreamBatch bound to
+// the current session generation.
+func (a *App) PrepareDragStream(entries []remote.Entry) (*DragStreamBatch, error) {
+	if len(entries) == 0 {
+		return nil, errors.New("没有可拖出的文件")
+	}
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
+		return nil, errors.New("当前未连接")
+	}
+	cloned := slices.Clone(entries)
+	for _, e := range cloned {
+		if !isOrdinaryFile(e) {
+			return nil, errors.New("只能拖出普通文件")
+		}
+	}
+	streamSess, streamEpoch, _ := a.streamReadHelper()
+	return &DragStreamBatch{
+		app:         a,
+		gen:         a.gen,
+		connCtx:     a.connCtx,
+		fs:          a.sessionFS,
+		streamSess:  streamSess,
+		streamEpoch: streamEpoch,
+		entries:     cloned,
+		names:       uniqueStagedLocalNames(cloned),
+	}, nil
+}
+
+// Entries returns a copy of the ordinary file entries in this batch.
+func (b *DragStreamBatch) Entries() []remote.Entry {
+	if b == nil {
+		return nil
+	}
+	return slices.Clone(b.entries)
+}
+
+// LocalNames returns a copy of the sanitized, collision-free Windows names.
+func (b *DragStreamBatch) LocalNames() []string {
+	if b == nil {
+		return nil
+	}
+	return slices.Clone(b.names)
+}
+
+// ReportError surfaces the first non-cancellation drag streaming failure as a
+// passive warning notice for the active session.
+func (b *DragStreamBatch) ReportError(index int, err error) {
+	if b == nil || err == nil || remote.IsCanceled(err) || errors.Is(err, context.Canceled) {
+		return
+	}
+	if remote.IsDisconnect(err) {
+		b.app.dispatch(func() {
+			if !b.app.closed && b.gen == b.app.gen {
+				b.app.handleTransportError(b.gen, err)
+			}
+		})
+	}
+	name := ""
+	if index >= 0 && index < len(b.entries) {
+		name = b.entries[index].Name
+	}
+	desc := remote.Friendly(err)
+	if name != "" {
+		desc = name + "：" + desc
+	}
+	b.reportOnce.Do(func() {
+		b.app.dispatch(func() {
+			if b.app.closed || b.gen != b.app.gen || b.app.Phase.Peek() != PhaseConnected {
+				return
+			}
+			b.app.Notify(NoticeWarning, "拖出文件失败", desc)
+		})
+	})
+}
+
+// OpenFile opens entry index for sequential streaming read. Cancellation of
+// either ctx or the session's connCtx aborts the underlying read.
+func (b *DragStreamBatch) OpenFile(ctx context.Context, index int) (io.ReadCloser, error) {
+	if b == nil || index < 0 || index >= len(b.entries) {
+		return nil, errors.New("无效的文件索引")
+	}
+	entry := b.entries[index]
+	baseCtx := b.connCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	streamCtx, cancel := context.WithCancel(baseCtx)
+	stopLink := func() bool { return false }
+	if ctx != nil && ctx.Done() != nil {
+		stopLink = context.AfterFunc(ctx, cancel)
+	}
+	if err := streamCtx.Err(); err != nil {
+		stopLink()
+		cancel()
+		return nil, err
+	}
+	if b.streamSess != nil && entry.Size >= 0 {
+		if provider, ok := b.streamSess.(thumbhelper.StreamReader); ok {
+			req := thumbhelper.StreamReadRequest{
+				Path:                entry.Path,
+				Size:                uint64(max(entry.Size, 0)),
+				ModTimeSecs:         entry.ModTime.Unix(),
+				ReadToEOF:           true,
+				AdaptiveCompression: true,
+			}
+			st, err := provider.OpenStream(streamCtx, req)
+			if err == nil {
+				return &dragHelperStreamReader{
+					batch:    b,
+					entry:    entry,
+					st:       st,
+					hasher:   sha256.New(),
+					cancel:   cancel,
+					stopLink: stopLink,
+				}, nil
+			}
+			if thumbhelper.IsFatal(err) {
+				fatalErr := err
+				epoch := b.streamEpoch
+				b.app.dispatch(func() { b.app.handleThumbnailFatal(epoch, fatalErr) })
+			}
+			if streamCtx.Err() != nil {
+				stopLink()
+				cancel()
+				return nil, streamCtx.Err()
+			}
+			// Non-fatal helper failure before any bytes were delivered: fall
+			// back transparently to the main read-only SFTP session.
+		}
+	}
+	rr, err := b.fs.Open(streamCtx, entry.Path)
+	if err != nil {
+		stopLink()
+		cancel()
+		if remote.IsDisconnect(err) {
+			b.app.dispatch(func() {
+				if !b.app.closed && b.gen == b.app.gen {
+					b.app.handleTransportError(b.gen, err)
+				}
+			})
+		}
+		return nil, err
+	}
+	bufSize := dragStageChunk
+	if entry.Size >= 0 {
+		if want := entry.Size + 1; want < int64(bufSize) {
+			if want < 4<<10 {
+				bufSize = 4 << 10
+			} else {
+				bufSize = int(want)
+			}
+		}
+	}
+	return &dragRangeStreamReader{
+		batch:    b,
+		entry:    entry,
+		rr:       rr,
+		buf:      make([]byte, bufSize),
+		cancel:   cancel,
+		stopLink: stopLink,
+	}, nil
+}
+
+type dragHelperStreamReader struct {
+	batch    *DragStreamBatch
+	entry    remote.Entry
+	st       thumbhelper.StreamHandle
+	hasher   hashWriter
+	read     int64
+	done     bool
+	cancel   context.CancelFunc
+	stopLink func() bool
+}
+
+type hashWriter interface {
+	io.Writer
+	Sum(b []byte) []byte
+}
+
+func (r *dragHelperStreamReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	n, err := r.st.Read(p)
+	if n > 0 {
+		_, _ = r.hasher.Write(p[:n])
+		r.read += int64(n)
+	}
+	if err == io.EOF {
+		r.done = true
+		remoteDigest, ok := r.st.Sum()
+		if !ok {
+			fatalErr := &thumbhelper.FatalError{Err: errors.New("helper stream ended without a digest")}
+			epoch := r.batch.streamEpoch
+			r.batch.app.dispatch(func() { r.batch.app.handleThumbnailFatal(epoch, fatalErr) })
+			return n, fatalErr
+		}
+		if !bytes.Equal(r.hasher.Sum(nil), remoteDigest[:]) {
+			fatalErr := &thumbhelper.FatalError{Err: errors.New("stream digest mismatch during drag read")}
+			epoch := r.batch.streamEpoch
+			r.batch.app.dispatch(func() { r.batch.app.handleThumbnailFatal(epoch, fatalErr) })
+			return n, fatalErr
+		}
+		if r.entry.Size >= 0 && r.read != r.entry.Size {
+			return n, fmt.Errorf("远程文件大小已变化（期望 %d 字节，实际读取 %d 字节）", r.entry.Size, r.read)
+		}
+		return n, io.EOF
+	}
+	if err != nil {
+		if thumbhelper.IsFatal(err) {
+			fatalErr := err
+			epoch := r.batch.streamEpoch
+			r.batch.app.dispatch(func() { r.batch.app.handleThumbnailFatal(epoch, fatalErr) })
+		}
+		return n, err
+	}
+	return n, nil
+}
+
+func (r *dragHelperStreamReader) Close() error {
+	r.stopLink()
+	r.cancel()
+	if r.st != nil {
+		err := r.st.Close()
+		r.st = nil
+		return err
+	}
+	return nil
+}
+
+type dragRangeStreamReader struct {
+	batch    *DragStreamBatch
+	entry    remote.Entry
+	rr       remote.Reader
+	buf      []byte
+	pos      int
+	end      int
+	off      int64
+	eof      bool
+	cancel   context.CancelFunc
+	stopLink func() bool
+}
+
+func (r *dragRangeStreamReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.pos < r.end {
+		n := copy(p, r.buf[r.pos:r.end])
+		r.pos += n
+		return n, nil
+	}
+	if r.eof {
+		return 0, io.EOF
+	}
+	n, err := r.rr.ReadAt(r.buf, r.off)
+	if n < 0 {
+		n = 0
+	}
+	if n > len(r.buf) {
+		n = len(r.buf)
+	}
+	r.off += int64(n)
+	r.pos = 0
+	r.end = n
+	if err != nil {
+		if err == io.EOF {
+			r.eof = true
+			if r.entry.Size >= 0 && r.off != r.entry.Size {
+				return 0, fmt.Errorf("远程文件大小已变化（期望 %d 字节，实际读取 %d 字节）", r.entry.Size, r.off)
+			}
+			if r.pos < r.end {
+				cn := copy(p, r.buf[r.pos:r.end])
+				r.pos += cn
+				return cn, nil
+			}
+			return 0, io.EOF
+		}
+		if remote.IsDisconnect(err) {
+			b := r.batch
+			b.app.dispatch(func() {
+				if !b.app.closed && b.gen == b.app.gen {
+					b.app.handleTransportError(b.gen, err)
+				}
+			})
+		}
+		return 0, err
+	}
+	if n == 0 {
+		return 0, io.ErrNoProgress
+	}
+	cn := copy(p, r.buf[r.pos:r.end])
+	r.pos += cn
+	return cn, nil
+}
+
+func (r *dragRangeStreamReader) Close() error {
+	r.stopLink()
+	r.cancel()
+	if r.rr != nil {
+		err := r.rr.Close()
+		r.rr = nil
+		return err
+	}
+	return nil
+}
+
+func copyBatchLabel(files []DragOutFile) string {
+	if len(files) == 0 {
+		return ""
+	}
+	if len(files) == 1 {
+		return files[0].Entry.Name
+	}
+	return fmt.Sprintf("%d 个文件", len(files))
+}
+
+func copyBatchEntriesLabel(entries []remote.Entry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	if len(entries) == 1 {
+		return entries[0].Name
+	}
+	return fmt.Sprintf("%d 个文件", len(entries))
+}
+
+// StartCopyFiles stages ordinary remote files into the session temp directory
+// with cancelable progress reported via App.DragCopy. On success the caller
+// (typically Ctrl+C / "复制文件") can place the staged local paths on the
+// Windows clipboard (CF_HDROP) and offer a draggable status-bar chip so files
+// work with third-party apps that do not accept virtual file streams.
+func (a *App) StartCopyFiles(entries []remote.Entry, onReady func(files []DragOutFile, err error)) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	entries = slices.Clone(entries)
+	for _, e := range entries {
+		if !isOrdinaryFile(e) {
+			return errors.New("只能复制普通文件")
+		}
+	}
+	if a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
+		return errors.New("当前未连接")
+	}
+	if a.dragStage == nil {
+		return errors.New("无法准备文件")
+	}
+	if a.copyCancel != nil {
+		a.copyCancel()
+		a.copyCancel = nil
+	}
+	a.copySeq++
+	seq := a.copySeq
+	gen := a.gen
+	fs := a.sessionFS
+	streamSess, streamEpoch, _ := a.streamReadHelper()
+	var total int64
+	for _, e := range entries {
+		if e.Size > 0 {
+			total += e.Size
+		}
+	}
+	if cached, ok := a.CachedDragOut(entries); ok {
+		a.DragCopy.Set(&DragCopyState{
+			Count:     len(cached),
+			DoneCount: len(cached),
+			Name:      copyBatchLabel(cached),
+			Written:   total,
+			Total:     total,
+			Ready:     true,
+			Files:     cached,
+		})
+		if onReady != nil {
+			onReady(cached, nil)
+		}
+		return nil
+	}
+
+	s := a.dragStage
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("无法准备文件")
+	}
+	if s.root == "" {
+		root, rootErr := os.MkdirTemp("", "linux-file-look-drag-")
+		if rootErr != nil {
+			s.mu.Unlock()
+			return rootErr
+		}
+		s.root = root
+		s.rootComparable = stagedComparablePath(root)
+	}
+	items := make([]*dragStageItem, len(entries))
+	var start []*dragStageItem
+	var preWritten int64
+	var preDone int
+	for i, e := range entries {
+		key := dragStageKeyForGen(gen, e)
+		it := s.items[key]
+		if it != nil && !it.finished && it.canceled.Load() {
+			delete(s.items, key)
+			it = nil
+		}
+		if it == nil {
+			s.next++
+			dir := filepath.Join(s.root, fmt.Sprintf("f%d", s.next))
+			it = &dragStageItem{
+				key:         key,
+				entry:       e,
+				localPath:   filepath.Join(dir, stagedLocalName(e.Name)),
+				done:        make(chan struct{}),
+				streamSess:  streamSess,
+				streamEpoch: streamEpoch,
+			}
+			s.items[key] = it
+			start = append(start, it)
+		} else if it.finished && it.err == nil {
+			preDone++
+			if e.Size > 0 {
+				preWritten += e.Size
+			}
+		}
+		items[i] = it
+	}
+	s.mu.Unlock()
+
+	copyCtx, cancel := context.WithCancel(a.connCtx)
+	a.copyCancel = func() {
+		s.mu.Lock()
+		for _, it := range start {
+			it.canceled.Store(true)
+			if s.items[it.key] == it {
+				delete(s.items, it.key)
+			}
+		}
+		s.mu.Unlock()
+		cancel()
+	}
+	label := copyBatchEntriesLabel(entries)
+	a.DragCopy.Set(&DragCopyState{
+		Count:     len(entries),
+		DoneCount: preDone,
+		Name:      label,
+		Written:   preWritten,
+		Total:     total,
+	})
+
+	var written atomic.Int64
+	written.Store(preWritten)
+	var doneCount atomic.Int32
+	doneCount.Store(int32(preDone))
+	var lastReport atomic.Int64
+	lastReport.Store(time.Now().UnixNano())
+
+	publishProgress := func(force bool) {
+		now := time.Now().UnixNano()
+		prev := lastReport.Load()
+		if !force && now-prev < int64(50*time.Millisecond) {
+			return
+		}
+		if !force && !lastReport.CompareAndSwap(prev, now) {
+			return
+		}
+		w := written.Load()
+		d := int(doneCount.Load())
+		a.dispatch(func() {
+			if a.closed || seq != a.copySeq || gen != a.gen || a.Phase.Peek() != PhaseConnected {
+				return
+			}
+			cur := a.DragCopy.Peek()
+			if cur == nil || cur.Ready {
+				return
+			}
+			a.DragCopy.Set(&DragCopyState{
+				Count:     len(entries),
+				DoneCount: d,
+				Name:      label,
+				Written:   w,
+				Total:     total,
+				Canceling: cur.Canceling,
+			})
+		})
+	}
+
+	onBytes := func(delta int64) {
+		written.Add(delta)
+		publishProgress(false)
+	}
+
+	for _, it := range start {
+		a.background.Add(1)
+		go func(item *dragStageItem) {
+			defer a.background.Done()
+			copyErr := a.stageDragFileWithProgress(copyCtx, fs, item, onBytes)
+			if copyErr != nil {
+				_ = os.RemoveAll(filepath.Dir(item.localPath))
+				if remote.IsDisconnect(copyErr) {
+					a.dispatch(func() {
+						if !a.closed && gen == a.gen {
+							a.handleTransportError(gen, copyErr)
+						}
+					})
+				}
+			} else {
+				doneCount.Add(1)
+				publishProgress(true)
+			}
+			s.mu.Lock()
+			item.err = copyErr
+			item.finished = true
+			if copyErr != nil && s.items[item.key] == item {
+				delete(s.items, item.key)
+			}
+			s.mu.Unlock()
+			close(item.done)
+		}(it)
+	}
+
+	a.background.Add(1)
+	go func() {
+		defer a.background.Done()
+		var firstErr error
+		for _, it := range items {
+			select {
+			case <-it.done:
+			case <-copyCtx.Done():
+				firstErr = copyCtx.Err()
+			}
+			if firstErr != nil {
+				break
+			}
+		}
+		out := make([]DragOutFile, len(items))
+		if firstErr == nil {
+			for i, it := range items {
+				s.mu.Lock()
+				finished, itemErr := it.finished, it.err
+				s.mu.Unlock()
+				switch {
+				case finished && itemErr == nil:
+					out[i] = DragOutFile{Entry: entries[i], LocalPath: it.localPath}
+				case itemErr != nil:
+					if firstErr == nil {
+						firstErr = itemErr
+					}
+				default:
+					if firstErr == nil {
+						firstErr = context.Canceled
+					}
+				}
+			}
+		}
+		a.dispatch(func() {
+			if a.closed || seq != a.copySeq || gen != a.gen || a.Phase.Peek() != PhaseConnected {
+				return
+			}
+			a.copyCancel = nil
+			if firstErr != nil {
+				a.DragCopy.Set(nil)
+				if onReady != nil {
+					onReady(nil, firstErr)
+				}
+				return
+			}
+			a.DragCopy.Set(&DragCopyState{
+				Count:     len(out),
+				DoneCount: len(out),
+				Name:      copyBatchLabel(out),
+				Written:   total,
+				Total:     total,
+				Ready:     true,
+				Files:     out,
+			})
+			if onReady != nil {
+				onReady(out, nil)
+			}
+		})
+	}()
+	return nil
+}
+
+// CancelCopyFiles aborts the active Ctrl+C / "复制文件" staging job.
+func (a *App) CancelCopyFiles() {
+	if a == nil || a.closed {
+		return
+	}
+	cur := a.DragCopy.Peek()
+	if cur == nil || cur.Ready || cur.Canceling {
+		return
+	}
+	next := *cur
+	next.Canceling = true
+	a.DragCopy.Set(&next)
+	if a.copyCancel != nil {
+		a.copyCancel()
+	}
+}
+
+// ClearCopyFiles dismisses the ready copy-files chip from the status bar.
+// Staged local copies remain cached until Shutdown so clipboard paste and
+// subsequent drags continue to work.
+func (a *App) ClearCopyFiles() {
+	if a == nil || a.closed {
+		return
+	}
+	if cur := a.DragCopy.Peek(); cur != nil && cur.Ready {
+		a.DragCopy.Set(nil)
+	}
 }

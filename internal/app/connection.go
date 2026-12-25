@@ -802,6 +802,14 @@ func (a *App) closeSessionMode(syncClose bool) {
 }
 
 func (a *App) stopActiveWorkWithSignals(writeSignals bool) {
+	if a.copyCancel != nil {
+		a.copyCancel()
+		a.copyCancel = nil
+	}
+	a.copySeq++
+	if writeSignals && a.DragCopy != nil {
+		a.DragCopy.Set(nil)
+	}
 	a.clearDragStageItems()
 	for _, w := range a.windows {
 		for _, t := range w.Tabs.Peek() {

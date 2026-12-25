@@ -501,3 +501,267 @@ func TestDragStagerClosedPreventsRecreationAfterCleanup(t *testing.T) {
 		t.Fatalf("stageDragFile recreated staging root after cleanup: %v", statErr)
 	}
 }
+
+func TestUniqueStagedLocalNamesResolvesCollisions(t *testing.T) {
+	entries := []remote.Entry{
+		{Name: "README.txt"},
+		{Name: "readme.txt"},
+		{Name: "README.TXT"},
+		{Name: "a:b?.log"},
+		{Name: "a_b_.log"},
+		{Name: ".gitignore"},
+		{Name: ".GITIGNORE"},
+		{Name: "CON"},
+		{Name: "con"},
+	}
+	got := uniqueStagedLocalNames(entries)
+	want := []string{
+		"README.txt",
+		"readme (2).txt",
+		"README (3).TXT",
+		"a_b_.log",
+		"a_b_ (2).log",
+		".gitignore",
+		".GITIGNORE (2)",
+		"_CON",
+		"_con (2)",
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("uniqueStagedLocalNames[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestCachedDragOutAndPrepareDragStream(t *testing.T) {
+	home := "/home/tester"
+	mod := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	dataA := bytes.Repeat([]byte("virtual-stream-A-"), 5000)
+	dataB := []byte("small-B")
+	pathA := home + "/a.bin"
+	pathB := home + "/b.txt"
+	dirPath := home + "/folder"
+	fsys := newFakeFS(home)
+	fsys.setFile(pathA, dataA)
+	fsys.setFile(pathB, dataB)
+	fsys.setDir(home, fileEntry(pathA, dataA, mod), fileEntry(pathB, dataB, mod), dirEntry(dirPath, mod))
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+
+	entryA := fileEntry(pathA, dataA, mod)
+	entryB := fileEntry(pathB, dataB, mod)
+	if _, ok := a.CachedDragOut([]remote.Entry{entryA}); ok {
+		t.Fatal("uncached file reported cached")
+	}
+	if _, err := a.PrepareDragStream(nil); err == nil {
+		t.Fatal("empty PrepareDragStream should fail")
+	}
+	if _, err := a.PrepareDragStream([]remote.Entry{dirEntry(dirPath, mod)}); err == nil {
+		t.Fatal("directory PrepareDragStream should fail")
+	}
+
+	batch, err := a.PrepareDragStream([]remote.Entry{entryA, entryB})
+	if err != nil {
+		t.Fatalf("PrepareDragStream: %v", err)
+	}
+	// Stream A with small reads (simulating IStream::Read chunks) — must read
+	// exact bytes and keep SFTP ReadAt buffered/minimal.
+	rc, err := batch.OpenFile(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("OpenFile(0): %v", err)
+	}
+	var outA bytes.Buffer
+	chunk := make([]byte, 4096)
+	for {
+		n, rerr := rc.Read(chunk)
+		if n > 0 {
+			outA.Write(chunk[:n])
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			t.Fatalf("Read(0): %v", rerr)
+		}
+	}
+	_ = rc.Close()
+	if !bytes.Equal(outA.Bytes(), dataA) {
+		t.Fatalf("stream A mismatch: got %d bytes, want %d", outA.Len(), len(dataA))
+	}
+
+	// Size change detected at EOF.
+	fsys.setFile(pathB, append([]byte(nil), dataB...))
+	changed := entryB
+	changed.Size = entryB.Size + 5
+	batchChanged, err := a.PrepareDragStream([]remote.Entry{changed})
+	if err != nil {
+		t.Fatalf("PrepareDragStream changed: %v", err)
+	}
+	rcChanged, err := batchChanged.OpenFile(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("OpenFile changed: %v", err)
+	}
+	if _, rerr := io.ReadAll(rcChanged); rerr == nil {
+		t.Fatal("expected size-change error on EOF")
+	}
+	_ = rcChanged.Close()
+
+	// Cancel aborts stream read.
+	entered := make(chan struct{}, 1)
+	fsys.setReaderHook(pathA, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return 0, ctx.Err()
+	})
+	cctx, ccancel := context.WithCancel(context.Background())
+	rcCancel, err := batch.OpenFile(cctx, 0)
+	if err != nil {
+		t.Fatalf("OpenFile cancel: %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, rerr := rcCancel.Read(make([]byte, 128))
+		errCh <- rerr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reader hook")
+	}
+	ccancel()
+	select {
+	case rerr := <-errCh:
+		if rerr == nil {
+			t.Fatal("expected canceled error from Read")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("canceled stream Read did not return")
+	}
+	_ = rcCancel.Close()
+
+	// ReportError ignores cancellation and reports non-cancel error once.
+	batch.ReportError(0, context.Canceled)
+	env.pumpUntil("no notice for canceled", func() bool { return env.sched.pendingCount() == 0 })
+	if n := a.Notice.Peek(); n != nil {
+		t.Fatalf("unexpected notice for canceled error: %#v", n)
+	}
+	batch.ReportError(0, io.ErrUnexpectedEOF)
+	batch.ReportError(1, io.ErrClosedPipe)
+	env.pumpUntil("warning notice posted once", func() bool {
+		n := a.Notice.Peek()
+		return n != nil && n.Title == "拖出文件失败"
+	})
+	firstSeq := a.Notice.Peek().Seq
+	env.pumpUntil("second ReportError drained", func() bool { return env.sched.pendingCount() == 0 })
+	if a.Notice.Peek().Seq != firstSeq {
+		t.Fatalf("ReportError spammed multiple notices: %d -> %d", firstSeq, a.Notice.Peek().Seq)
+	}
+}
+
+func TestStartCopyFilesProgressCancelCachedAndTeardown(t *testing.T) {
+	home := "/home/tester"
+	mod := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	data := bytes.Repeat([]byte("copy-files-data-"), 4000)
+	filePath := home + "/report.bin"
+	fsys := newFakeFS(home)
+	fsys.setFile(filePath, data)
+	fsys.setDir(home, fileEntry(filePath, data, mod))
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+	entry := fileEntry(filePath, data, mod)
+
+	// Start a slow copy and cancel it cleanly.
+	entered := make(chan struct{}, 1)
+	fsys.setReaderHook(filePath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return 0, ctx.Err()
+	})
+	var cancelErr error
+	cancelDone := 0
+	if err := a.StartCopyFiles([]remote.Entry{entry}, func(files []DragOutFile, err error) {
+		cancelErr = err
+		cancelDone++
+	}); err != nil {
+		t.Fatalf("StartCopyFiles(slow): %v", err)
+	}
+	if dc := a.DragCopy.Peek(); dc == nil || dc.Ready || dc.Count != 1 {
+		t.Fatalf("DragCopy initial state = %#v", dc)
+	}
+	env.pumpUntil("copy read entered", func() bool {
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	})
+	a.CancelCopyFiles()
+	env.pumpUntil("copy canceled callback", func() bool { return cancelDone == 1 })
+	if cancelErr == nil {
+		t.Fatal("expected canceled error")
+	}
+	if a.DragCopy.Peek() != nil {
+		t.Fatalf("DragCopy not cleared after cancel: %#v", a.DragCopy.Peek())
+	}
+
+	// Remove hook and copy to completion.
+	fsys.setReaderHook(filePath, nil)
+	var readyFiles []DragOutFile
+	readyDone := 0
+	if err := a.StartCopyFiles([]remote.Entry{entry}, func(files []DragOutFile, err error) {
+		if err != nil {
+			t.Errorf("StartCopyFiles unexpected error: %v", err)
+		}
+		readyFiles = files
+		readyDone++
+	}); err != nil {
+		t.Fatalf("StartCopyFiles(ok): %v", err)
+	}
+	env.pumpUntil("copy finished", func() bool { return readyDone == 1 })
+	if len(readyFiles) != 1 {
+		t.Fatalf("readyFiles = %v", readyFiles)
+	}
+	if dc := a.DragCopy.Peek(); dc == nil || !dc.Ready || len(dc.Files) != 1 {
+		t.Fatalf("DragCopy ready state = %#v", dc)
+	}
+	if cached, ok := a.CachedDragOut([]remote.Entry{entry}); !ok || len(cached) != 1 || cached[0].LocalPath != readyFiles[0].LocalPath {
+		t.Fatalf("CachedDragOut after copy = %v, %v", cached, ok)
+	}
+
+	// Dismissing the ready chip clears DragCopy while keeping the cached file.
+	a.ClearCopyFiles()
+	if a.DragCopy.Peek() != nil {
+		t.Fatal("ClearCopyFiles did not clear ready DragCopy")
+	}
+	if cached, ok := a.CachedDragOut([]remote.Entry{entry}); !ok || len(cached) != 1 {
+		t.Fatalf("ClearCopyFiles dropped cached file: %v, %v", cached, ok)
+	}
+
+	// Calling StartCopyFiles on a cached file completes synchronously.
+	syncDone := 0
+	if err := a.StartCopyFiles([]remote.Entry{entry}, func(files []DragOutFile, err error) {
+		syncDone++
+		if err != nil || len(files) != 1 {
+			t.Errorf("sync cached StartCopyFiles = %v, %v", files, err)
+		}
+	}); err != nil {
+		t.Fatalf("cached StartCopyFiles: %v", err)
+	}
+	if syncDone != 1 {
+		t.Fatalf("cached StartCopyFiles did not invoke onReady synchronously")
+	}
+	// Disconnect clears DragCopy.
+	a.Disconnect()
+	if a.DragCopy.Peek() != nil {
+		t.Fatal("Disconnect did not clear DragCopy")
+	}
+}

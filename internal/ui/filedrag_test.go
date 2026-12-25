@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/transfer"
 	mgo "github.com/egoist/mygo/ui"
@@ -15,13 +16,23 @@ import (
 	"linux-file-look/internal/config"
 )
 
+func transferResultNoReps() transfer.Result {
+	return transfer.Result{Err: errors.New("no representations")}
+}
+
+func transferResultOK() transfer.Result {
+	return transfer.Result{Operation: transfer.Copy}
+}
+
 func withDragTestHooks(t *testing.T) {
 	t.Helper()
 	oldLeft := leftMouseButtonDown
-	oldStart := startFallbackDataDrag
+	oldStart := startFallbackVirtualDrag
+	oldClip := writeClipboardFiles
 	t.Cleanup(func() {
 		leftMouseButtonDown = oldLeft
-		startFallbackDataDrag = oldStart
+		startFallbackVirtualDrag = oldStart
+		writeClipboardFiles = oldClip
 	})
 }
 
@@ -38,6 +49,26 @@ func dragFromIcon(t *testing.T, tt *mgo.Tester, name string) {
 	tt.MoveTo(mgo.Point{X: icon.X + 14, Y: icon.Y})
 }
 
+// dragSmoothly presses at start and moves in 1px increments by (dx, dy),
+// reproducing real smooth mouse hardware that crosses DragSelect's 3-DIP slop
+// before the old 4-DIP DragDataFrom threshold.
+func dragSmoothly(tt *mgo.Tester, start mgo.Point, dx, dy int) {
+	tt.Press(start, 0)
+	steps := max(absInt(dx), absInt(dy))
+	for i := 1; i <= steps; i++ {
+		px := start.X + float32(dx*i)/float32(steps)
+		py := start.Y + float32(dy*i)/float32(steps)
+		tt.MoveTo(mgo.Point{X: px, Y: py})
+	}
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 func TestShellDragSelectRange(t *testing.T) {
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1280, 800)
@@ -52,8 +83,8 @@ func TestShellDragSelectRange(t *testing.T) {
 	if !ok {
 		t.Fatalf("link row not found; texts=%q", tt.Texts())
 	}
-	// Press on the blank part of the name cell (not the file name, which is the
-	// drag-out handle) and slide down over the rows.
+	// Press on the blank part of the name cell (outside the [icon+name] drag
+	// handle) and slide down over the rows.
 	from := mgo.Point{X: fromRow.X + 150, Y: fromRow.Center().Y}
 	to := mgo.Point{X: from.X, Y: toRow.Center().Y}
 	tt.Press(from, 0)
@@ -73,7 +104,7 @@ func TestShellDragSelectRange(t *testing.T) {
 	shellTestCheckDiagnostics(t, tt)
 }
 
-func TestShellDragOutStagesAndStartsNativeDrag(t *testing.T) {
+func TestShellDragOutVirtualThenCachedCFHDROP(t *testing.T) {
 	withDragTestHooks(t)
 	leftMouseButtonDown = func() bool { return true }
 	fs := shellTestNewFS()
@@ -82,74 +113,86 @@ func TestShellDragOutStagesAndStartsNativeDrag(t *testing.T) {
 	h.connect("h.example", "u", 22)
 
 	var mu sync.Mutex
-	var started []transfer.Data
-	var doneResults []transfer.Result
-	startFallbackDataDrag = func(_ *app.BrowserWindow, data transfer.Data, options transfer.DragOptions) error {
+	var batches []*app.DragStreamBatch
+	startFallbackVirtualDrag = func(_ *app.BrowserWindow, batch *app.DragStreamBatch, done func(error)) {
 		mu.Lock()
-		started = append(started, data)
+		batches = append(batches, batch)
 		mu.Unlock()
-		if options.Done != nil {
-			options.Done(transfer.Result{Operation: transfer.Copy})
-		}
-		mu.Lock()
-		doneResults = append(doneResults, transfer.Result{Operation: transfer.Copy})
-		mu.Unlock()
-		return nil
+		done(nil)
 	}
 
-	// First drag: the immediate drag carries no data while staging runs.
+	// First drag on an uncached file immediately launches a virtual-file drag
+	// in a single gesture (zero local temp files, no "please drag again" toast).
 	dragFromIcon(t, tt, "app.log")
 	dd := tt.DataDrag()
 	if dd == nil {
 		t.Fatalf("drag gesture did not start from the file icon; texts=%q", tt.Texts())
 	}
 	if formats := dd.Data.Formats(); len(formats) != 0 {
-		t.Fatalf("immediate drag should be empty while staging, got formats %v", formats)
+		t.Fatalf("placeholder drag should carry no CF_HDROP for uncached file, got %v", formats)
 	}
-	tt.FinishDataDrag(transfer.Result{Err: errors.New("no representations")})
-	h.waitFor("native drag started after staging", func() bool {
+	tt.FinishDataDrag(transferResultNoReps())
+	h.waitFor("virtual drag started", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(started) == 1
+		return len(batches) == 1
 	})
 	mu.Lock()
-	data := started[0]
+	b := batches[0]
 	mu.Unlock()
-	paths, err := data.Files()
-	if err != nil || len(paths) != 1 {
-		t.Fatalf("staged drag files = %v, %v", paths, err)
-	}
-	if filepath.Base(paths[0]) != "app.log" {
-		t.Errorf("staged base name = %q, want app.log", filepath.Base(paths[0]))
-	}
-	content, err := os.ReadFile(paths[0])
-	if err != nil || string(content) != "hello log\nsecond line\n" {
-		t.Fatalf("staged content = %q, %v", content, err)
+	if names := b.LocalNames(); !slices.Equal(names, []string{"app.log"}) {
+		t.Fatalf("virtual drag LocalNames = %v, want [app.log]", names)
 	}
 	if got := sortedStringKeys(h.a.Selected.PeekKeys()); !slices.Equal(got, []string{"/home/u/app.log"}) {
 		t.Errorf("selection after drag = %v", got)
 	}
 	if n := h.a.Notice.Peek(); n != nil && n.Kind == app.NoticeWarning {
-		t.Errorf("unexpected warning notice after successful drag: %#v", n)
+		t.Errorf("unexpected warning notice: %#v", n)
 	}
 	tt.Release(mgo.Point{X: 400, Y: 400})
 
-	// Second drag of the same file is served from the staged cache at once.
+	// Stage the file via StartCopyFiles (simulating Ctrl+C), then confirm a
+	// second drag serves real CF_HDROP immediately from cache.
+	win := h.a.BrowserWindows()[0]
+	tab := win.ActiveTabPeek()
+	var copied []app.DragOutFile
+	copiedDone := 0
+	if err := h.a.StartCopyFiles(b.Entries(), func(files []app.DragOutFile, err error) {
+		if err != nil {
+			t.Errorf("StartCopyFiles: %v", err)
+		}
+		copied = files
+		copiedDone++
+	}); err != nil {
+		t.Fatalf("StartCopyFiles: %v", err)
+	}
+	h.waitFor("copy staged", func() bool { return copiedDone == 1 })
+	if len(copied) != 1 {
+		t.Fatalf("copied = %v", copied)
+	}
+	if tab.CurrentPath.Peek() != "/home/u" {
+		t.Fatalf("tab moved unexpectedly")
+	}
+
 	dragFromIcon(t, tt, "app.log")
 	dd2 := tt.DataDrag()
 	if dd2 == nil {
-		t.Fatal("second drag did not start")
+		t.Fatal("second cached drag did not start")
 	}
 	paths2, err := dd2.Data.Files()
-	if err != nil || len(paths2) != 1 || paths2[0] != paths[0] {
-		t.Fatalf("cached drag files = %v, %v; want %q", paths2, err, paths[0])
+	if err != nil || len(paths2) != 1 || paths2[0] != copied[0].LocalPath {
+		t.Fatalf("cached drag files = %v, %v; want %q", paths2, err, copied[0].LocalPath)
 	}
-	tt.FinishDataDrag(transfer.Result{Operation: transfer.Copy})
+	content, err := os.ReadFile(paths2[0])
+	if err != nil || string(content) != "hello log\nsecond line\n" {
+		t.Fatalf("cached content = %q, %v", content, err)
+	}
+	tt.FinishDataDrag(transferResultOK())
 	tt.Release(mgo.Point{X: 400, Y: 400})
 	shellTestCheckDiagnostics(t, tt)
 }
 
-func TestShellDragOutMultipleSelectedFiles(t *testing.T) {
+func TestShellDragOutMultipleSelectedFilesSmooth1px(t *testing.T) {
 	withDragTestHooks(t)
 	leftMouseButtonDown = func() bool { return true }
 	fs := shellTestNewFS()
@@ -173,45 +216,82 @@ func TestShellDragOutMultipleSelectedFiles(t *testing.T) {
 	}
 
 	var mu sync.Mutex
-	var started []transfer.Data
-	startFallbackDataDrag = func(_ *app.BrowserWindow, data transfer.Data, options transfer.DragOptions) error {
+	var batches []*app.DragStreamBatch
+	startFallbackVirtualDrag = func(_ *app.BrowserWindow, batch *app.DragStreamBatch, done func(error)) {
 		mu.Lock()
-		started = append(started, data)
+		batches = append(batches, batch)
 		mu.Unlock()
-		if options.Done != nil {
-			options.Done(transfer.Result{Operation: transfer.Copy})
-		}
-		return nil
+		done(nil)
 	}
-	dragFromIcon(t, tt, "app.log")
+
+	row, ok := tt.Find("app.log")
+	if !ok {
+		t.Fatalf("app.log row not found")
+	}
+	// 1px incremental downward movement used to trigger Table.DragSelect at
+	// 3 DIPs before DragDataFrom at 4 DIPs, wiping the multi-selection.
+	dragSmoothly(tt, mgo.Point{X: row.X + 48, Y: row.Center().Y}, 0, 12)
 	if tt.DataDrag() == nil {
-		t.Fatalf("drag did not start from selected row icon; texts=%q", tt.Texts())
+		t.Fatalf("drag did not start from selected row with 1px steps")
 	}
-	tt.FinishDataDrag(transfer.Result{Err: errors.New("no representations")})
-	h.waitFor("multi-file native drag started", func() bool {
+	tt.FinishDataDrag(transferResultNoReps())
+	h.waitFor("multi-file virtual drag started", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(started) == 1
+		return len(batches) == 1
 	})
 	mu.Lock()
-	data := started[0]
+	names := batches[0].LocalNames()
 	mu.Unlock()
-	paths, err := data.Files()
-	if err != nil || len(paths) != 2 {
-		t.Fatalf("staged multi drag files = %v, %v", paths, err)
-	}
-	names := []string{filepath.Base(paths[0]), filepath.Base(paths[1])}
 	slices.Sort(names)
 	if !slices.Equal(names, []string{"app.log", "notes.txt"}) {
-		t.Errorf("staged names = %v", names)
-	}
-	for _, p := range paths {
-		if _, err := os.Stat(p); err != nil {
-			t.Errorf("staged file missing: %v", err)
-		}
+		t.Fatalf("dragged names = %v, want [app.log notes.txt]", names)
 	}
 	if got := sortedStringKeys(h.a.Selected.PeekKeys()); !slices.Equal(got, wantSel) {
-		t.Errorf("multi-selection changed by drag: %v", got)
+		t.Fatalf("multi-selection wiped by smooth drag: %v, want %v", got, wantSel)
+	}
+	tt.Release(mgo.Point{X: 400, Y: 400})
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellDragOutSingleFileDownward1pxDoesNotSelectNeighbor(t *testing.T) {
+	withDragTestHooks(t)
+	leftMouseButtonDown = func() bool { return true }
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1280, 800)
+	tt := h.tt
+	h.connect("h.example", "u", 22)
+
+	var mu sync.Mutex
+	var batches []*app.DragStreamBatch
+	startFallbackVirtualDrag = func(_ *app.BrowserWindow, batch *app.DragStreamBatch, done func(error)) {
+		mu.Lock()
+		batches = append(batches, batch)
+		mu.Unlock()
+		done(nil)
+	}
+	row, ok := tt.Find("app.log")
+	if !ok {
+		t.Fatalf("app.log row not found")
+	}
+	dragSmoothly(tt, mgo.Point{X: row.X + 48, Y: row.Center().Y}, 0, 12)
+	if tt.DataDrag() == nil {
+		t.Fatal("single-file smooth downward drag did not start")
+	}
+	tt.FinishDataDrag(transferResultNoReps())
+	h.waitFor("single virtual drag started", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(batches) == 1
+	})
+	if got := sortedStringKeys(h.a.Selected.PeekKeys()); !slices.Equal(got, []string{"/home/u/app.log"}) {
+		t.Fatalf("single downward drag polluted selection: %v", got)
+	}
+	mu.Lock()
+	names := batches[0].LocalNames()
+	mu.Unlock()
+	if !slices.Equal(names, []string{"app.log"}) {
+		t.Fatalf("dragged names = %v, want [app.log]", names)
 	}
 	tt.Release(mgo.Point{X: 400, Y: 400})
 	shellTestCheckDiagnostics(t, tt)
@@ -226,83 +306,254 @@ func TestShellDragOutFromNameText(t *testing.T) {
 	h.connect("h.example", "u", 22)
 
 	var mu sync.Mutex
-	var started []transfer.Data
-	startFallbackDataDrag = func(_ *app.BrowserWindow, data transfer.Data, options transfer.DragOptions) error {
+	var batches []*app.DragStreamBatch
+	startFallbackVirtualDrag = func(_ *app.BrowserWindow, batch *app.DragStreamBatch, done func(error)) {
 		mu.Lock()
-		started = append(started, data)
+		batches = append(batches, batch)
 		mu.Unlock()
-		if options.Done != nil {
-			options.Done(transfer.Result{Operation: transfer.Copy})
-		}
-		return nil
+		done(nil)
 	}
-
 	row, ok := tt.Find("app.log")
 	if !ok {
 		t.Fatalf("app.log row not found; texts=%q", tt.Texts())
 	}
-	// Press in the file name cell of the row, not on the other columns, and
-	// move past the drag threshold.
 	namePoint := mgo.Point{X: row.X + 60, Y: row.Center().Y}
 	tt.Press(namePoint, 0)
 	tt.MoveTo(mgo.Point{X: namePoint.X + 14, Y: namePoint.Y})
-	dd := tt.DataDrag()
-	if dd == nil {
+	if tt.DataDrag() == nil {
 		t.Fatalf("drag gesture did not start from the file name; texts=%q", tt.Texts())
 	}
-	tt.FinishDataDrag(transfer.Result{Err: errors.New("no representations")})
+	tt.FinishDataDrag(transferResultNoReps())
 	h.waitFor("native drag started after dragging the file name", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(started) == 1
+		return len(batches) == 1
 	})
 	mu.Lock()
-	data := started[0]
+	names := batches[0].LocalNames()
 	mu.Unlock()
-	paths, err := data.Files()
-	if err != nil || len(paths) != 1 || filepath.Base(paths[0]) != "app.log" {
-		t.Fatalf("staged drag files = %v, %v", paths, err)
-	}
-	if got := sortedStringKeys(h.a.Selected.PeekKeys()); !slices.Equal(got, []string{"/home/u/app.log"}) {
-		t.Errorf("selection after drag from name = %v", got)
+	if !slices.Equal(names, []string{"app.log"}) {
+		t.Fatalf("drag names = %v, want [app.log]", names)
 	}
 	tt.Release(mgo.Point{X: 400, Y: 400})
 	shellTestCheckDiagnostics(t, tt)
 }
 
-func TestShellDragOutWhenButtonReleasedBeforeReady(t *testing.T) {
+func TestShellDragOutMixedSelectionSkipsFolder(t *testing.T) {
 	withDragTestHooks(t)
-	leftMouseButtonDown = func() bool { return false }
+	leftMouseButtonDown = func() bool { return true }
+	fs := shellTestNewFS()
+	fs.addFile("/home/u/notes.txt", []byte("notes content"))
+	h := shellTestMount(t, fs, config.Default(), 1280, 800)
+	tt := h.tt
+	h.connect("h.example", "u", 22)
+
+	h.a.Selected.Replace("/home/u/docs", "/home/u/app.log", "/home/u/notes.txt")
+	tt.Frame()
+
+	var mu sync.Mutex
+	var batches []*app.DragStreamBatch
+	startFallbackVirtualDrag = func(_ *app.BrowserWindow, batch *app.DragStreamBatch, done func(error)) {
+		mu.Lock()
+		batches = append(batches, batch)
+		mu.Unlock()
+		done(nil)
+	}
+	dragFromIcon(t, tt, "app.log")
+	if tt.DataDrag() == nil {
+		t.Fatal("drag did not start from ordinary file in mixed selection")
+	}
+	tt.FinishDataDrag(transferResultNoReps())
+	h.waitFor("mixed selection drag started", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(batches) == 1
+	})
+	mu.Lock()
+	names := batches[0].LocalNames()
+	mu.Unlock()
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"app.log", "notes.txt"}) {
+		t.Fatalf("mixed selection dragged = %v, want [app.log notes.txt]", names)
+	}
+	if n := h.a.Notice.Peek(); n == nil || n.Kind != app.NoticeInfo || n.Title != "已忽略 1 个文件夹或非常规项" {
+		t.Fatalf("expected skipped-folder notice, got %#v", n)
+	}
+	tt.Release(mgo.Point{X: 400, Y: 400})
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellDragOutLargeGridMultiSelectPreservedAndClickCollapses(t *testing.T) {
+	withDragTestHooks(t)
+	leftMouseButtonDown = func() bool { return true }
+	fs := shellTestNewFS()
+	fs.addFile("/home/u/notes.txt", []byte("notes content"))
+	h := shellTestMount(t, fs, config.Default(), 1100, 720)
+	tt := h.tt
+	h.connect("h.example", "u", 22)
+
+	if err := tt.Click("大图标视图"); err != nil {
+		t.Fatalf("switch to grid: %v", err)
+	}
+	tt.Frame()
+	appCell := shellGridItem(t, tt, "app.log")
+	notesCell := shellGridItem(t, tt, "notes.txt")
+	tt.ClickAt(appCell.Bounds.Center())
+	tt.HoldModifiers(mgo.Ctrl)
+	tt.ClickAt(notesCell.Bounds.Center())
+	tt.HoldModifiers(0)
+	tt.Frame()
+	wantSel := []string{"/home/u/app.log", "/home/u/notes.txt"}
+	if got := sortedStringKeys(h.a.Selected.PeekKeys()); !slices.Equal(got, wantSel) {
+		t.Fatalf("grid multi-select before drag = %v, want %v", got, wantSel)
+	}
+
+	var mu sync.Mutex
+	var batches []*app.DragStreamBatch
+	startFallbackVirtualDrag = func(_ *app.BrowserWindow, batch *app.DragStreamBatch, done func(error)) {
+		mu.Lock()
+		batches = append(batches, batch)
+		mu.Unlock()
+		done(nil)
+	}
+	// Drag from card corner (whole card is draggable now!).
+	corner := mgo.Point{X: appCell.Bounds.X + 10, Y: appCell.Bounds.Y + 10}
+	dragSmoothly(tt, corner, 12, 6)
+	if tt.DataDrag() == nil {
+		t.Fatal("grid card drag did not start from card corner")
+	}
+	tt.FinishDataDrag(transferResultNoReps())
+	h.waitFor("grid multi-file drag started", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(batches) == 1
+	})
+	mu.Lock()
+	names := batches[0].LocalNames()
+	mu.Unlock()
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"app.log", "notes.txt"}) {
+		t.Fatalf("grid dragged names = %v, want [app.log notes.txt]", names)
+	}
+	if got := sortedStringKeys(h.a.Selected.PeekKeys()); !slices.Equal(got, wantSel) {
+		t.Fatalf("grid multi-selection wiped by drag: %v, want %v", got, wantSel)
+	}
+	tt.Release(mgo.Point{X: 500, Y: 500})
+	tt.Frame()
+
+	// Plain click (no drag) on one of the selected cards collapses to it.
+	tt.ClickAt(appCell.Bounds.Center())
+	tt.Frame()
+	if got := sortedStringKeys(h.a.Selected.PeekKeys()); !slices.Equal(got, []string{"/home/u/app.log"}) {
+		t.Fatalf("plain click on selected grid card did not collapse selection: %v", got)
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellCopyFilesCtrlCMenuStatusChipAndAddressGuard(t *testing.T) {
+	withDragTestHooks(t)
 	fs := shellTestNewFS()
 	h := shellTestMount(t, fs, config.Default(), 1280, 800)
 	tt := h.tt
 	h.connect("h.example", "u", 22)
 
-	started := false
-	startFallbackDataDrag = func(_ *app.BrowserWindow, _ transfer.Data, _ transfer.DragOptions) error {
-		started = true
+	var mu sync.Mutex
+	var clipPaths []string
+	writeClipboardFiles = func(paths ...string) error {
+		mu.Lock()
+		clipPaths = slices.Clone(paths)
+		mu.Unlock()
 		return nil
 	}
-	dragFromIcon(t, tt, "app.log")
-	if tt.DataDrag() == nil {
-		t.Fatal("drag gesture did not start")
+
+	// Select app.log and press Ctrl+C while table has focus.
+	if err := tt.Click("app.log"); err != nil {
+		t.Fatalf("click app.log: %v", err)
 	}
-	tt.FinishDataDrag(transfer.Result{Err: errors.New("no representations")})
-	tt.Release(mgo.Point{X: 400, Y: 400})
-	h.waitFor("ready notice shown", func() bool {
-		n := h.a.Notice.Peek()
-		return n != nil && n.Title == "文件已准备好"
+	tt.Frame()
+	tt.Key(mgo.Ctrl, mgo.KeyC)
+	h.waitFor("Ctrl+C staged and wrote clipboard", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(clipPaths) == 1 && h.a.DragCopy.Peek() != nil && h.a.DragCopy.Peek().Ready
 	})
-	if started {
-		t.Error("native drag started after the mouse button was released")
+	mu.Lock()
+	staged := clipPaths[0]
+	mu.Unlock()
+	if filepath.Base(staged) != "app.log" || !h.a.IsStagedDragPath(staged) {
+		t.Fatalf("clipboard path = %q", staged)
 	}
-	if n := h.a.Notice.Peek(); n.Kind != app.NoticeInfo {
-		t.Errorf("ready notice kind = %v", n.Kind)
+	tt.Frame()
+	if !tt.HasText("已复制 app.log（可拖出）") {
+		t.Fatalf("status bar ready chip missing; texts=%q", tt.Texts())
+	}
+
+	// Dragging the ready chip emits CF_HDROP and marks appFileDragActive.
+	chip, ok := tt.Find("已复制 app.log（可拖出）")
+	if !ok {
+		t.Fatal("ready chip bounds not found")
+	}
+	tt.Press(chip.Center(), 0)
+	tt.MoveTo(mgo.Point{X: chip.Center().X + 12, Y: chip.Center().Y})
+	dd := tt.DataDrag()
+	if dd == nil {
+		t.Fatal("ready chip drag did not start")
+	}
+	if !appFileDragActive(h.a) {
+		t.Error("ready chip drag did not set appFileDragActive")
+	}
+	paths, err := dd.Data.Files()
+	if err != nil || len(paths) != 1 || paths[0] != staged {
+		t.Fatalf("ready chip drag files = %v, %v", paths, err)
+	}
+	tt.FinishDataDrag(transferResultOK())
+	tt.Release(chip.Center())
+	if appFileDragActive(h.a) {
+		t.Error("appFileDragActive leaked after ready chip drag finished")
+	}
+
+	// Dismiss chip.
+	if err := tt.Click("关闭复制卡片"); err != nil {
+		t.Fatalf("close copy chip: %v", err)
+	}
+	tt.Frame()
+	if h.a.DragCopy.Peek() != nil {
+		t.Fatal("ready chip not dismissed")
+	}
+
+	// Context menu offers "复制文件".
+	row, ok := tt.Find("app.log")
+	if !ok {
+		t.Fatal("app.log row not found")
+	}
+	tt.RightClickAt(row.Center())
+	tt.Frame()
+	if !slices.Contains(tt.Menu(), "复制文件") {
+		t.Fatalf("context menu missing 复制文件: %v", tt.Menu())
+	}
+	tt.CloseMenu()
+	tt.Frame()
+
+	// Ctrl+C while editing the address bar must NOT trigger file copy.
+	mu.Lock()
+	clipPaths = nil
+	mu.Unlock()
+	tt.Key(mgo.Ctrl, mgo.KeyL)
+	tt.Frame()
+	tt.Key(mgo.Ctrl, mgo.KeyC)
+	tt.Frame()
+	time.Sleep(20 * time.Millisecond)
+	tt.Frame()
+	mu.Lock()
+	gotAfterAddr := len(clipPaths)
+	mu.Unlock()
+	if gotAfterAddr != 0 || h.a.DragCopy.Peek() != nil {
+		t.Fatalf("Ctrl+C in address bar triggered file copy: clip=%d dragCopy=%#v", gotAfterAddr, h.a.DragCopy.Peek())
 	}
 	shellTestCheckDiagnostics(t, tt)
 }
 
-func TestShellDragOutStagingFailureShowsNotice(t *testing.T) {
+func TestShellDragOutVirtualFailureShowsNotice(t *testing.T) {
 	withDragTestHooks(t)
 	leftMouseButtonDown = func() bool { return true }
 	fs := shellTestNewFS()
@@ -310,31 +561,18 @@ func TestShellDragOutStagingFailureShowsNotice(t *testing.T) {
 	tt := h.tt
 	h.connect("h.example", "u", 22)
 
-	// Remove the remote content after listing: staging open fails.
-	fs.mu.Lock()
-	delete(fs.files, "/home/u/app.log")
-	fs.mu.Unlock()
-
-	started := false
-	startFallbackDataDrag = func(_ *app.BrowserWindow, _ transfer.Data, _ transfer.DragOptions) error {
-		started = true
-		return nil
+	startFallbackVirtualDrag = func(_ *app.BrowserWindow, _ *app.DragStreamBatch, done func(error)) {
+		done(errors.New("ole boom"))
 	}
 	dragFromIcon(t, tt, "app.log")
 	if tt.DataDrag() == nil {
 		t.Fatal("drag gesture did not start")
 	}
-	tt.FinishDataDrag(transfer.Result{Err: errors.New("no representations")})
+	tt.FinishDataDrag(transferResultNoReps())
 	tt.Release(mgo.Point{X: 400, Y: 400})
-	h.waitFor("drag staging failure notice", func() bool {
+	h.waitFor("virtual drag failure notice", func() bool {
 		n := h.a.Notice.Peek()
-		return n != nil && n.Title == "无法拖出文件"
+		return n != nil && n.Title == "无法拖出文件" && n.Kind == app.NoticeWarning
 	})
-	if started {
-		t.Error("native drag must not start when staging failed")
-	}
-	if n := h.a.Notice.Peek(); n.Kind != app.NoticeWarning {
-		t.Errorf("failure notice kind = %v", n.Kind)
-	}
 	shellTestCheckDiagnostics(t, tt)
 }

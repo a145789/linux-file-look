@@ -136,6 +136,11 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 			Disabled(!canDownload).
 			OnClick(func() { startDownloadDialogForTab(a, tab) })
 
+		copyEntries, _ := copyCandidates(tab, target)
+		m.Item("复制文件").
+			Disabled(!connected || nav != app.NavReady || len(copyEntries) == 0).
+			OnClick(func() { copySelectedFiles(a, tab, target) })
+
 		m.Item("复制远程路径").
 			Disabled(!connected || len(keys) == 0).
 			OnClick(func() { copySelectedPaths(a, tab) })

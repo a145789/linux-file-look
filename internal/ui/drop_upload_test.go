@@ -438,30 +438,30 @@ func TestShellDropIgnoresOwnStagedDragCopies(t *testing.T) {
 	h.connect("h.example", "u", 22)
 
 	var staged []string
-	startFallbackDataDrag = func(_ *app.BrowserWindow, data transfer.Data, options transfer.DragOptions) error {
-		paths, err := data.Files()
-		if err != nil || len(paths) == 0 {
-			return errors.New("no files")
+	var copyDone int
+	var entry remote.Entry
+	for _, e := range h.a.Entries.Peek() {
+		if e.Name == "app.log" {
+			entry = e
+			break
 		}
-		staged = append(staged, paths...)
-		if options.Done != nil {
-			options.Done(transfer.Result{Operation: transfer.Copy})
+	}
+	if entry.Path == "" {
+		t.Fatal("app.log entry missing")
+	}
+	if err := h.a.StartCopyFiles([]remote.Entry{entry}, func(files []app.DragOutFile, err error) {
+		if err != nil {
+			t.Errorf("StartCopyFiles: %v", err)
 		}
-		return nil
+		staged = dragOutPaths(files)
+		copyDone++
+	}); err != nil {
+		t.Fatalf("StartCopyFiles: %v", err)
 	}
-	row, ok := tt.Find("app.log")
-	if !ok {
-		t.Fatalf("app.log row not found; texts=%q", tt.Texts())
+	h.waitFor("staged copy ready", func() bool { return copyDone == 1 })
+	if len(staged) != 1 {
+		t.Fatalf("expected 1 staged path, got %v", staged)
 	}
-	icon := mgo.Point{X: row.X + 20, Y: row.Center().Y}
-	tt.Press(icon, 0)
-	tt.MoveTo(mgo.Point{X: icon.X + 12, Y: icon.Y})
-	if tt.DataDrag() == nil {
-		t.Fatalf("drag did not start from the icon; texts=%q", tt.Texts())
-	}
-	tt.FinishDataDrag(transfer.Result{Err: errors.New("empty immediate drag")})
-	h.waitFor("staged drag started", func() bool { return len(staged) == 1 })
-	tt.Release(mgo.Point{X: icon.X + 12, Y: icon.Y})
 
 	// Dropping the app's own staged copy back onto its window is ignored.
 	data, err := transfer.FileData(staged...)
