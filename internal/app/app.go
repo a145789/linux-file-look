@@ -381,6 +381,7 @@ type App struct {
 	Banner            *ui.Signal[*Banner]
 	Notice            *ui.Signal[*Notice]
 	ThumbnailState    *ui.Signal[ThumbnailStatus]
+	ThumbnailQuality  *ui.Signal[string]
 	ThumbnailRevision *ui.Signal[uint64]
 	UpdateState       *ui.Signal[UpdateStatus]
 	PendingHostKey    *ui.Signal[*HostKeyRequest]
@@ -463,6 +464,7 @@ func New(opts Options) (*App, error) {
 		Banner:              ui.NewSignal[*Banner](nil),
 		Notice:              ui.NewSignal[*Notice](nil),
 		ThumbnailState:      ui.NewSignal(ThumbnailStatus{}),
+		ThumbnailQuality:    ui.NewSignal(config.ThumbnailQualityMedium),
 		ThumbnailRevision:   ui.NewSignal(uint64(0)),
 		UpdateState:         ui.NewSignal(UpdateStatus{}),
 		PendingHostKey:      ui.NewSignal[*HostKeyRequest](nil),
@@ -478,11 +480,17 @@ func New(opts Options) (*App, error) {
 	a.dragStage = newDragStager()
 	a.shells = make(map[string]*ShellSession)
 	thumbSettings, thumbErr := thumbnailSettingsFromConfig(cfg.Thumbnail, opts.ThumbnailSettings)
+	thumbQuality := config.ThumbnailQualityMedium
+	if cfg.Thumbnail != nil {
+		thumbQuality = config.NormalizeThumbnailQuality(cfg.Thumbnail.Quality)
+	}
 	if thumbErr != nil {
 		thumbSettings = thumbhelper.DefaultSettings()
+		thumbQuality = config.ThumbnailQualityMedium
 		a.logf("thumbnail settings invalid, using defaults: %v", thumbErr)
 	}
 	a.thumbSettings = thumbSettings
+	a.ThumbnailQuality.Set(thumbQuality)
 	a.initThumbnails()
 	// Before the first connection, show the last used saved profile's pins so
 	// they are discoverable (the sidebar keeps them disabled until connected).

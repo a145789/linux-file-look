@@ -84,17 +84,51 @@ func EffectiveUpdateConfig(u *UpdateConfig) (autoCheck, silentUpdate, prerelease
 	return autoCheck, silentUpdate, u.Prereleases
 }
 
+const (
+	// ThumbnailQualityLow uses smaller, faster thumbnails (128 px max side).
+	ThumbnailQualityLow = "low"
+	// ThumbnailQualityMedium is the default balanced quality (256 px max side).
+	ThumbnailQualityMedium = "medium"
+	// ThumbnailQualityHigh uses crisper thumbnails (384 px max side).
+	ThumbnailQualityHigh = "high"
+)
+
 // ThumbnailConfig is the optional non-sensitive automatic thumbnail budget.
 // Zero fields mean "use the built-in default". Invalid values are rejected by
 // the app layer and replaced with defaults with a logged warning.
 type ThumbnailConfig struct {
-	MaxSide         int   `json:"max_side,omitempty"`
-	SourceMaxBytes  int64 `json:"source_max_bytes,omitempty"`
-	SourceMaxPixels int64 `json:"source_max_pixels,omitempty"`
-	TimeoutMS       int   `json:"timeout_ms,omitempty"`
-	CacheMaxBytes   int64 `json:"cache_max_bytes,omitempty"`
-	CacheTTLHours   int   `json:"cache_ttl_hours,omitempty"`
-	JPEGQuality     int   `json:"jpeg_quality,omitempty"`
+	Quality         string `json:"quality,omitempty"`
+	MaxSide         int    `json:"max_side,omitempty"`
+	SourceMaxBytes  int64  `json:"source_max_bytes,omitempty"`
+	SourceMaxPixels int64  `json:"source_max_pixels,omitempty"`
+	TimeoutMS       int    `json:"timeout_ms,omitempty"`
+	CacheMaxBytes   int64  `json:"cache_max_bytes,omitempty"`
+	CacheTTLHours   int    `json:"cache_ttl_hours,omitempty"`
+	JPEGQuality     int    `json:"jpeg_quality,omitempty"`
+}
+
+// ValidThumbnailQuality reports whether q is empty or one of the supported
+// thumbnail quality preset names.
+func ValidThumbnailQuality(q string) bool {
+	switch q {
+	case "", ThumbnailQualityLow, ThumbnailQualityMedium, ThumbnailQualityHigh:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeThumbnailQuality returns the canonical thumbnail quality preset,
+// falling back to ThumbnailQualityMedium for empty or unknown values.
+func NormalizeThumbnailQuality(q string) string {
+	switch q {
+	case ThumbnailQualityLow:
+		return ThumbnailQualityLow
+	case ThumbnailQualityHigh:
+		return ThumbnailQualityHigh
+	default:
+		return ThumbnailQualityMedium
+	}
 }
 
 // Connection 是一个已保存的 SSH/SFTP 连接资料（不含任何秘密）。

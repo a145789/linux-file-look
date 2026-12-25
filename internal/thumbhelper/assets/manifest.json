@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "version": "1.0.0",
-  "build_id": "lfl-thumb-1.0.0-r6",
+  "build_id": "lfl-thumb-1.0.0-r7",
   "protocol": 1,
   "capabilities": [
     "jpeg",
@@ -17,13 +17,13 @@
   "targets": {
     "amd64": {
       "file": "lfl-thumb-helper-linux-amd64",
-      "sha256": "0bf338651c341eb001d46a3b9c974d6d4fbd8a103163123ee8a7b8c41b6e5e46",
-      "size": 1187040
+      "sha256": "130233892d68fdb412f847c8f50897e7df12c704e35f4bc065b406bfdcd17c44",
+      "size": 1187072
     },
     "arm64": {
       "file": "lfl-thumb-helper-linux-arm64",
-      "sha256": "3b7e79c53f247d7dfa3158c6423c4a59457ebbaa303341d814e7a70349a122cf",
-      "size": 1055392
+      "sha256": "c178bedfa7c0d581752335aa2741b3c613e657049d75f5e1d2763d18985a2ef6",
+      "size": 1055424
     }
   }
 }

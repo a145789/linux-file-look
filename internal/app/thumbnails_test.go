@@ -788,6 +788,94 @@ func TestThumbnailSettingsFromConfig(t *testing.T) {
 	if _, err := thumbnailSettingsFromConfig(&config.ThumbnailConfig{MaxSide: 512}, thumbhelper.Settings{}); err == nil {
 		t.Fatal("accepted invalid max_side override")
 	}
+	if _, err := thumbnailSettingsFromConfig(&config.ThumbnailConfig{Quality: "ultra"}, thumbhelper.Settings{}); err == nil {
+		t.Fatal("accepted invalid quality preset")
+	}
+	low, err := thumbnailSettingsFromConfig(&config.ThumbnailConfig{Quality: config.ThumbnailQualityLow}, thumbhelper.Settings{})
+	if err != nil || low.MaxSide != 128 || low.JPEGQuality != 82 {
+		t.Fatalf("low preset = %+v err=%v", low, err)
+	}
+	med, err := thumbnailSettingsFromConfig(&config.ThumbnailConfig{Quality: config.ThumbnailQualityMedium}, thumbhelper.Settings{})
+	if err != nil || med.MaxSide != 256 || med.JPEGQuality != 86 {
+		t.Fatalf("medium preset = %+v err=%v", med, err)
+	}
+	high, err := thumbnailSettingsFromConfig(&config.ThumbnailConfig{Quality: config.ThumbnailQualityHigh}, thumbhelper.Settings{})
+	if err != nil || high.MaxSide != 384 || high.JPEGQuality != 92 {
+		t.Fatalf("high preset = %+v err=%v", high, err)
+	}
+	// Explicit non-zero fields override the named preset.
+	custom, err := thumbnailSettingsFromConfig(&config.ThumbnailConfig{Quality: config.ThumbnailQualityHigh, MaxSide: 200, JPEGQuality: 70}, thumbhelper.Settings{})
+	if err != nil || custom.MaxSide != 200 || custom.JPEGQuality != 70 {
+		t.Fatalf("preset override = %+v err=%v", custom, err)
+	}
+}
+
+func TestSetThumbnailQualityPersistsAndRestartsActiveHelper(t *testing.T) {
+	p := newFakeThumbProvider("build-1")
+	p.sessionFn = func(ctx context.Context, req thumbhelper.Request) (thumbhelper.Result, error) {
+		return testThumbResult(t), nil
+	}
+	e, _ := newThumbTestEnvWithSettings(t, p, "", thumbhelper.Settings{})
+	if got := e.app.ThumbnailQuality.Peek(); got != config.ThumbnailQualityMedium {
+		t.Fatalf("default quality = %q, want medium", got)
+	}
+	if e.app.thumbSettings.MaxSide != 256 || e.app.thumbSettings.JPEGQuality != 86 {
+		t.Fatalf("default settings = %+v, want 256/86", e.app.thumbSettings)
+	}
+	if err := e.app.SetThumbnailQuality("ultra"); err == nil {
+		t.Fatal("accepted invalid quality")
+	}
+	// Changing quality while disabled persists and does not start the helper.
+	if err := e.app.SetThumbnailQuality(config.ThumbnailQualityLow); err != nil {
+		t.Fatalf("SetThumbnailQuality(low): %v", err)
+	}
+	if p.startCount() != 0 {
+		t.Fatalf("changing quality while disabled started helper %d times", p.startCount())
+	}
+	if saved := e.savedConfig(); saved.Thumbnail == nil || saved.Thumbnail.Quality != config.ThumbnailQualityLow {
+		t.Fatalf("saved thumbnail config = %+v, want quality=low", saved.Thumbnail)
+	}
+
+	e.connectOK()
+	if err := e.app.EnableThumbnails(); err != nil {
+		t.Fatalf("EnableThumbnails: %v", err)
+	}
+	waitThumbActive(e)
+	if p.startCount() != 1 {
+		t.Fatalf("starts = %d, want 1", p.startCount())
+	}
+	p.mu.Lock()
+	firstCfg := p.configs[0].Settings
+	p.mu.Unlock()
+	if firstCfg.MaxSide != 128 || firstCfg.JPEGQuality != 82 {
+		t.Fatalf("first helper settings = %+v, want 128/82", firstCfg)
+	}
+
+	// Pre-populate client cache and switch to high while active; helper restarts
+	// with 384/92 and the client LRU is cleared.
+	bmp, w, h, err := decodeThumbnail(testThumbResult(t))
+	if err != nil {
+		t.Fatalf("decodeThumbnail: %v", err)
+	}
+	e.app.storeThumbnail(thumbCacheKey{path: "/home/tester/a.png", size: 100, mtimeSeconds: 1}, bmp, w, h)
+	if err := e.app.SetThumbnailQuality(config.ThumbnailQualityHigh); err != nil {
+		t.Fatalf("SetThumbnailQuality(high): %v", err)
+	}
+	e.pumpUntil("helper restarted on quality change", func() bool {
+		return p.startCount() == 2 && e.app.ThumbnailState.Peek().Active
+	})
+	if len(e.app.thumbCache) != 0 {
+		t.Fatalf("client LRU was not cleared on quality change: %d entries", len(e.app.thumbCache))
+	}
+	p.mu.Lock()
+	secondCfg := p.configs[1].Settings
+	p.mu.Unlock()
+	if secondCfg.MaxSide != 384 || secondCfg.JPEGQuality != 92 {
+		t.Fatalf("restarted helper settings = %+v, want 384/92", secondCfg)
+	}
+	if saved := e.savedConfig(); saved.Thumbnail == nil || saved.Thumbnail.Quality != config.ThumbnailQualityHigh {
+		t.Fatalf("saved thumbnail config = %+v, want quality=high", saved.Thumbnail)
+	}
 }
 
 func TestThumbnailSignalIsolationAndCleanup(t *testing.T) {

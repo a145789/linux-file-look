@@ -180,3 +180,68 @@ func TestSettingsShowsHelperUnavailableStatusAndRetry(t *testing.T) {
 	}
 	shellTestCheckDiagnostics(t, tt)
 }
+
+func TestSettingsThumbnailQualitySelectorPersistsAndRestarts(t *testing.T) {
+	fs := shellTestNewFS()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	fs.setDir("/home/u", append(fs.dirs["/home/u"], uiFileEntry("/home/u/photo.png", 100, now))...)
+	p := newUIThumbProvider(func(ctx context.Context, req thumbhelper.Request) (thumbhelper.Result, error) {
+		return thumbhelper.Result{Status: thumbhelper.StatusOK, Format: thumbhelper.FormatPNG, Width: 8, Height: 6, Data: uiThumbPNG(t)}, nil
+	})
+	h := uiThumbMount(t, fs, p, 1000, 900)
+	tt := h.tt
+	h.connect("sftp.example.test", "alice", 22)
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("open settings: %v", err)
+	}
+	if !tt.HasExactText("缩略图画质") {
+		t.Fatalf("thumbnail quality row missing; texts=%q", tt.Texts())
+	}
+	if !tt.Checked("中") || tt.Checked("低") || tt.Checked("高") {
+		t.Fatalf("expected default quality 中 to be checked; texts=%q", tt.Texts())
+	}
+	if !tt.HasText("最大边 256 px") {
+		t.Fatalf("medium quality hint missing; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("高"); err != nil {
+		t.Fatalf("click 高: %v", err)
+	}
+	tt.Frame()
+	if !tt.Checked("高") || !tt.HasText("最大边 384 px") {
+		t.Fatalf("high quality state missing; texts=%q", tt.Texts())
+	}
+	if saved := h.savedConfig(); saved.Thumbnail == nil || saved.Thumbnail.Quality != config.ThumbnailQualityHigh {
+		t.Fatalf("saved quality = %+v, want high", saved.Thumbnail)
+	}
+	if p.startCount() != 0 {
+		t.Fatalf("changing quality while disabled started helper %d times", p.startCount())
+	}
+	// Enable helper and switch to 低; helper should restart.
+	if err := tt.Click("启用缩略图 helper"); err != nil {
+		t.Fatalf("toggle helper on: %v", err)
+	}
+	if err := tt.Click("同意并启用"); err != nil {
+		t.Fatalf("agree: %v", err)
+	}
+	h.waitFor("helper active", func() bool { return h.a.ThumbnailState.Peek().Active })
+	if p.startCount() != 1 {
+		t.Fatalf("starts = %d, want 1", p.startCount())
+	}
+	if err := tt.Click("低"); err != nil {
+		t.Fatalf("click 低: %v", err)
+	}
+	h.waitFor("helper restarted after switching quality", func() bool {
+		return p.startCount() == 2 && h.a.ThumbnailState.Peek().Active
+	})
+	tt.Frame()
+	if !tt.Checked("低") || !tt.HasText("最大边 128 px") {
+		t.Fatalf("low quality state missing; texts=%q", tt.Texts())
+	}
+	if saved := h.savedConfig(); saved.Thumbnail == nil || saved.Thumbnail.Quality != config.ThumbnailQualityLow {
+		t.Fatalf("saved quality = %+v, want low", saved.Thumbnail)
+	}
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("close settings: %v", err)
+	}
+	shellTestCheckDiagnostics(t, tt)
+}

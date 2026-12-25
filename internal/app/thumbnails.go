@@ -111,6 +111,14 @@ func thumbnailSettingsFromConfig(cfg *config.ThumbnailConfig, override thumbhelp
 	}
 	s := thumbhelper.DefaultSettings()
 	if cfg != nil {
+		if cfg.Quality != "" {
+			maxSide, jpegQuality, ok := thumbhelper.QualityPreset(cfg.Quality)
+			if !ok {
+				return thumbhelper.Settings{}, fmt.Errorf("invalid thumbnail quality %q", cfg.Quality)
+			}
+			s.MaxSide = maxSide
+			s.JPEGQuality = jpegQuality
+		}
 		if cfg.MaxSide != 0 {
 			s.MaxSide = cfg.MaxSide
 		}
@@ -470,7 +478,7 @@ func decodeThumbnailWith(
 	if format != wantFormat {
 		return nil, 0, 0, errors.New("thumbnail encoding does not match reported format")
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 256 || cfg.Height > 256 || cfg.Width*cfg.Height > 256*256 {
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > thumbhelper.MaxMaxSide || cfg.Height > thumbhelper.MaxMaxSide || cfg.Width*cfg.Height > thumbhelper.MaxMaxSide*thumbhelper.MaxMaxSide {
 		return nil, 0, 0, errors.New("thumbnail dimensions outside small-image bound")
 	}
 	img, decodedFormat, err := decode(bytes.NewReader(res.Data))
@@ -484,8 +492,8 @@ func decodeThumbnailWith(
 		return nil, 0, 0, fmt.Errorf("decoded thumbnail format %q does not match reported format", decodedFormat)
 	}
 	bounds := img.Bounds()
-	if bounds.Dx() <= 0 || bounds.Dy() <= 0 || bounds.Dx() > 256 || bounds.Dy() > 256 ||
-		bounds.Dx()*bounds.Dy() > 256*256 || bounds.Dx() != cfg.Width || bounds.Dy() != cfg.Height {
+	if bounds.Dx() <= 0 || bounds.Dy() <= 0 || bounds.Dx() > thumbhelper.MaxMaxSide || bounds.Dy() > thumbhelper.MaxMaxSide ||
+		bounds.Dx()*bounds.Dy() > thumbhelper.MaxMaxSide*thumbhelper.MaxMaxSide || bounds.Dx() != cfg.Width || bounds.Dy() != cfg.Height {
 		return nil, 0, 0, errors.New("decoded thumbnail bounds outside small-image bound")
 	}
 	return ui.NewBitmap(img), cfg.Width, cfg.Height, nil
@@ -587,7 +595,8 @@ func (a *App) markThumbFailed(key thumbCacheKey) {
 }
 
 func (a *App) evictThumbnailCache() {
-	for len(a.thumbCache) > thumbhelper.DefaultClientCacheItems || a.thumbCacheBytes > thumbhelper.DefaultClientCacheBytes {
+	maxBytes := thumbhelper.ClientCacheBytesForMaxSide(a.thumbSettings.MaxSide)
+	for len(a.thumbCache) > thumbhelper.DefaultClientCacheItems || a.thumbCacheBytes > maxBytes {
 		var oldestKey thumbCacheKey
 		var oldest *thumbCached
 		for k, c := range a.thumbCache {
@@ -944,6 +953,47 @@ func (a *App) EnableThumbnails() error {
 	})
 	if !a.thumbActive && !a.thumbStarting {
 		a.startThumbnailHelper(a.gen)
+	}
+	return nil
+}
+
+// SetThumbnailQuality selects one of the low, medium or high thumbnail
+// presets, persists it to config.json, and restarts the helper session if one
+// is currently active so the new dimensions and JPEG quality take effect.
+func (a *App) SetThumbnailQuality(quality string) error {
+	if a == nil || a.closed {
+		return nil
+	}
+	if quality != config.ThumbnailQualityLow && quality != config.ThumbnailQualityMedium && quality != config.ThumbnailQualityHigh {
+		return fmt.Errorf("不支持的缩略图画质：%q", quality)
+	}
+	if a.ThumbnailQuality != nil && a.ThumbnailQuality.Peek() == quality &&
+		a.cfg.Thumbnail != nil && a.cfg.Thumbnail.Quality == quality &&
+		a.cfg.Thumbnail.MaxSide == 0 && a.cfg.Thumbnail.JPEGQuality == 0 {
+		return nil
+	}
+	var thumbCfg config.ThumbnailConfig
+	if a.cfg.Thumbnail != nil {
+		thumbCfg = *a.cfg.Thumbnail
+	}
+	thumbCfg.Quality = quality
+	thumbCfg.MaxSide = 0
+	thumbCfg.JPEGQuality = 0
+	settings, err := thumbnailSettingsFromConfig(&thumbCfg, thumbhelper.Settings{})
+	if err != nil {
+		return err
+	}
+	a.cfg.Thumbnail = &thumbCfg
+	a.thumbSettings = settings
+	if a.ThumbnailQuality != nil {
+		a.ThumbnailQuality.Set(quality)
+	}
+	a.savePreference("thumbnail_quality")
+	if (a.thumbActive || a.thumbStarting) && a.Phase.Peek() == PhaseConnected && a.activeProfile != nil {
+		a.stopThumbnailRuntime(false, true)
+		a.startThumbnailHelper(a.gen)
+	} else {
+		a.clearThumbnailClientCache()
 	}
 	return nil
 }

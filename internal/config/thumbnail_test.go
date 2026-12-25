@@ -18,6 +18,7 @@ func TestThumbnailConfigDefaultsAndRoundTrip(t *testing.T) {
 	}
 	cfg := Default()
 	cfg.Thumbnail = &ThumbnailConfig{
+		Quality: ThumbnailQualityHigh,
 		MaxSide: 112, SourceMaxBytes: 16 << 20, SourceMaxPixels: 20_000_000,
 		TimeoutMS: 1800, CacheMaxBytes: 128 << 20, CacheTTLHours: 72, JPEGQuality: 78,
 	}
@@ -72,5 +73,16 @@ func TestNormalizeCopiesThumbnailConfig(t *testing.T) {
 	n.Thumbnail.MaxSide = 96
 	if orig.MaxSide != 128 {
 		t.Fatalf("caller Thumbnail mutated: %+v", orig)
+	}
+	if !ValidThumbnailQuality("") || !ValidThumbnailQuality(ThumbnailQualityLow) ||
+		!ValidThumbnailQuality(ThumbnailQualityMedium) || !ValidThumbnailQuality(ThumbnailQualityHigh) ||
+		ValidThumbnailQuality("ultra") {
+		t.Fatal("ValidThumbnailQuality returned unexpected result")
+	}
+	if NormalizeThumbnailQuality("") != ThumbnailQualityMedium ||
+		NormalizeThumbnailQuality("unknown") != ThumbnailQualityMedium ||
+		NormalizeThumbnailQuality(ThumbnailQualityLow) != ThumbnailQualityLow ||
+		NormalizeThumbnailQuality(ThumbnailQualityHigh) != ThumbnailQualityHigh {
+		t.Fatal("NormalizeThumbnailQuality returned unexpected result")
 	}
 }

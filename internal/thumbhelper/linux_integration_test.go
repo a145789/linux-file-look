@@ -107,15 +107,15 @@ func TestEmbeddedHelperLinux(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 	// The source PNG is fully opaque (alpha 255 everywhere), so the helper
-	// intentionally encodes the thumbnail as JPEG.
-	if first.Status != StatusOK || first.Format != FormatJPEG || first.Width != 128 || first.Height != 96 {
+	// intentionally encodes the thumbnail as JPEG. Default preset is medium (256).
+	if first.Status != StatusOK || first.Format != FormatJPEG || first.Width != 256 || first.Height != 192 {
 		t.Fatalf("first result = %+v", first)
 	}
 	if len(first.Data) == 0 || len(first.Data) > MaxThumbnailBytes {
 		t.Fatalf("encoded thumbnail length = %d", len(first.Data))
 	}
-	if cfg, err := jpeg.DecodeConfig(bytes.NewReader(first.Data)); err != nil || cfg.Width != 128 || cfg.Height != 96 {
-		t.Fatalf("opaque PNG thumbnail is not a 128x96 JPEG: cfg=%+v err=%v", cfg, err)
+	if cfg, err := jpeg.DecodeConfig(bytes.NewReader(first.Data)); err != nil || cfg.Width != 256 || cfg.Height != 192 {
+		t.Fatalf("opaque PNG thumbnail is not a 256x192 JPEG: cfg=%+v err=%v", cfg, err)
 	}
 	if first.CacheHit {
 		t.Fatal("first request unexpectedly reported cache hit")

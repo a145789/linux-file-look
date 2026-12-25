@@ -70,7 +70,7 @@ UTF-8 in v1. Request ids are non-zero and unique among active requests.
 | `source_max_bytes` | u64 | automatic thumbnail source byte limit |
 | `source_max_pixels` | u64 | automatic thumbnail source pixel limit |
 | `request_timeout_ms` | u32 | per-image processing budget |
-| `max_side` | u16 | maximum output bounding box the client will request, 96–128 |
+| `max_side` | u16 | maximum output bounding box the client will request, 96–384 |
 | `jpeg_quality` | u8 | 1–100 |
 | `flags` | u8 | must be `0` |
 | `reserved` | u8 | must be `0` |
@@ -122,7 +122,7 @@ payload bytes as frames arrive.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `max_side` | u16 | requested bounding box (96–128 and no larger than `Hello.max_side`; otherwise `invalid_request`) |
+| `max_side` | u16 | requested bounding box (96–384 and no larger than `Hello.max_side`; otherwise `invalid_request`) |
 | `flags` | u16 | zero |
 | `source_size` | u64 | size observed in the directory listing |
 | `source_mtime_secs` | i64 | listing mtime in Unix seconds (floor) |
@@ -169,7 +169,7 @@ zero lengths/offset and no data. For success it sends frames with sequence
 numbers `0,1,2,…`; each carries the same `status`, format, dimensions, total
 length and digest, and consecutive non-overlapping data. The cache-hit flag is
 read from the first chunk. `total_len` is at
-most 131072 bytes. Frames with `offset == 0` start a new result; the client
+most 524288 bytes (512 KiB). Frames with `offset == 0` start a new result; the client
 rejects non-contiguous or oversized results as a fatal protocol error. The
 helper may interleave chunks of up to two active requests.
 
@@ -230,7 +230,7 @@ errors exit `2` without touching the installed file.
 ## Image output and cache contract
 
 - First release has only the `list` profile: bounding box `max_side` (default
-  128), aspect ratio preserved without cropping or stretching, at least one
+  256, presets: low=128, medium=256, high=384), aspect ratio preserved without cropping or stretching, at least one
   pixel on each side. JPEG and PNG decoding, GIF first frame, WebP and BMP are
   supported. EXIF orientation is read only from JPEG APP1 segments; other
   formats (including WebP EXIF/XMP chunks) have no orientation contract in v1
@@ -238,7 +238,7 @@ errors exit `2` without touching the installed file.
   resizing the owned pixel buffer to the small thumbnail box, not to the full
   source image.
 - Transparent sources are encoded as RGBA PNG so alpha is preserved; opaque
-  sources are encoded as JPEG. Encoded output must not exceed 131072 bytes.
+  sources are encoded as JPEG. Encoded output must not exceed 524288 bytes (512 KiB).
 - Source size and declared pixel count are checked before full decode against
   the limits in `Hello` (defaults: 32 MiB, 32,000,000 pixels, 2 s processing
   budget). Decoders receive strict `Limits` derived from `source_max_pixels`

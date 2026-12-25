@@ -19,16 +19,48 @@ import (
 var embeddedAssets embed.FS
 
 const (
-	DefaultMaxSide          = 128
+	QualityLow    = "low"
+	QualityMedium = "medium"
+	QualityHigh   = "high"
+
+	DefaultMaxSide          = 256
 	DefaultSourceMaxBytes   = int64(32 << 20)
 	DefaultSourceMaxPixels  = int64(32_000_000)
 	DefaultTimeout          = 2 * time.Second
 	DefaultCacheMaxBytes    = int64(256 << 20)
 	DefaultCacheTTL         = 30 * 24 * time.Hour
-	DefaultJPEGQuality      = 82
-	DefaultClientCacheBytes = int64(8 << 20)
+	DefaultJPEGQuality      = 86
+	DefaultClientCacheBytes = int64(16 << 20)
 	DefaultClientCacheItems = 192
 )
+
+// QualityPreset maps a user-facing quality tier to its bounding box and JPEG
+// quality. Empty string resolves to the default medium preset.
+func QualityPreset(quality string) (maxSide, jpegQuality int, ok bool) {
+	switch quality {
+	case QualityLow:
+		return 128, 82, true
+	case "", QualityMedium:
+		return 256, 86, true
+	case QualityHigh:
+		return 384, 92, true
+	default:
+		return 0, 0, false
+	}
+}
+
+// ClientCacheBytesForMaxSide returns the bounded in-memory client LRU budget
+// scaled for the active thumbnail bounding box.
+func ClientCacheBytesForMaxSide(maxSide int) int64 {
+	switch {
+	case maxSide <= 128:
+		return 8 << 20
+	case maxSide <= 256:
+		return 16 << 20
+	default:
+		return 32 << 20
+	}
+}
 
 // Settings bounds the automatic thumbnail pipeline. Defaults are stricter
 // than manual preview; values can be overridden in config.json.
@@ -79,8 +111,8 @@ func (s Settings) Normalize() (Settings, error) {
 	if s.JPEGQuality == 0 {
 		s.JPEGQuality = d.JPEGQuality
 	}
-	if s.MaxSide < 96 || s.MaxSide > 128 {
-		return Settings{}, fmt.Errorf("thumbnail max_side %d outside 96..128", s.MaxSide)
+	if s.MaxSide < MinMaxSide || s.MaxSide > MaxMaxSide {
+		return Settings{}, fmt.Errorf("thumbnail max_side %d outside %d..%d", s.MaxSide, MinMaxSide, MaxMaxSide)
 	}
 	if s.SourceMaxBytes < 1<<20 || s.SourceMaxBytes > 32<<20 {
 		return Settings{}, fmt.Errorf("thumbnail source_max_bytes %d outside 1..32 MiB", s.SourceMaxBytes)

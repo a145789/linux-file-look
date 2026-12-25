@@ -8,6 +8,15 @@ import (
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
+	"linux-file-look/internal/config"
+)
+
+var styleQualityOption = s.Of(
+	s.Width(40), s.Height(26), s.Padding(0), s.Gap(0), s.Shrink(0),
+	s.Align(s.Center), s.Justify(s.Center), s.Radius(6),
+	s.FontSize(12.5), s.FontWeight(s.Medium),
+	s.Background(s.Transparent), s.BorderWidth(0),
+	s.Hover(s.Background(colNavHover)), s.Pressed(s.Background(colNavPressed)),
 )
 
 func (u *settingsUI) isConnectedRoot() bool {
@@ -38,6 +47,66 @@ func (u *settingsUI) enable() {
 func (u *settingsUI) clearCache() {
 	u.a.ClearThumbnailCache()
 	u.confirmClear.Set(false)
+}
+
+func (u *settingsUI) setThumbnailQuality(quality string) {
+	if err := u.a.SetThumbnailQuality(quality); err != nil {
+		u.helperError.Set(err.Error())
+		return
+	}
+	u.helperError.Set("")
+}
+
+func thumbnailQualityDescription(quality string) string {
+	switch quality {
+	case config.ThumbnailQualityLow:
+		return "低画质 · 最大边 128 px，体积更小、加载更快"
+	case config.ThumbnailQualityHigh:
+		return "高画质 · 最大边 384 px，更高清，适合高分屏细节浏览"
+	default:
+		return "中画质（默认）· 最大边 256 px，清晰度与速度均衡"
+	}
+}
+
+func (u *settingsUI) qualityRow() {
+	mgo.Row().Style(
+		s.Width(s.Fill), s.Padding(10, 12), s.Gap(10), s.Align(s.Center),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(8),
+	).Children(func() {
+		mgo.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			mgo.Text("缩略图画质").Style(s.FontSize(13), s.FontWeight(s.Medium))
+			mgo.Text(func() string { return thumbnailQualityDescription(u.a.ThumbnailQuality.Get()) }).Style(
+				s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4),
+			)
+		})
+		mgo.Row().Label("缩略图画质").Tooltip("切换缩略图画质挡位；运行中切换会自动重启 helper 生效").
+			Style(
+				s.Height(30), s.Padding(2), s.Gap(2), s.NoShrink(true),
+				s.Align(s.Center), s.Background(colInputBg),
+				s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(8),
+			).Children(func() {
+			for _, opt := range []struct {
+				label string
+				value string
+				tip   string
+			}{
+				{label: "低", value: config.ThumbnailQualityLow, tip: "低画质：最大边 128 px，JPEG 质量 82"},
+				{label: "中", value: config.ThumbnailQualityMedium, tip: "中画质（默认）：最大边 256 px，JPEG 质量 86"},
+				{label: "高", value: config.ThumbnailQualityHigh, tip: "高画质：最大边 384 px，JPEG 质量 92"},
+			} {
+				value := opt.value
+				checked := func() bool { return u.a.ThumbnailQuality.Get() == value }
+				mgo.Button(opt.label).Label(opt.label).Tooltip(opt.tip).Checked(checked).
+					OnClick(func() { u.setThumbnailQuality(value) }).
+					Style(styleQualityOption, s.Dynamic(func() s.Attr {
+						if checked() {
+							return styleAccentActive
+						}
+						return s.Attr{}
+					}))
+			}
+		})
+	})
 }
 
 func (u *settingsUI) helperSection() {
@@ -103,6 +172,8 @@ func (u *settingsUI) helperSection() {
 		mgo.Show(func() bool { return u.helperError.Get() != "" }, func() {
 			inlineErrorRow(u.helperError)
 		})
+
+		u.qualityRow()
 
 		mgo.Show(func() bool { return u.a.ThumbnailState.Get().Enabled }, func() {
 			u.statusPanel()

@@ -1397,6 +1397,15 @@ mod tests {
         let portrait = encode_png_rgb_fixture(&quadrant_rgb(512, 1024));
         let thumb = process_image(&portrait, 96, 82, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
         assert_eq!((thumb.width, thumb.height), (48, 96));
+
+        let medium = process_image(&wide, 256, 86, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
+        assert_eq!((medium.width, medium.height), (256, 128));
+        let high = process_image(&wide, 384, 92, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap();
+        assert_eq!((high.width, high.height), (384, 192));
+        assert_eq!(
+            process_image(&wide, 385, 92, MAX_SOURCE_PIXELS, &mut no_interrupt).unwrap_err(),
+            Status::InvalidRequest
+        );
     }
 
     #[test]

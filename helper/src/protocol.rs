@@ -15,9 +15,9 @@ pub const MAX_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - HEADER_LEN;
 pub const MAX_CREDIT: u32 = 2 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_SOURCE_PIXELS: u64 = 32_000_000;
-pub const MAX_THUMB_BYTES: usize = 131_072;
+pub const MAX_THUMB_BYTES: usize = 512 * 1024;
 pub const MIN_MAX_SIDE: u16 = 96;
-pub const MAX_MAX_SIDE: u16 = 128;
+pub const MAX_MAX_SIDE: u16 = 384;
 pub const MAX_IMAGE_PREVIEW_SIDE: u16 = 4096;
 pub const MAX_IMAGE_SOURCE_SIDE: u32 = 16_384;
 pub const MAX_IMAGE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -2015,6 +2015,19 @@ mod tests {
         assert_eq!(payload.len(), 50 + 5 + 18);
         let parsed = parse_hello_ack(&payload).unwrap();
         assert_eq!(parsed, ack);
+    }
+
+    #[test]
+    fn hello_accepts_quality_tiers_and_rejects_oversized_max_side() {
+        for side in [128u16, 256u16, 384u16] {
+            let mut h = sample_hello();
+            h.max_side = side;
+            let parsed = parse_hello(&encode_hello(&h)).unwrap();
+            assert_eq!(parsed.max_side, side);
+        }
+        let mut h = sample_hello();
+        h.max_side = 385;
+        assert!(parse_hello(&encode_hello(&h)).is_err());
     }
 
     #[test]

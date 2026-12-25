@@ -25,8 +25,11 @@ const (
 	MaxFrameSize = 65536
 	// MaxPayloadSize is the largest payload that fits in a frame.
 	MaxPayloadSize = MaxFrameSize - HeaderSize
+	// MinMaxSide and MaxMaxSide bound the automatic thumbnail bounding box.
+	MinMaxSide = 96
+	MaxMaxSide = 384
 	// MaxThumbnailBytes is the hard cap for one encoded thumbnail.
-	MaxThumbnailBytes = 128 * 1024
+	MaxThumbnailBytes = 512 * 1024
 	// MaxImagePreviewBytes bounds one encoded downscaled preview image.
 	MaxImagePreviewBytes = 64 << 20
 	// MaxImagePreviewSide is the largest requested output edge.
@@ -1230,7 +1233,7 @@ func DecodeThumbData(b []byte) (ThumbDataPayload, error) {
 	if p.TotalLen == 0 || p.TotalLen > MaxThumbnailBytes {
 		return p, protoErr("thumb_data total length %d out of range", p.TotalLen)
 	}
-	if p.Width == 0 || p.Height == 0 || p.Width > 256 || p.Height > 256 {
+	if p.Width == 0 || p.Height == 0 || p.Width > MaxMaxSide || p.Height > MaxMaxSide {
 		return p, protoErr("thumb_data dimensions %dx%d invalid", p.Width, p.Height)
 	}
 	if p.Offset > p.TotalLen || uint64(p.Offset)+uint64(len(p.Data)) > uint64(p.TotalLen) {
