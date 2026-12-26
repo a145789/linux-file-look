@@ -58,6 +58,10 @@ type Config struct {
 	// the built-in defaults (auto-check on, silent background install on,
 	// prereleases off) without altering legacy config files.
 	Updates *UpdateConfig `json:"updates,omitempty"`
+	// VideoVolume and VideoMuted persist the user's preferred video preview
+	// audio level. Nil VideoVolume keeps the built-in default (0.8).
+	VideoVolume *float64 `json:"video_volume,omitempty"`
+	VideoMuted  bool     `json:"video_muted,omitempty"`
 }
 
 // UpdateConfig controls automatic and silent application updates.
@@ -210,6 +214,10 @@ func Normalize(cfg Config) Config {
 			upd.SilentUpdate = &v
 		}
 		cfg.Updates = &upd
+	}
+	if cfg.VideoVolume != nil {
+		v := *cfg.VideoVolume
+		cfg.VideoVolume = &v
 	}
 	return cfg
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"linux-file-look/internal/preview"
 	"linux-file-look/internal/remote"
 )
 
@@ -490,6 +491,17 @@ func (t *BrowserTab) hasActiveTabProbe(entryPath string) bool {
 	return false
 }
 
+func (t *BrowserTab) imageSiblings() []remote.Entry {
+	sorted := SortEntries(t.Entries.Peek(), t.SortOrder.Peek())
+	var out []remote.Entry
+	for i := range sorted {
+		if isOrdinaryFile(sorted[i]) && preview.Classify(sorted[i].Name) == preview.KindImage {
+			out = append(out, sorted[i])
+		}
+	}
+	return out
+}
+
 func (t *BrowserTab) activateRegularFile(entry remote.Entry) {
 	a := t.app
 	// Activating the same pending text candidate again is a duplicate request:
@@ -503,7 +515,9 @@ func (t *BrowserTab) activateRegularFile(entry remote.Entry) {
 	t.cancelActivation()
 	t.Selected.Replace(entry.Path)
 	t.setLastSelection([]string{entry.Path})
-	if _, listener := a.requestPreview(entry, true, "", t, nil); listener != nil {
+	if v, listener := a.requestPreview(entry, true, "", t, nil); v != nil && v.kind == preview.KindImage {
+		v.SetImageSiblings(t.imageSiblings())
+	} else if listener != nil {
 		t.activateCancel = func() { a.removePreviewListener(listener) }
 	}
 }

@@ -647,3 +647,46 @@ func TestReadTextDoesNotSwallowWrappedEOF(t *testing.T) {
 		t.Fatalf("bare io.EOF ReadText = (%+v, %v), want empty result and nil error", got, err)
 	}
 }
+
+func TestReadTextTail(t *testing.T) {
+	// Small file delegates to ReadText.
+	small := []byte("hello world")
+	got, err := ReadTextTail(&trackingReaderAt{data: small}, int64(len(small)))
+	if err != nil || got.Text != "hello world" || got.Truncated || got.Binary {
+		t.Fatalf("small tail = (%+v, %v)", got, err)
+	}
+
+	// Large file reads only sniff prefix and final TextLimit bytes.
+	head := bytes.Repeat([]byte{'H'}, TextLimit)
+	// Place a 3-byte UTF-8 rune right across the tail boundary so its trailing
+	// continuation bytes must be trimmed without corrupting the first rune.
+	rune3 := []byte("中")
+	mid := append(bytes.Repeat([]byte{'A'}, 100), rune3[:1]...)
+	tailBody := append(append([]byte(nil), rune3[1:]...), bytes.Repeat([]byte{'Z'}, TextLimit-len(rune3[1:])-4)...)
+	tailBody = append(tailBody, []byte("TAIL")...)
+	large := append(append(head, mid...), tailBody...)
+	tr := &trackingReaderAt{data: large}
+	got, err = ReadTextTail(tr, int64(len(large)))
+	if err != nil {
+		t.Fatalf("large ReadTextTail error: %v", err)
+	}
+	if !got.Truncated || got.Binary {
+		t.Fatalf("large tail flags = %+v", got)
+	}
+	if !strings.HasSuffix(got.Text, "TAIL") {
+		t.Fatalf("tail missing suffix TAIL")
+	}
+	if !strings.HasPrefix(got.Text, "ZZZ") {
+		t.Fatalf("leading UTF-8 continuation bytes not trimmed: prefix=%q", got.Text[:min(8, len(got.Text))])
+	}
+	if got.BytesRead != TextLimit {
+		t.Fatalf("BytesRead = %d, want %d", got.BytesRead, TextLimit)
+	}
+
+	// Binary prefix is rejected even when the tail looks like ASCII text.
+	binPrefix := append([]byte{0x00, 'b', 'i', 'n'}, bytes.Repeat([]byte{'a'}, TextLimit+1000)...)
+	got, err = ReadTextTail(&trackingReaderAt{data: binPrefix}, int64(len(binPrefix)))
+	if err != nil || !got.Binary || got.Text != "" {
+		t.Fatalf("binary tail = (%+v, %v), want binary with empty text", got, err)
+	}
+}

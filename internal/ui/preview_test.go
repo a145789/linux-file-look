@@ -2070,3 +2070,73 @@ func TestPreviewViewerVideoPlaybackFailure(t *testing.T) {
 	}
 	shellTestCheckDiagnostics(t, tt)
 }
+
+func TestPreviewHeaderPathCopyAndImageZoomControls(t *testing.T) {
+	origWrite := writeClipboardText
+	defer func() { writeClipboardText = origWrite }()
+	var copied string
+	writeClipboardText = func(text string) { copied = text }
+
+	h := newPreviewHarness(t, 760, 560, nil)
+	tt := h.tt
+	img := image.NewRGBA(image.Rect(0, 0, 100, 50))
+	bmp := mgo.NewBitmap(img)
+	h.v.ImageNav.Set(app.ViewerImageNav{Index: 0, Total: 3, HasPrev: false, HasNext: true})
+	h.v.Preview.Set(&app.PreviewModel{
+		Phase: app.PreviewReady, Kind: app.PreviewImage, HasEntry: true,
+		Path: "/var/images/pic.png", Name: "pic.png", TypeLabel: "PNG", Size: 1024,
+		Image: bmp, ImageWidth: 100, ImageHeight: 50, CanDownload: true,
+	})
+	tt.Frame()
+
+	if err := tt.Click("复制远程路径"); err != nil {
+		t.Fatalf("click copy path: %v", err)
+	}
+	if copied != "/var/images/pic.png" {
+		t.Fatalf("copied path = %q, want /var/images/pic.png", copied)
+	}
+	if !tt.HasExactText("1 / 3") || !tt.HasExactText("100%") {
+		t.Fatalf("image nav/zoom readout missing; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("放大"); err != nil {
+		t.Fatalf("click zoom in: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasExactText("125%") {
+		t.Fatalf("expected 125%% after zoom in; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("适应"); err != nil {
+		t.Fatalf("click fit: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasExactText("100%") {
+		t.Fatalf("expected 100%% after fit; texts=%q", tt.Texts())
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestPreviewTextToolbarAndTruncatedTailBanner(t *testing.T) {
+	origWrite := writeClipboardText
+	defer func() { writeClipboardText = origWrite }()
+	var copied string
+	writeClipboardText = func(text string) { copied = text }
+
+	h := newPreviewHarness(t, 760, 560, nil)
+	tt := h.tt
+	h.v.Preview.Set(&app.PreviewModel{
+		Phase: app.PreviewReady, Kind: app.PreviewText, HasEntry: true,
+		Path: "/var/log/app.log", Name: "app.log", TypeLabel: "LOG", Size: 512000,
+		Text: "line1\nline2\n", Truncated: true, TextTail: false, CanDownload: true,
+	})
+	tt.Frame()
+	if !tt.HasExactText("查找") || !tt.HasExactText("自动换行") || !tt.HasExactText("复制全文") || !tt.HasExactText("查看末尾 256 KiB") {
+		t.Fatalf("text toolbar or tail switch missing; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("复制全文"); err != nil {
+		t.Fatalf("click copy all: %v", err)
+	}
+	if copied != "line1\nline2\n" {
+		t.Fatalf("copied text = %q", copied)
+	}
+	shellTestCheckDiagnostics(t, tt)
+}

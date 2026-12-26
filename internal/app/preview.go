@@ -1,12 +1,15 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"sort"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/richtext"
@@ -29,6 +32,7 @@ type previewTaskResult struct {
 func previewBase(entry remote.Entry, ordinary bool) PreviewModel {
 	return PreviewModel{
 		HasEntry:    true,
+		Path:        entry.Path,
 		Name:        entry.Name,
 		TypeLabel:   EntryTypeLabel(entry),
 		Size:        entry.Size,
@@ -62,6 +66,14 @@ func kindName(kind preview.Kind) string {
 	}
 }
 
+// ViewerImageNav summarizes sibling image navigation for an image viewer.
+type ViewerImageNav struct {
+	Index   int // 0-based index within the sibling list
+	Total   int
+	HasPrev bool
+	HasNext bool
+}
+
 // Viewer is one independent preview window's model. Every viewer owns its own
 // preview state, cancellation, stream token and decoded content, so several
 // files (including several videos) can be inspected side by side. Viewers are
@@ -76,12 +88,17 @@ type Viewer struct {
 	kind      preview.Kind
 	Preview   *ui.Signal[*PreviewModel]
 	VideoHint *ui.Signal[string]
+	ImageNav  *ui.Signal[ViewerImageNav]
 
 	req    uint64
 	cancel context.CancelFunc
 	gate   *previewGate
 	token  string
 	closed bool
+
+	imageSiblings []remote.Entry
+	imageIndex    int
+	textTail      bool
 
 	videoProbeCancel context.CancelFunc
 	videoProbeSeq    uint64
@@ -98,6 +115,22 @@ func (v *Viewer) Kind() preview.Kind { return v.kind }
 
 // CanDownload reports whether this viewer may download its file.
 func (v *Viewer) CanDownload() bool { return v.ordinary }
+
+// VideoAudioPref returns the app's persisted video volume and mute state.
+func (v *Viewer) VideoAudioPref() (volume float64, muted bool) {
+	if v == nil || v.app == nil {
+		return 0.8, false
+	}
+	return v.app.VideoAudioPref()
+}
+
+// SetVideoAudioPref persists the app's video volume and mute state.
+func (v *Viewer) SetVideoAudioPref(volume float64, muted bool) {
+	if v == nil || v.app == nil {
+		return
+	}
+	v.app.SetVideoAudioPref(volume, muted)
+}
 
 // SetViewerHooks installs the UI layer's callbacks for opening and closing
 // viewer windows. opened is called with created=false when an already open
@@ -153,6 +186,7 @@ func (a *App) createViewerWithKind(entry remote.Entry, ordinary bool, kind previ
 		kind:      kind,
 		Preview:   ui.NewSignal(idlePreview()),
 		VideoHint: ui.NewSignal(""),
+		ImageNav:  ui.NewSignal(ViewerImageNav{}),
 	}
 	a.viewers[v.ID] = v
 	a.viewerByPath[entry.Path] = v
@@ -275,6 +309,171 @@ func (v *Viewer) Retry() {
 	}
 	a.logf("viewer retry id=%s path=%q", v.ID, v.entry.Path)
 	v.reloadInternal(true, true)
+}
+
+// RefreshText reloads a text preview from the remote file (preserving head/tail mode).
+func (v *Viewer) RefreshText() {
+	if v == nil || v.closed || v.kind != preview.KindText {
+		return
+	}
+	v.Retry()
+}
+
+// SetTextTail toggles whether a truncated text preview reads the last 256 KiB
+// instead of the first 256 KiB, and reloads the viewer when the mode changes.
+func (v *Viewer) SetTextTail(tail bool) {
+	if v == nil || v.closed || v.kind != preview.KindText || v.textTail == tail {
+		return
+	}
+	a := v.app
+	if a.closed || a.Phase.Peek() != PhaseConnected {
+		return
+	}
+	v.textTail = tail
+	v.reloadInternal(true, true)
+}
+
+// SetImageSiblings attaches the ordered ordinary image entries from the
+// originating directory listing so ←/→ can step through adjacent images.
+func (v *Viewer) SetImageSiblings(siblings []remote.Entry) {
+	if v == nil || v.closed || v.kind != preview.KindImage || len(siblings) == 0 {
+		return
+	}
+	idx := -1
+	for i := range siblings {
+		if siblings[i].Path == v.entry.Path {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	v.imageSiblings = append([]remote.Entry(nil), siblings...)
+	v.imageIndex = idx
+	v.publishImageNav()
+}
+
+func (v *Viewer) publishImageNav() {
+	if v.ImageNav == nil {
+		return
+	}
+	total := len(v.imageSiblings)
+	if total <= 1 || v.imageIndex < 0 || v.imageIndex >= total {
+		v.ImageNav.Set(ViewerImageNav{})
+		return
+	}
+	v.ImageNav.Set(ViewerImageNav{
+		Index:   v.imageIndex,
+		Total:   total,
+		HasPrev: v.imageIndex > 0,
+		HasNext: v.imageIndex < total-1,
+	})
+}
+
+// StepImage navigates this image viewer to the sibling image at index+delta.
+// If another live viewer already displays that path, that viewer is focused
+// instead and true is returned.
+func (v *Viewer) StepImage(delta int) bool {
+	if v == nil || v.closed || v.kind != preview.KindImage || delta == 0 {
+		return false
+	}
+	a := v.app
+	if a.closed || a.Phase.Peek() != PhaseConnected {
+		return false
+	}
+	nextIdx := v.imageIndex + delta
+	if nextIdx < 0 || nextIdx >= len(v.imageSiblings) {
+		return false
+	}
+	nextEntry := v.imageSiblings[nextIdx]
+	if existing := a.viewerByPath[nextEntry.Path]; existing != nil && !existing.closed && existing != v {
+		a.focusViewer(existing)
+		return true
+	}
+	if a.viewerByPath[v.entry.Path] == v {
+		delete(a.viewerByPath, v.entry.Path)
+	}
+	v.entry = nextEntry
+	v.ordinary = isOrdinaryFile(nextEntry)
+	v.imageIndex = nextIdx
+	a.viewerByPath[nextEntry.Path] = v
+	v.publishImageNav()
+	v.reload(true)
+	return true
+}
+
+// ReadImagePNG reads the remote image off the UI thread and encodes it as PNG
+// bytes suitable for placing on the system clipboard. It respects the 64 MiB
+// image preview ceiling and never caches the encoded copy on PreviewModel.
+func (a *App) ReadImagePNG(ctx context.Context, entry remote.Entry) ([]byte, error) {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
+		return nil, errors.New("当前未连接")
+	}
+	if entry.Size < 0 || entry.Size > preview.ImageMaxBytes {
+		return nil, preview.ErrImageTooLarge
+	}
+	fs := a.sessionFS
+	helper, _, haveHelper := a.imagePreviewHelper()
+	if haveHelper {
+		if provider, ok := helper.(thumbhelper.ImagePreviewer); ok {
+			out, err := provider.ImagePreview(ctx, thumbhelper.ImagePreviewRequest{
+				Path:        entry.Path,
+				Size:        uint64(entry.Size),
+				ModTimeSecs: entry.ModTime.Unix(),
+				MaxSide:     preview.ImageDisplayMaxSide,
+			})
+			if err == nil && out.Status == thumbhelper.StatusOK && out.Format == thumbhelper.FormatPNG && len(out.Data) > 0 {
+				return out.Data, nil
+			}
+		}
+	}
+	reader, err := fs.Open(ctx, entry.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	buf := make([]byte, entry.Size)
+	if err := readAtFull(ctx, reader, buf); err != nil {
+		return nil, err
+	}
+	decoded, err := preview.DecodeImageForDisplay(buf, preview.ImageDisplayMaxSide)
+	buf = nil
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	if err := png.Encode(&out, decoded.Image); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// CopyImageAsync fetches entry as PNG bytes on a background goroutine and
+// delivers the result on the UI thread via done.
+func (a *App) CopyImageAsync(entry remote.Entry, done func([]byte, error)) {
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
+		if done != nil {
+			done(nil, errors.New("当前未连接"))
+		}
+		return
+	}
+	gen := a.gen
+	ctx, cancel := context.WithCancel(a.connCtx)
+	a.background.Add(1)
+	go func() {
+		defer a.background.Done()
+		defer cancel()
+		data, err := a.ReadImagePNG(ctx, entry)
+		a.dispatch(func() {
+			if a.closed || gen != a.gen {
+				return
+			}
+			if done != nil {
+				done(data, err)
+			}
+		})
+	}()
 }
 
 // reload cancels any in-flight read, revokes the current video token and
@@ -407,12 +606,13 @@ func (v *Viewer) reloadInternal(announce, refreshSize bool) {
 	epoch := a.previewEpoch.Load()
 	v.gate = gate
 	v.cancel = cancel
-	a.logf("viewer start id=%s path=%q kind=%s size=%d", v.ID, entry.Path, kindName(kind), entry.Size)
+	a.logf("viewer start id=%s path=%q kind=%s size=%d tail=%t", v.ID, entry.Path, kindName(kind), entry.Size, v.textTail)
+	textTail := v.textTail
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
 		helper, helperEpoch := a.previewTaskHelper(kind)
-		result, err := a.runPreviewTaskWithHelper(ctx, gate, epoch, fs, entry, kind, helper, helperEpoch)
+		result, err := a.runPreviewTaskWithOptions(ctx, gate, epoch, fs, entry, kind, helper, helperEpoch, textTail)
 		cancel()
 		a.dispatch(func() {
 			if a.closed || v.closed || gen != a.gen || req != v.req || a.Phase.Peek() != PhaseConnected {
@@ -516,6 +716,10 @@ func (a *App) acquirePreviewSlot(ctx context.Context, gate *previewGate, epoch u
 }
 
 func (a *App) runPreviewTaskWithHelper(ctx context.Context, gate *previewGate, epoch uint64, fs remote.FS, entry remote.Entry, kind preview.Kind, helper thumbhelper.Session, helperEpoch uint64) (*previewTaskResult, error) {
+	return a.runPreviewTaskWithOptions(ctx, gate, epoch, fs, entry, kind, helper, helperEpoch, false)
+}
+
+func (a *App) runPreviewTaskWithOptions(ctx context.Context, gate *previewGate, epoch uint64, fs remote.FS, entry remote.Entry, kind preview.Kind, helper thumbhelper.Session, helperEpoch uint64, textTail bool) (*previewTaskResult, error) {
 	release, ok := a.acquirePreviewSlot(ctx, gate, epoch)
 	if !ok {
 		if err := ctx.Err(); err != nil {
@@ -550,8 +754,16 @@ func (a *App) runPreviewTaskWithHelper(ctx context.Context, gate *previewGate, e
 	}
 	var carryFatal error
 	var carryEpoch uint64
-	if kind == preview.KindText && helper != nil {
+	if kind == preview.KindText && !textTail && helper != nil {
 		if res, fallback, fatal, err := previewTextViaHelper(ctx, helper, entry, helperEpoch); !fallback {
+			return res, err
+		} else if fatal != nil {
+			carryFatal = fatal
+			carryEpoch = helperEpoch
+		}
+	}
+	if kind == preview.KindText && textTail && entry.Size > preview.TextLimit && helper != nil {
+		if res, fallback, fatal, err := previewTextTailViaHelper(ctx, helper, entry, helperEpoch); !fallback {
 			return res, err
 		} else if fatal != nil {
 			carryFatal = fatal
@@ -573,7 +785,12 @@ func (a *App) runPreviewTaskWithHelper(ctx context.Context, gate *previewGate, e
 	}
 	defer reader.Close()
 
-	text, err := preview.ReadText(reader, entry.Size)
+	var text preview.TextResult
+	if textTail {
+		text, err = preview.ReadTextTail(reader, entry.Size)
+	} else {
+		text, err = preview.ReadText(reader, entry.Size)
+	}
 	if err != nil {
 		return carryResult(err)
 	}
@@ -805,8 +1022,79 @@ func (v *Viewer) finish(kind preview.Kind, result *previewTaskResult, err error)
 		m.MarkdownText = result.markdown
 	}
 	m.Truncated = text.Truncated
+	m.TextTail = v.textTail && text.Truncated
 	v.Preview.Set(&m)
-	a.logf("viewer ready id=%s path=%q kind=text bytes=%d truncated=%t markdown=%t", v.ID, entry.Path, len(text.Text), text.Truncated, m.Markdown)
+	a.logf("viewer ready id=%s path=%q kind=text bytes=%d truncated=%t tail=%t markdown=%t", v.ID, entry.Path, len(text.Text), text.Truncated, m.TextTail, m.Markdown)
+}
+
+func previewTextTailViaHelper(ctx context.Context, sess thumbhelper.Session, entry remote.Entry, epoch uint64) (*previewTaskResult, bool, error, error) {
+	if _, ok := sess.(thumbhelper.StreamReader); !ok {
+		return nil, true, nil, nil
+	}
+	if !helperHasCapability(sess, thumbhelper.CapStreamRead) {
+		return nil, true, nil, nil
+	}
+	if entry.Size <= preview.TextLimit {
+		return nil, true, nil, nil
+	}
+	// Sniff prefix for binary check first.
+	sniff := make([]byte, 0, preview.TextSniffBytes)
+	_, _, err := copyHelperStream(ctx, sess, thumbhelper.StreamReadRequest{
+		Path: entry.Path, Size: uint64(entry.Size), ModTimeSecs: entry.ModTime.Unix(),
+		Offset: 0, Length: preview.TextSniffBytes, AdaptiveCompression: false,
+	}, func(chunk []byte) error {
+		sniff = append(sniff, chunk...)
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, nil, ctx.Err()
+		}
+		if thumbhelper.IsFatal(err) {
+			return nil, true, err, nil
+		}
+		return nil, true, nil, nil
+	}
+	if preview.LooksBinary(sniff) {
+		return &previewTaskResult{text: preview.TextResult{Binary: true, BytesRead: int64(len(sniff))}}, false, nil, nil
+	}
+	start := uint64(entry.Size - preview.TextLimit)
+	raw := make([]byte, 0, preview.TextLimit)
+	_, _, err = copyHelperStream(ctx, sess, thumbhelper.StreamReadRequest{
+		Path: entry.Path, Size: uint64(entry.Size), ModTimeSecs: entry.ModTime.Unix(),
+		Offset: start, Length: preview.TextLimit, AdaptiveCompression: true,
+	}, func(chunk []byte) error {
+		raw = append(raw, chunk...)
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, nil, ctx.Err()
+		}
+		if thumbhelper.IsFatal(err) {
+			return nil, true, err, nil
+		}
+		return nil, true, nil, nil
+	}
+	bytesRead := int64(len(raw))
+	trim := 0
+	for trim < len(raw) && trim < 3 && !utf8.RuneStart(raw[trim]) {
+		trim++
+	}
+	if trim > 0 {
+		raw = raw[trim:]
+	}
+	if !utf8.Valid(raw) {
+		raw = bytes.ToValidUTF8(raw, []byte("\uFFFD"))
+	}
+	res := &previewTaskResult{text: preview.TextResult{
+		Text: string(raw), Truncated: true, BytesRead: bytesRead,
+	}}
+	if preview.IsMarkdown(entry.Name) {
+		parsed := richtext.ParseMarkdown(res.text.Text)
+		res.markdown = &parsed
+	}
+	return res, false, nil, nil
 }
 
 // PlaybackFailed is called when the system video player reports an error for

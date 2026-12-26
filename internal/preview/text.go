@@ -140,6 +140,63 @@ func ReadText(r io.ReaderAt, size int64) (TextResult, error) {
 	}, nil
 }
 
+// ReadTextTail 读取文件末尾最多 TextLimit 字节（适合大日志文件）。
+//
+// 当 size <= TextLimit 时直接委托 ReadText；size > TextLimit 时先读开头最多
+// TextSniffBytes 字节进行二进制嗅探，确认是文本后只读取 [size-TextLimit, size)
+// 区间，并跳过开头最多 3 个 UTF-8 续字节以避免截断出乱码首字符。
+func ReadTextTail(r io.ReaderAt, size int64) (TextResult, error) {
+	if size <= TextLimit {
+		return ReadText(r, size)
+	}
+	if r == nil {
+		return TextResult{}, errNilReaderAt
+	}
+
+	sniff := make([]byte, TextSniffBytes)
+	sn, err := readAtInto(r, 0, sniff)
+	if err != nil {
+		return TextResult{}, err
+	}
+	sniff = sniff[:sn]
+	if sn == 0 {
+		return TextResult{Empty: true}, nil
+	}
+	if LooksBinary(sniff) {
+		return TextResult{Binary: true, BytesRead: int64(sn)}, nil
+	}
+
+	start := size - TextLimit
+	buf := make([]byte, TextLimit)
+	n, err := readAtInto(r, start, buf)
+	if err != nil {
+		return TextResult{}, err
+	}
+	buf = buf[:n]
+	if n == 0 {
+		return TextResult{Empty: true}, nil
+	}
+	bytesRead := int64(len(buf))
+
+	// Skip up to 3 leading UTF-8 continuation bytes so the first rune is clean.
+	trim := 0
+	for trim < len(buf) && trim < 3 && !utf8.RuneStart(buf[trim]) {
+		trim++
+	}
+	if trim > 0 {
+		buf = buf[trim:]
+	}
+	if !utf8.Valid(buf) {
+		buf = bytes.ToValidUTF8(buf, []byte("\uFFFD"))
+	}
+	return TextResult{
+		Text:      string(buf),
+		Truncated: true,
+		Binary:    false,
+		BytesRead: bytesRead,
+	}, nil
+}
+
 // readAtInto 从 offset 起最多读取 len(dst) 字节到 dst，返回实际读到的字节数。
 // 只有正常 EOF 导致的短读会被当作内容结束；其它错误不经包装地返回给调用方。
 // 分块读取只用于兼容合法但偏短的 ReaderAt 实现，正常情况下一次调用即可填满。

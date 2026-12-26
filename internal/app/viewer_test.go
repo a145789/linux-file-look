@@ -1047,3 +1047,84 @@ func TestViewerCloseDuringInFlightReadIsolatesReopen(t *testing.T) {
 		t.Fatalf("readers left open after late callback: %v", f.fsys.readerSnapshot())
 	}
 }
+
+func TestViewerImageSiblingsAndStep(t *testing.T) {
+	f := newViewerFixture(t)
+	a := f.a
+	mod := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	imgA := f.home + "/a.png"
+	imgB := f.home + "/b.png"
+	pngA := testPNG(t, 8, 8)
+	pngB := testPNG(t, 8, 8)
+	f.fsys.setFile(imgA, pngA)
+	f.fsys.setFile(imgB, pngB)
+	eA := fileEntry(imgA, pngA, mod)
+	eB := fileEntry(imgB, pngB, mod)
+	f.fsys.setDir(f.home, eA, eB, fileEntry(f.note, f.noteData, mod))
+	a.Refresh()
+	f.env.pumpUntil("dir ready", func() bool { return a.NavPhase.Peek() == NavReady && len(a.Entries.Peek()) == 3 })
+
+	a.ActivateEntry(eA)
+	v := a.ViewerForPath(imgA)
+	if v == nil {
+		t.Fatal("image viewer not created")
+	}
+	f.env.waitViewer("imgA ready", v, PreviewReady)
+	nav := v.ImageNav.Peek()
+	if nav.Total != 2 || nav.Index != 0 || nav.HasPrev || !nav.HasNext {
+		t.Fatalf("initial ImageNav = %+v", nav)
+	}
+	if !v.StepImage(1) {
+		t.Fatal("StepImage(1) returned false")
+	}
+	if a.ViewerForPath(imgA) != nil || a.ViewerForPath(imgB) != v {
+		t.Fatal("viewerByPath not updated after StepImage")
+	}
+	f.env.waitViewer("imgB ready", v, PreviewReady)
+	nav = v.ImageNav.Peek()
+	if nav.Total != 2 || nav.Index != 1 || !nav.HasPrev || nav.HasNext {
+		t.Fatalf("second ImageNav = %+v", nav)
+	}
+	if v.StepImage(1) {
+		t.Fatal("StepImage past end should return false")
+	}
+}
+
+func TestViewerTextTailAndVideoAudioPref(t *testing.T) {
+	f := newViewerFixture(t)
+	a := f.a
+	mod := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	logPath := f.home + "/big.log"
+	data := append([]byte(strings.Repeat("H", preview.TextLimit)), []byte("UNIQUE-TAIL-LINE")...)
+	f.fsys.setFile(logPath, data)
+	e := fileEntry(logPath, data, mod)
+	f.fsys.setDir(f.home, e)
+	a.Refresh()
+	f.env.pumpUntil("log dir ready", func() bool { return a.NavPhase.Peek() == NavReady && len(a.Entries.Peek()) == 1 })
+
+	v := f.env.activateViewer(logPath)
+	m := f.env.waitViewer("head ready", v, PreviewReady)
+	if !m.Truncated || m.TextTail || strings.Contains(m.Text, "UNIQUE-TAIL-LINE") {
+		t.Fatalf("head preview unexpected: truncated=%t tail=%t", m.Truncated, m.TextTail)
+	}
+	v.SetTextTail(true)
+	f.env.pumpUntil("tail ready", func() bool {
+		cur := v.Preview.Peek()
+		return cur != nil && cur.Phase == PreviewReady && cur.TextTail
+	})
+	m = v.Preview.Peek()
+	if !m.Truncated || !m.TextTail || !strings.HasSuffix(m.Text, "UNIQUE-TAIL-LINE") {
+		t.Fatalf("tail preview unexpected: truncated=%t tail=%t", m.Truncated, m.TextTail)
+	}
+
+	// Video audio preference persists across calls.
+	vol, muted := a.VideoAudioPref()
+	if vol != 0.8 || muted {
+		t.Fatalf("default video audio pref = (%v, %v), want (0.8, false)", vol, muted)
+	}
+	a.SetVideoAudioPref(0.35, true)
+	vol, muted = a.VideoAudioPref()
+	if vol != 0.35 || !muted {
+		t.Fatalf("updated video audio pref = (%v, %v), want (0.35, true)", vol, muted)
+	}
+}

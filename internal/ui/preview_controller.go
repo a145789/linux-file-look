@@ -105,7 +105,9 @@ func (c *previewController) applyPreview(cur *app.PreviewModel) {
 		c.fail(cur.Token, errors.New("video: no player was opened"))
 		return
 	}
-	p.SetVolume(previewDefaultVolume)
+	vol, muted := c.v.VideoAudioPref()
+	p.SetVolume(vol)
+	p.SetMuted(muted)
 	c.openSeq++
 	seq := c.openSeq
 	c.player = p

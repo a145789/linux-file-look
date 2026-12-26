@@ -44,7 +44,20 @@ func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer, v *app.Viewer)
 			s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Radius(10), s.Overflow(s.Clip),
 			s.Background(colVideoStage), s.BorderWidth(1), s.BorderColor(colVideoStageBorder),
 			s.Align(s.Center), s.Justify(s.Center),
-		).Children(func() {
+		).OnPointer(func(ev mgo.PointerEvent) {
+			if ev.Kind != mgo.PointerPress || ev.Button != 0 {
+				return
+			}
+			if ev.Clicks == 2 {
+				c.ToggleFullscreen()
+				return
+			}
+			if p.Playing() {
+				p.Pause()
+			} else {
+				p.Play()
+			}
+		}).Children(func() {
 			mgo.Video(p).Fit(mgo.Contain).
 				Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colVideoStage)).
 				Label("视频预览")
@@ -143,7 +156,50 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 	})
 	mgo.Watch(volume.Get, func(v, _ float64) {
 		p.SetVolume(v)
+		if c.v != nil {
+			c.v.SetVideoAudioPref(v, muted.Peek())
+		}
 	})
+	mgo.Watch(muted.Get, func(m, _ bool) {
+		p.SetMuted(m)
+		if c.v != nil {
+			c.v.SetVideoAudioPref(volume.Peek(), m)
+		}
+	})
+
+	togglePlay := func() {
+		if p.Playing() {
+			p.Pause()
+		} else {
+			p.Play()
+		}
+	}
+	toggleMute := func() {
+		next := !muted.Peek()
+		p.SetMuted(next)
+		muted.Set(next)
+	}
+	seekRelative := func(delta time.Duration) {
+		dur := p.Duration()
+		if dur <= 0 {
+			return
+		}
+		target := p.Position() + delta
+		if target < 0 {
+			target = 0
+		}
+		if target > dur {
+			target = dur
+		}
+		guard.markSeek(ctx.Now())
+		p.Seek(target)
+		seek.Set(target.Seconds())
+	}
+	mgo.Shortcut(0, mgo.KeySpace, togglePlay)
+	mgo.Shortcut(0, mgo.KeyLeft, func() { seekRelative(-5 * time.Second) })
+	mgo.Shortcut(0, mgo.KeyRight, func() { seekRelative(5 * time.Second) })
+	mgo.Shortcut(0, mgo.KeyF, func() { c.ToggleFullscreen() })
+	mgo.Shortcut(0, mgo.KeyM, toggleMute)
 
 	// OnPress runs before the slider's own pointer handler, and its release
 	// before the release handler. Holding keeps the position from moving the
@@ -194,13 +250,7 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 					return "暂停"
 				}
 				return "播放"
-			}).Tooltip("播放或暂停").OnClick(func() {
-				if p.Playing() {
-					p.Pause()
-				} else {
-					p.Play()
-				}
-			}).Style(
+			}).Tooltip("播放或暂停（Space）").OnClick(togglePlay).Style(
 				s.Width(34), s.Height(34), s.Padding(0), s.Shrink(0), s.Align(s.Center), s.Justify(s.Center),
 				s.Radius(17), s.BorderWidth(0), s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText),
 				s.Hover(s.Background(s.Palette.AccentHover)), s.Pressed(s.Background(s.Palette.AccentPressed)),
@@ -260,13 +310,7 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 					return "取消静音"
 				}
 				return "静音"
-			}).Tooltip("静音或取消静音").OnClick(func() {
-				// Muted() reads a plain field; the signal mirrors it so the
-				// button's label follows the click.
-				next := !muted.Peek()
-				p.SetMuted(next)
-				muted.Set(next)
-			}).Style(styleGhostIconButton, s.Width(28), s.Height(28)).Children(func() {
+			}).Tooltip("静音或取消静音（M）").OnClick(toggleMute).Style(styleGhostIconButton, s.Width(28), s.Height(28)).Children(func() {
 				mgo.Icon(func() *mgo.SVG {
 					if muted.Get() {
 						return icoMute
@@ -282,7 +326,7 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 					return "退出全屏"
 				}
 				return "全屏"
-			}).Tooltip("切换全屏（Esc 退出）").OnClick(func() {
+			}).Tooltip("切换全屏（F / 双击画面，Esc 退出）").OnClick(func() {
 				c.ToggleFullscreen()
 			}).Style(styleGhostIconButton, s.Width(28), s.Height(28)).Children(func() {
 				mgo.Icon(func() *mgo.SVG {

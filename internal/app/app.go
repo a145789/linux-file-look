@@ -69,6 +69,7 @@ type PreviewModel struct {
 	Phase     PreviewPhase
 	Kind      PreviewKind
 	HasEntry  bool
+	Path      string
 	Name      string
 	TypeLabel string
 	Size      int64
@@ -84,6 +85,7 @@ type PreviewModel struct {
 	// a Document from this value on the main thread when it builds the view.
 	MarkdownText *richtext.Text
 	Truncated    bool
+	TextTail     bool
 	Empty        bool
 	Image        *ui.Bitmap
 	ImageWidth   int
@@ -681,6 +683,45 @@ func (a *App) savePreference(context string) {
 		a.logf("save config (%s): %v", context, err)
 		a.Notify(NoticeWarning, "无法保存设置："+err.Error(), "")
 	}
+}
+
+// VideoAudioPref returns the persisted video preview volume (0..1) and muted
+// state. The default volume is 0.8 and unmuted.
+func (a *App) VideoAudioPref() (volume float64, muted bool) {
+	volume = 0.8
+	if a == nil {
+		return volume, false
+	}
+	if a.cfg.VideoVolume != nil {
+		v := *a.cfg.VideoVolume
+		if v < 0 {
+			v = 0
+		} else if v > 1 {
+			v = 1
+		}
+		volume = v
+	}
+	return volume, a.cfg.VideoMuted
+}
+
+// SetVideoAudioPref persists the user's video preview volume and muted state.
+func (a *App) SetVideoAudioPref(volume float64, muted bool) {
+	if a == nil || a.closed {
+		return
+	}
+	if volume < 0 {
+		volume = 0
+	} else if volume > 1 {
+		volume = 1
+	}
+	changed := a.cfg.VideoVolume == nil || *a.cfg.VideoVolume != volume || a.cfg.VideoMuted != muted
+	if !changed {
+		return
+	}
+	v := volume
+	a.cfg.VideoVolume = &v
+	a.cfg.VideoMuted = muted
+	a.savePreference("video_audio")
 }
 
 // ConnectionByID returns the saved connection profile.

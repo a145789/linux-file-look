@@ -15,7 +15,7 @@ const (
 	markdownSource
 )
 
-func previewTextView(p *app.PreviewModel) {
+func previewTextView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 	if p.Empty {
 		previewStateView(icoFileOutline, s.Palette.Accent, colAccentSoft,
 			"空文件", "这个文件没有可显示的内容。", s.Color{}, nil)
@@ -24,19 +24,90 @@ func previewTextView(p *app.PreviewModel) {
 	mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(0)).Children(func() {
 		if p.Truncated {
 			mgo.Row().Style(
-				s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 14), s.Gap(8), s.Align(s.Center),
+				s.Width(s.Fill), s.NoShrink(true), s.Padding(7, 14), s.Gap(8), s.Align(s.Center),
 				s.Background(colBannerWarnBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
 			).Children(func() {
 				mgo.Icon(icoAlertTriangle).Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
-				mgo.Text("仅显示前 256 KiB，内容已截断").Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
+				msg := "仅显示前 256 KiB，内容已截断"
+				switchLabel := "查看末尾 256 KiB"
+				nextTail := true
+				if p.TextTail {
+					msg = "仅显示末尾 256 KiB，开头内容已省略"
+					switchLabel = "查看开头 256 KiB"
+					nextTail = false
+				}
+				mgo.Text(msg).Style(s.FontSize(12), s.TextColor(s.Palette.Warning), s.Grow(1))
+				if v != nil {
+					compactSecondaryButton(switchLabel, func() {
+						v.SetTextTail(nextTail)
+					}).Style(s.Height(24), s.Padding(0, 9), s.FontSize(11.5))
+				}
 			})
 		}
 		if p.Markdown && p.MarkdownText != nil {
-			previewMarkdownView(*p.MarkdownText, p.Name, p.Text)
+			previewMarkdownView(a, v, *p.MarkdownText, p.Name, p.Text)
 		} else {
-			previewSourceArea(p.Name, p.Text, false)
+			previewSourceWithToolbar(a, v, p.Name, p.Text)
 		}
 	})
+}
+
+func previewSourceWithToolbar(a *app.App, v *app.Viewer, name, text string) {
+	st := previewSourceState(name, text, false)
+	wrapped := mgo.NewSignal(true)
+	openFind := func() {
+		st.Run(editor.Find)
+	}
+	toggleWrap := func() {
+		st.Run(editor.ToggleSoftWrap)
+		wrapped.Set(!wrapped.Peek())
+	}
+	copyAll := func() {
+		writeClipboardText(text)
+		if a != nil {
+			a.Notify(app.NoticeInfo, "已复制全文", "")
+		}
+	}
+	mgo.Shortcut(mgo.Ctrl, mgo.KeyF, openFind)
+	mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(0)).Children(func() {
+		mgo.Row().Style(
+			s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Gap(6), s.Padding(6, 12),
+			s.Background(colPreviewBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+		).Children(func() {
+			previewTextActions(a, v, wrapped, openFind, toggleWrap, copyAll)
+			mgo.Spacer()
+		})
+		previewSourceEditor(st)
+	})
+}
+
+func previewTextActions(a *app.App, v *app.Viewer, wrapped *mgo.Signal[bool], onFind, onWrap, onCopy func()) {
+	compactSecondaryButton("查找", onFind).Tooltip("在当前已加载内容中查找（Ctrl+F）").
+		Style(s.Height(26), s.Padding(0, 9), s.FontSize(12))
+	mgo.Button("自动换行").Label("自动换行").Tooltip("切换自动换行").
+		Checked(wrapped).
+		OnClick(onWrap).
+		Style(styleCompactSecondary, s.Height(26), s.Padding(0, 9), s.FontSize(12), s.Dynamic(func() s.Attr {
+			if wrapped.Get() {
+				return styleAccentActive
+			}
+			return s.Attr{}
+		}))
+	mgo.Button("").Label("复制全文").Tooltip("复制当前已加载的文本内容").
+		OnClick(onCopy).
+		Style(styleCompactSecondary, s.Height(26), s.Padding(0, 9), s.Gap(4)).Children(func() {
+		mgo.Icon(icoCopy).Style(s.FontSize(13), s.NoShrink(true))
+		mgo.Text("复制全文").Style(s.FontSize(12), s.NoWrap(true))
+	})
+	if v != nil {
+		mgo.Button("").Label("刷新").Tooltip("重新读取最新文件内容").
+			Disabled(func() bool { return a != nil && a.Phase.Get() != app.PhaseConnected }).
+			OnClick(func() { v.RefreshText() }).
+			Style(styleCompactSecondary, s.Height(26), s.Padding(0, 9), s.Gap(4)).Children(func() {
+			mgo.Icon(icoRefresh).Style(s.FontSize(13), s.NoShrink(true))
+			mgo.Text("刷新").Style(s.FontSize(12), s.NoWrap(true))
+		})
+	}
 }
 
 // previewSourceArea renders a text file as a read-only code view with line
@@ -110,25 +181,51 @@ func previewSourceEditor(st *editor.State) mgo.Element {
 // a switch above it to read its highlighted source instead. The choice is
 // local to this preview: a new model, another file or a retry resets it to
 // the rendered view.
-func previewMarkdownView(text richtext.Text, name, raw string) {
+func previewMarkdownView(a *app.App, v *app.Viewer, text richtext.Text, name, raw string) {
 	mode := mgo.NewSignal(markdownRendered)
+	wrapped := mgo.NewSignal(true)
 	// The rendered document is prepared once here, on the main thread, and
 	// reused when the switch returns to it. The source editor is built on
 	// the first switch to 源码 and then reused, so a preview that stays on
 	// 预览 does not hold a second copy of the raw text.
 	doc := richtext.NewDocument(text)
 	var source *editor.State
+	ensureSource := func() *editor.State {
+		if source == nil {
+			source = previewSourceState(name, raw, true)
+		}
+		return source
+	}
+	onFind := func() {
+		if mode.Peek() != markdownSource {
+			mode.Set(markdownSource)
+		}
+		st := ensureSource()
+		st.Run(editor.Find)
+	}
+	onWrap := func() {
+		if mode.Peek() != markdownSource {
+			mode.Set(markdownSource)
+		}
+		st := ensureSource()
+		st.Run(editor.ToggleSoftWrap)
+		wrapped.Set(!wrapped.Peek())
+	}
+	onCopy := func() {
+		writeClipboardText(raw)
+		if a != nil {
+			a.Notify(app.NoticeInfo, "已复制全文", "")
+		}
+	}
+	mgo.Shortcut(mgo.Ctrl, mgo.KeyF, onFind)
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(colPreviewBg),
 	).Children(func() {
-		previewMarkdownToolbar(mode)
+		previewMarkdownToolbar(a, v, mode, wrapped, onFind, onWrap, onCopy)
 		mgo.TabPanels(mode,
 			func() { previewMarkdownArea(doc) },
 			func() {
-				if source == nil {
-					source = previewSourceState(name, raw, true)
-				}
-				previewSourceEditor(source)
+				previewSourceEditor(ensureSource())
 			},
 		)
 	})
@@ -137,15 +234,17 @@ func previewMarkdownView(text richtext.Text, name, raw string) {
 // previewMarkdownToolbar sits above a Markdown document and carries the
 // rendered/source switch. Assistive technology sees a radio group whose
 // checked segment is the view on screen.
-func previewMarkdownToolbar(mode *mgo.Signal[int]) mgo.Element {
+func previewMarkdownToolbar(a *app.App, v *app.Viewer, mode *mgo.Signal[int], wrapped *mgo.Signal[bool], onFind, onWrap, onCopy func()) mgo.Element {
 	return mgo.Row().Style(
 		s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Gap(8), s.Padding(6, 12),
 		s.Background(colPreviewBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
 	).Children(func() {
 		mgo.Text("Markdown").Style(
 			s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted),
-			s.SingleLine(true), s.Grow(1),
+			s.SingleLine(true),
 		)
+		previewTextActions(a, v, wrapped, onFind, onWrap, onCopy)
+		mgo.Spacer()
 		mgo.Segmented(mode, "预览", "源码").Label("Markdown 查看方式")
 	})
 }

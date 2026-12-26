@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 
+	mygo "github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	mgo "github.com/egoist/mygo/ui"
 
@@ -17,6 +18,7 @@ func viewerRootFor(a *app.App, v *app.Viewer, onClosed func()) func() {
 		applyExplorerTheme()
 		installNotices(a, "", false)
 		ctrl := newPreviewController(v)
+		native := mygo.CurrentWindow()
 		mgo.OnCleanup(func() {
 			if onClosed != nil {
 				onClosed()
@@ -29,6 +31,23 @@ func viewerRootFor(a *app.App, v *app.Viewer, onClosed func()) func() {
 				ctrl.ExitFullscreen()
 			}
 		})
+		mgo.Shortcut(mgo.Ctrl, mgo.KeyW, func() {
+			if native != nil && !native.IsDestroyed() {
+				native.Close()
+			}
+		})
+		if native != nil {
+			mgo.Watch(func() string {
+				if p := v.Preview.Get(); p != nil && p.Name != "" {
+					return p.Name + " — Linux File Look"
+				}
+				return ""
+			}, func(title, _ string) {
+				if title != "" && !native.IsDestroyed() {
+					native.SetTitle(title)
+				}
+			})
+		}
 		previewPane(a, v, ctrl)
 	}
 }
@@ -93,9 +112,15 @@ func previewHeader(a *app.App, v *app.Viewer) {
 			})
 		})
 		mgo.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+			headerTip := func() string {
+				if p := v.Preview.Get(); p != nil && p.Path != "" {
+					return p.Path
+				}
+				return headerName()
+			}
 			mgo.Text(headerName).Style(
 				s.Width(s.Fill), s.FontWeight(s.Semibold), s.SingleLine(true), s.NoWrap(true),
-			).Tooltip(headerName)
+			).Tooltip(headerTip)
 			mgo.Show(func() bool {
 				p := v.Preview.Get()
 				return p != nil && p.HasEntry
@@ -114,6 +139,21 @@ func previewHeader(a *app.App, v *app.Viewer) {
 					}
 					return sub
 				}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill), s.SingleLine(true))
+			})
+		})
+		mgo.Show(func() bool {
+			p := v.Preview.Get()
+			return p != nil && p.HasEntry && p.Path != ""
+		}, func() {
+			mgo.Button("").Label("复制远程路径").Tooltip("复制完整远程路径").
+				OnClick(func() {
+					if p := v.Preview.Peek(); p != nil && p.Path != "" {
+						writeClipboardText(p.Path)
+						a.Notify(app.NoticeInfo, "已复制远程路径", p.Path)
+					}
+				}).
+				Style(styleGhostIconButton).Children(func() {
+				mgo.Icon(icoLink).Style(s.FontSize(16), s.NoShrink(true))
 			})
 		})
 		// Download is available from the header for ready content too; the

@@ -108,9 +108,9 @@ func previewContent(a *app.App, v *app.Viewer, c *previewController, p *app.Prev
 	case app.PreviewReady:
 		switch p.Kind {
 		case app.PreviewText:
-			previewTextView(p)
+			previewTextView(a, v, p)
 		case app.PreviewImage:
-			previewImageView(p)
+			previewImageView(a, v, p)
 		case app.PreviewVideo:
 			previewVideoView(c, p)
 		default:
