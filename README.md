@@ -1,12 +1,44 @@
-# Linux File Look
+<p align="center">
+  <img src="resources/icon.png" width="104" height="104" alt="Linux File Look icon" />
+</p>
 
-[![CI](https://github.com/a145789/linux-file-look/actions/workflows/ci.yml/badge.svg)](https://github.com/a145789/linux-file-look/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/a145789/linux-file-look?sort=semver)](https://github.com/a145789/linux-file-look/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<h1 align="center">Linux File Look</h1>
 
-一个轻量的 Windows 64 位桌面工具，用来**像逛本地文件夹一样查看 Linux 服务器上的文件**。
+<p align="center">
+  <a href="https://github.com/a145789/linux-file-look/actions/workflows/ci.yml"><img src="https://github.com/a145789/linux-file-look/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/a145789/linux-file-look/releases/latest"><img src="https://img.shields.io/github/v/release/a145789/linux-file-look?sort=semver" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
+
+<p align="center">
+  一个轻量的 Windows 64 位桌面工具，用来<strong>像逛本地文件夹一样查看 Linux 服务器上的文件</strong>。
+</p>
+
+<p align="center">
+  <img src="docs/images/browser-list.png" alt="Linux File Look 列表视图界面" width="900" />
+</p>
 
 默认只读：普通浏览、预览和下载不会修改服务器上的文件，也不会自动执行命令。只有在以下三种主动操作时才会执行额外行为：**把本地文件/文件夹拖进窗口上传**、**在设置里主动开启图片缩略图**、**在文件夹上右键打开远程 Shell**。
+
+## 界面预览
+
+### 独立只读预览（代码高亮 / Markdown 排版 / 图片查看）
+
+<p align="center">
+  <img src="docs/images/preview-showcase.png" alt="独立只读预览窗口：代码高亮、Markdown 渲染与图片预览" width="900" />
+</p>
+
+### 大图标视图与深色模式
+
+| 大图标视图（浅色主题 + 图片缩略图） | 深色模式（跟随系统外观） |
+|---|---|
+| ![大图标视图（浅色主题）](docs/images/browser-grid.png) | ![深色模式大图标视图](docs/images/dark-mode.png) |
+
+### 设置（默认连接 / 可选缩略图 helper / 应用更新）
+
+<p align="center">
+  <img src="docs/images/settings.png" alt="Linux File Look 设置弹窗" width="760" />
+</p>
 
 ## 主要功能
 
