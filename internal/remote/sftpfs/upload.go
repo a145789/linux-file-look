@@ -46,9 +46,12 @@ func (c *Client) MkdirAll(ctx context.Context, dir string) error {
 	} else {
 		switch remote.KindOf(statErr) {
 		case remote.KindNotExist:
-			if _, mkErr := callWithContext(ctx, c, op, func() (struct{}, error) {
+			start := c.obs.begin()
+			_, mkErr := callWithContext(ctx, c, op, func() (struct{}, error) {
 				return struct{}{}, c.sftp.Mkdir(abs)
-			}, nil); mkErr == nil {
+			}, nil)
+			c.obs.record(op, start, 0, -1, mkErr)
+			if mkErr == nil {
 				return nil
 			} else if isFatalDirErr(mkErr) {
 				return mkErr
@@ -118,9 +121,11 @@ func (c *Client) ensureDir(ctx context.Context, dir string, final bool) error {
 	if remote.KindOf(statErr) != remote.KindNotExist {
 		return statErr
 	}
+	start := c.obs.begin()
 	_, err := callWithContext(ctx, c, op, func() (struct{}, error) {
 		return struct{}{}, c.sftp.Mkdir(dir)
 	}, nil)
+	c.obs.record(op, start, 0, -1, err)
 	if err != nil {
 		// A concurrent creation or a server that reports an existing entry
 		// as a generic failure: accept only if the path is a directory now.
@@ -150,19 +155,24 @@ func (c *Client) Create(ctx context.Context, p string) (remote.Writer, error) {
 	if err != nil {
 		return nil, err
 	}
+	start := c.obs.begin()
 	file, err := callWithContext(ctx, c, op, func() (*sftp.File, error) {
 		return c.sftp.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	}, closeSFTPFile)
 	if err != nil {
+		c.obs.record(op, start, 0, -1, err)
 		return nil, err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if file != nil {
 			go closeSFTPFile(file)
 		}
-		return nil, ctxError(op, ctxErr, nil)
+		cerr := ctxError(op, ctxErr, nil)
+		c.obs.record(op, start, 0, -1, cerr)
+		return nil, cerr
 	}
-	w := newFileWriter(ctx, file)
+	c.obs.record(op, start, 0, -1, nil)
+	w := newFileWriter(ctx, file, c.obs)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		_ = w.Close()
 		return nil, ctxError(op, ctxErr, nil)
@@ -183,9 +193,11 @@ func (c *Client) Remove(ctx context.Context, p string) error {
 	if err != nil {
 		return err
 	}
+	start := c.obs.begin()
 	_, err = callWithContext(ctx, c, op, func() (struct{}, error) {
 		return struct{}{}, c.sftp.Remove(abs)
 	}, nil)
+	c.obs.record(op, start, 0, -1, err)
 	return err
 }
 
@@ -202,15 +214,20 @@ func (c *Client) Lstat(ctx context.Context, p string) (remote.Entry, error) {
 	if err != nil {
 		return remote.Entry{}, err
 	}
+	start := c.obs.begin()
 	fi, err := callWithContext(ctx, c, op, func() (os.FileInfo, error) {
 		return c.sftp.Lstat(abs)
 	}, nil)
 	if err != nil {
+		c.obs.record(op, start, 0, -1, err)
 		return remote.Entry{}, err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return remote.Entry{}, ctxError(op, ctxErr, nil)
+		cerr := ctxError(op, ctxErr, nil)
+		c.obs.record(op, start, 0, -1, cerr)
+		return remote.Entry{}, cerr
 	}
+	c.obs.record(op, start, 0, -1, nil)
 	return entryFromInfo(abs, path.Base(abs), fi), nil
 }
 
@@ -231,6 +248,7 @@ func (c *Client) Rename(ctx context.Context, oldPath, newPath string) error {
 	if err != nil {
 		return err
 	}
+	start := c.obs.begin()
 	_, err = callWithContext(ctx, c, op, func() (struct{}, error) {
 		if rerr := c.sftp.PosixRename(oldAbs, newAbs); rerr != nil {
 			if isOpUnsupported(rerr) {
@@ -240,6 +258,7 @@ func (c *Client) Rename(ctx context.Context, oldPath, newPath string) error {
 		}
 		return struct{}{}, nil
 	}, nil)
+	c.obs.record(op, start, 0, -1, err)
 	return err
 }
 
@@ -261,9 +280,11 @@ func (c *Client) RenameNoReplace(ctx context.Context, oldPath, newPath string) e
 	if err != nil {
 		return err
 	}
+	start := c.obs.begin()
 	_, err = callWithContext(ctx, c, op, func() (struct{}, error) {
 		return struct{}{}, c.sftp.Rename(oldAbs, newAbs)
 	}, nil)
+	c.obs.record(op, start, 0, -1, err)
 	return err
 }
 
@@ -291,6 +312,7 @@ func (c *Client) Replace(ctx context.Context, oldPath, newPath string) error {
 		}
 		return remote.Wrap(remote.KindOther, op, remote.ErrReplaceUnsupported)
 	}
+	start := c.obs.begin()
 	_, err = callWithContext(ctx, c, op, func() (struct{}, error) {
 		rerr := c.sftp.PosixRename(oldAbs, newAbs)
 		if isOpUnsupported(rerr) {
@@ -298,6 +320,7 @@ func (c *Client) Replace(ctx context.Context, oldPath, newPath string) error {
 		}
 		return struct{}{}, rerr
 	}, nil)
+	c.obs.record(op, start, 0, -1, err)
 	return err
 }
 
@@ -324,6 +347,7 @@ type writeResult struct {
 type fileWriter struct {
 	ctx      context.Context
 	file     *sftp.File
+	obs      *opObserver
 	stop     func() bool
 	stopOnce sync.Once
 
@@ -336,10 +360,11 @@ type fileWriter struct {
 	closeDone    chan struct{}
 }
 
-func newFileWriter(ctx context.Context, file *sftp.File) *fileWriter {
+func newFileWriter(ctx context.Context, file *sftp.File, obs *opObserver) *fileWriter {
 	w := &fileWriter{
 		ctx:         ctx,
 		file:        file,
+		obs:         obs,
 		closeSignal: make(chan struct{}),
 		closeDone:   make(chan struct{}),
 	}
@@ -374,10 +399,12 @@ func (w *fileWriter) startFileClose() {
 	file := w.file
 	w.mu.Unlock()
 	go func() {
+		start := w.obs.begin()
 		err := file.Close()
 		if err != nil {
 			err = classifySessionError("close", err)
 		}
+		w.obs.record("close", start, 0, -1, err)
 		w.mu.Lock()
 		w.closeErr = err
 		close(w.closeDone)
@@ -462,6 +489,7 @@ func (w *fileWriter) Write(p []byte) (int, error) {
 	signal := w.closeSignal
 	w.mu.Unlock()
 
+	start := w.obs.begin()
 	scratch := make([]byte, len(p))
 	copy(scratch, p)
 	done := make(chan writeResult)
@@ -491,23 +519,35 @@ func (w *fileWriter) Write(p []byte) (int, error) {
 			n = len(p)
 		}
 		if ctxErr := w.ctx.Err(); ctxErr != nil {
-			return n, ctxError(op, ctxErr, res.err)
+			cerr := ctxError(op, ctxErr, res.err)
+			w.obs.record(op, start, int64(n), -1, cerr)
+			return n, cerr
 		}
 		if w.isClosing() {
-			return n, errWriterClosed(op)
+			cerr := errWriterClosed(op)
+			w.obs.record(op, start, int64(n), -1, cerr)
+			return n, cerr
 		}
 		if res.err != nil {
 			var classified *remote.Error
 			if errors.As(res.err, &classified) {
+				w.obs.record(op, start, int64(n), -1, res.err)
 				return n, res.err
 			}
-			return n, classifySessionError(op, res.err)
+			cerr := classifySessionError(op, res.err)
+			w.obs.record(op, start, int64(n), -1, cerr)
+			return n, cerr
 		}
+		w.obs.record(op, start, int64(n), -1, nil)
 		return n, nil
 	case <-w.ctx.Done():
-		return 0, ctxError(op, w.ctx.Err(), nil)
+		cerr := ctxError(op, w.ctx.Err(), nil)
+		w.obs.record(op, start, 0, -1, cerr)
+		return 0, cerr
 	case <-signal:
-		return 0, errWriterClosed(op)
+		cerr := errWriterClosed(op)
+		w.obs.record(op, start, 0, -1, cerr)
+		return 0, cerr
 	}
 }
 

@@ -8,7 +8,7 @@ package sftpfs_test
 //
 // The matrix dimensions can be narrowed with environment variables:
 //
-//	LFL_WAN_OPS    comma list: download,stream       (default "download,stream")
+//	LFL_WAN_OPS    comma list: download,stream,upload (default "download,stream")
 //	LFL_WAN_RTTS   comma list of RTT milliseconds    (default "50,100,200")
 //	LFL_WAN_RATES  comma list of Mbps per direction  (default "20,50,100")
 //	LFL_WAN_SIZE   bytes, accepts KiB/MiB suffix     (default "4MiB")
@@ -741,6 +741,84 @@ func humanBytes(n int64) string {
 	}
 }
 
+func newWANUploadFixture(b *testing.B, rtt time.Duration, mbps float64) *wanProxy {
+	b.Helper()
+	vfs := newMemVFS()
+	vfs.writable = true
+	srv := newTestServer(b, vfs)
+	proxy, err := newWANProxy(srv.addr(), rtt, mbps)
+	if err != nil {
+		b.Fatalf("newWANProxy: %v", err)
+	}
+	b.Cleanup(proxy.Close)
+	return proxy
+}
+
+func runWANUpload(b *testing.B, host string, port int, size int64) transferMetrics {
+	b.Helper()
+	khPath := filepath.Join(b.TempDir(), "known_hosts")
+	cfg := startingConfigAt(host, port, "tester", "s3cret-password", khPath)
+	client, err := sftpfs.Dial(context.Background(), cfg, acceptAllPrompt().prompt)
+	if err != nil {
+		b.Fatalf("Dial: %v", err)
+	}
+	b.Cleanup(func() { _ = client.Close() })
+	ctx := context.Background()
+	chunk := make([]byte, 512<<10)
+	for i := range chunk {
+		chunk[i] = byte(i)
+	}
+	// Warm the session with one small file.
+	warmW, err := client.Create(ctx, "/home/tester/warm.part")
+	if err != nil {
+		b.Fatalf("Create warm: %v", err)
+	}
+	if _, err := warmW.Write(chunk[:64<<10]); err != nil {
+		b.Fatalf("Write warm: %v", err)
+	}
+	if err := warmW.Close(); err != nil {
+		b.Fatalf("Close warm: %v", err)
+	}
+	_ = client.Remove(ctx, "/home/tester/warm.part")
+
+	baseHeap, baseAlloc, stop := beginMeasure()
+	start := time.Now()
+	partPath := "/home/tester/upload.part"
+	finalPath := "/home/tester/upload.bin"
+	w, err := client.Create(ctx, partPath)
+	if err != nil {
+		b.Fatalf("Create: %v", err)
+	}
+	var total int64
+	var ttfb time.Duration
+	var ttfbBytes int64
+	for total < size {
+		step := int64(len(chunk))
+		if rem := size - total; rem < step {
+			step = rem
+		}
+		n, werr := w.Write(chunk[:step])
+		if werr != nil {
+			b.Fatalf("Write after %d bytes: %v", total, werr)
+		}
+		if total == 0 {
+			ttfb = time.Since(start)
+			ttfbBytes = int64(n)
+		}
+		total += int64(n)
+	}
+	if err := w.Close(); err != nil {
+		b.Fatalf("Close: %v", err)
+	}
+	if err := client.RenameNoReplace(ctx, partPath, finalPath); err != nil {
+		b.Fatalf("RenameNoReplace: %v", err)
+	}
+	elapsed := time.Since(start)
+	peak, allocBytes, allocs := finishHeap(baseHeap, baseAlloc, stop)
+	_ = client.Remove(ctx, finalPath)
+	return transferMetrics{elapsed: elapsed, ttfb: ttfb, ttfbBytes: ttfbBytes, bytes: total, peakHeap: peak, allocBytes: allocBytes, allocs: allocs}
+}
+
 func BenchmarkWANMatrix(b *testing.B) {
 	size := envSize("LFL_WAN_SIZE", "4MiB")
 	ops := envList("LFL_WAN_OPS", "download,stream")
@@ -752,7 +830,12 @@ func BenchmarkWANMatrix(b *testing.B) {
 			for _, rateMbps := range rates {
 				name := fmt.Sprintf("%s/rtt%dms/rate%dmbps", op, rttMs, rateMbps)
 				b.Run(name, func(b *testing.B) {
-					_, proxy := newWANFixture(b, time.Duration(rttMs)*time.Millisecond, float64(rateMbps), size)
+					var proxy *wanProxy
+					if op == "upload" {
+						proxy = newWANUploadFixture(b, time.Duration(rttMs)*time.Millisecond, float64(rateMbps))
+					} else {
+						_, proxy = newWANFixture(b, time.Duration(rttMs)*time.Millisecond, float64(rateMbps), size)
+					}
 					host, port := proxy.hostPort()
 					var last transferMetrics
 					b.ResetTimer()
@@ -762,6 +845,8 @@ func BenchmarkWANMatrix(b *testing.B) {
 							last = runWANDownload(b, host, port, size)
 						case "stream":
 							last = runWANStream(b, host, port, size)
+						case "upload":
+							last = runWANUpload(b, host, port, size)
 						default:
 							b.Fatalf("unknown op %q", op)
 						}

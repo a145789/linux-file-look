@@ -492,3 +492,67 @@ func TestListSkipsInvalidEntryNames(t *testing.T) {
 		t.Fatal("List dropped the valid injected entry along with invalid names")
 	}
 }
+
+func TestUploadConcurrentMultiChunkAndClientStats(t *testing.T) {
+	_, client := dialWritableFixture(t)
+	ctx := context.Background()
+
+	// Write 1.5 MiB in three 512 KiB chunks (exceeds 32 KiB packet size so
+	// pkg/sftp exercises UseConcurrentWrites on every chunk).
+	const chunkSize = 512 << 10
+	const totalSize = 3 * chunkSize
+	want := make([]byte, totalSize)
+	for i := range want {
+		want[i] = byte((i*31 + i>>8) & 0xff)
+	}
+
+	w, err := client.Create(ctx, "/concurrent.part")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for off := 0; off < totalSize; off += chunkSize {
+		n, werr := w.Write(want[off : off+chunkSize])
+		if werr != nil || n != chunkSize {
+			t.Fatalf("Write off=%d: n=%d err=%v", off, n, werr)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+	if err := client.RenameNoReplace(ctx, "/concurrent.part", "/concurrent.bin"); err != nil {
+		t.Fatalf("RenameNoReplace: %v", err)
+	}
+
+	entry, err := client.Stat(ctx, "/concurrent.bin")
+	if err != nil || entry.Size != totalSize {
+		t.Fatalf("Stat uploaded: %+v err=%v", entry, err)
+	}
+
+	r, err := client.Open(ctx, "/concurrent.bin")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	readBuf := make([]byte, totalSize)
+	n, rerr := r.ReadAt(readBuf, 0)
+	if (rerr != nil && rerr.Error() != "EOF") || n != totalSize {
+		t.Fatalf("ReadAt: n=%d err=%v", n, rerr)
+	}
+	_ = r.Close()
+	if !bytes.Equal(readBuf, want) {
+		t.Fatal("read-back bytes mismatch")
+	}
+
+	st := client.Stats()
+	if st.BytesWritten != totalSize {
+		t.Fatalf("Stats.BytesWritten = %d, want %d", st.BytesWritten, totalSize)
+	}
+	if st.BytesRead != totalSize {
+		t.Fatalf("Stats.BytesRead = %d, want %d", st.BytesRead, totalSize)
+	}
+	if st.Errors != 0 {
+		t.Fatalf("Stats.Errors = %d, want 0", st.Errors)
+	}
+	if st.Ops < 6 {
+		t.Fatalf("Stats.Ops = %d, want >= 6", st.Ops)
+	}
+}

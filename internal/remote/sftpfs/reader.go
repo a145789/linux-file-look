@@ -74,14 +74,20 @@ func (r *fileReader) startFileClose() {
 	file := r.file
 	r.mu.Unlock()
 	go func() {
+		var obs *opObserver
+		if r.client != nil {
+			obs = r.client.obs
+		}
+		start := obs.begin()
 		err := file.Close()
-		r.mu.Lock()
 		if err != nil && (r.ctx.Err() != nil || r.client == nil || r.client.closed.Load() || isConnLost(err)) {
 			// The handle was only closed to honor cancellation or transport
 			// teardown (or the transport was already gone); the local handle is
 			// released even if the CLOSE request could not reach the server.
 			err = nil
 		}
+		obs.record("close", start, 0, -1, err)
+		r.mu.Lock()
 		r.closeErr = err
 		r.mu.Unlock()
 	}()
@@ -154,6 +160,11 @@ func (r *fileReader) ReadAt(p []byte, off int64) (int, error) {
 	// the caller may immediately reuse p while the worker is still blocked;
 	// scratch is then simply discarded when the worker finishes. Only the
 	// caller copies into p, after receiving a completed result.
+	var obs *opObserver
+	if r.client != nil {
+		obs = r.client.obs
+	}
+	start := obs.begin()
 	scratch := make([]byte, len(p))
 	done := make(chan readResult)
 	go func() {
@@ -188,28 +199,41 @@ func (r *fileReader) ReadAt(p []byte, off int64) (int, error) {
 		}
 		copy(p, res.data[:n])
 		if ctxErr := r.ctx.Err(); ctxErr != nil {
-			return n, ctxError(op, ctxErr, res.err)
+			cerr := ctxError(op, ctxErr, res.err)
+			obs.record(op, start, int64(n), -1, cerr)
+			return n, cerr
 		}
 		if r.isClosing() {
-			return n, errReaderClosed(op)
+			cerr := errReaderClosed(op)
+			obs.record(op, start, int64(n), -1, cerr)
+			return n, cerr
 		}
 		if res.err != nil {
 			// A bare io.EOF after the shared client was closed is the write
 			// path failing on a dead channel, not a normal end of file.
 			if isNormalEOF(res.err) && !(r.client != nil && r.client.closed.Load()) {
+				obs.record(op, start, int64(n), -1, res.err)
 				return n, res.err
 			}
 			var classified *remote.Error
 			if errors.As(res.err, &classified) {
+				obs.record(op, start, int64(n), -1, res.err)
 				return n, res.err
 			}
-			return n, classifySessionError(op, res.err)
+			cerr := classifySessionError(op, res.err)
+			obs.record(op, start, int64(n), -1, cerr)
+			return n, cerr
 		}
+		obs.record(op, start, int64(n), -1, nil)
 		return n, nil
 	case <-r.ctx.Done():
-		return 0, ctxError(op, r.ctx.Err(), nil)
+		cerr := ctxError(op, r.ctx.Err(), nil)
+		obs.record(op, start, 0, -1, cerr)
+		return 0, cerr
 	case <-signal:
-		return 0, errReaderClosed(op)
+		cerr := errReaderClosed(op)
+		obs.record(op, start, 0, -1, cerr)
+		return 0, cerr
 	}
 }
 

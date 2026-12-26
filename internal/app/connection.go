@@ -565,6 +565,7 @@ func (a *App) beginConnectForWindow(profile config.Connection, creds sessionCred
 		KeyPassphrase:  creds.passphrase,
 		KnownHostsPath: a.knownHostsPath,
 		Timeout:        a.dialTimeout,
+		Logger:         a.logger,
 	}
 	prompt := a.makeHostKeyPromptForWindow(gen, windowID)
 	a.background.Add(1)

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"os"
 	"path"
@@ -82,6 +83,7 @@ type Config struct {
 	KeyPassphrase  string
 	KnownHostsPath string
 	Timeout        time.Duration
+	Logger         *log.Logger // optional; receives rate-limited slow-op logs
 }
 
 // String implements fmt.Stringer with secrets redacted.
@@ -153,6 +155,8 @@ type Client struct {
 
 	keyMu     sync.RWMutex
 	serverKey ssh.PublicKey
+
+	obs *opObserver
 }
 
 var (
@@ -204,6 +208,14 @@ func (c *Client) setServerKey(key ssh.PublicKey) {
 	c.keyMu.Unlock()
 }
 
+// Stats returns a snapshot of SFTP operation counters for this client.
+func (c *Client) Stats() ClientStats {
+	if c == nil {
+		return ClientStats{}
+	}
+	return c.obs.stats()
+}
+
 // closeTransport closes the SSH transport and SFTP session once. The
 // keepalive goroutine calls it with waitKeepalive=false so it never waits on
 // itself; external Close calls wait for that goroutine to exit.
@@ -212,6 +224,7 @@ func (c *Client) closeTransport(waitKeepalive bool) error {
 		return nil
 	}
 	c.closeOnce.Do(func() {
+		start := c.obs.begin()
 		c.closed.Store(true)
 		if c.keepaliveStop != nil {
 			close(c.keepaliveStop)
@@ -225,6 +238,7 @@ func (c *Client) closeTransport(waitKeepalive bool) error {
 			// purely local and its secondary error is not useful.
 			_ = c.sftp.Close()
 		}
+		c.obs.record("close", start, 0, -1, c.closeErr)
 	})
 	if waitKeepalive && c.keepaliveDone != nil {
 		<-c.keepaliveDone
@@ -289,7 +303,7 @@ func Dial(ctx context.Context, cfg Config, prompt HostKeyPrompt) (*Client, error
 	}
 
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	client := &Client{}
+	client := &Client{obs: newOpObserver(cfg.Logger)}
 	state := &hostKeyState{}
 	hostKeyCallback := makeHostKeyCallback(hostKeyCallbackParams{
 		host:           host,
@@ -343,7 +357,7 @@ func Dial(ctx context.Context, cfg Config, prompt HostKeyPrompt) (*Client, error
 	}
 	sshClient := ssh.NewClient(sshConn, chans, reqs)
 
-	sftpClient, err := sftp.NewClient(sshClient)
+	sftpClient, err := sftp.NewClient(sshClient, sftp.UseConcurrentWrites(true))
 	if err != nil {
 		_ = sshClient.Close()
 		return fail("sftp-init", err)
@@ -519,15 +533,20 @@ func readPrivateKeyFile(path string) ([]byte, error) {
 func (c *Client) RealPath(ctx context.Context, p string) (string, error) {
 	ctx = normalizeContext(ctx)
 	const op = "realpath"
+	start := c.obs.begin()
 	res, err := callWithContext(ctx, c, op, func() (string, error) {
 		return c.sftp.RealPath(p)
 	}, nil)
 	if err != nil {
+		c.obs.record(op, start, 0, -1, err)
 		return "", err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", ctxError(op, ctxErr, nil)
+		cerr := ctxError(op, ctxErr, nil)
+		c.obs.record(op, start, 0, -1, cerr)
+		return "", cerr
 	}
+	c.obs.record(op, start, 0, -1, nil)
 	return normalizeAbsPath(res), nil
 }
 
@@ -548,6 +567,7 @@ func (c *Client) List(ctx context.Context, dir string) ([]remote.Entry, error) {
 		return nil, ctxError(op, err, nil)
 	}
 
+	start := c.obs.begin()
 	infos, err := callWithContext(ctx, c, op, func() ([]os.FileInfo, error) {
 		// Drive pkg/sftp's directory read with a background context inside the
 		// worker. Aborting ReadDirContext mid-OPENDIR can leave a late handle
@@ -558,15 +578,22 @@ func (c *Client) List(ctx context.Context, dir string) ([]remote.Entry, error) {
 	}, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxError(op, ctxErr, err)
+			cerr := ctxError(op, ctxErr, err)
+			c.obs.record(op, start, 0, -1, cerr)
+			return nil, cerr
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, ctxError(op, err, nil)
+			cerr := ctxError(op, err, nil)
+			c.obs.record(op, start, 0, -1, cerr)
+			return nil, cerr
 		}
+		c.obs.record(op, start, 0, -1, err)
 		return nil, err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, ctxError(op, ctxErr, nil)
+		cerr := ctxError(op, ctxErr, nil)
+		c.obs.record(op, start, 0, -1, cerr)
+		return nil, cerr
 	}
 
 	prefix := abs
@@ -584,6 +611,7 @@ func (c *Client) List(ctx context.Context, dir string) ([]remote.Entry, error) {
 	slices.SortFunc(entries, func(a, b remote.Entry) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
+	c.obs.record(op, start, 0, len(entries), nil)
 	return entries, nil
 }
 
@@ -598,15 +626,20 @@ func (c *Client) Stat(ctx context.Context, p string) (remote.Entry, error) {
 	if err != nil {
 		return remote.Entry{}, err
 	}
+	start := c.obs.begin()
 	fi, err := callWithContext(ctx, c, op, func() (fs.FileInfo, error) {
 		return c.sftp.Stat(abs)
 	}, nil)
 	if err != nil {
+		c.obs.record(op, start, 0, -1, err)
 		return remote.Entry{}, err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return remote.Entry{}, ctxError(op, ctxErr, nil)
+		cerr := ctxError(op, ctxErr, nil)
+		c.obs.record(op, start, 0, -1, cerr)
+		return remote.Entry{}, cerr
 	}
+	c.obs.record(op, start, 0, -1, nil)
 	return entryFromInfo(abs, path.Base(abs), fi), nil
 }
 
@@ -622,18 +655,23 @@ func (c *Client) Open(ctx context.Context, p string) (remote.Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	start := c.obs.begin()
 	file, err := callWithContext(ctx, c, op, func() (*sftp.File, error) {
 		return c.sftp.Open(abs)
 	}, closeSFTPFile)
 	if err != nil {
+		c.obs.record(op, start, 0, -1, err)
 		return nil, err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if file != nil {
 			go closeSFTPFile(file)
 		}
-		return nil, ctxError(op, ctxErr, nil)
+		cerr := ctxError(op, ctxErr, nil)
+		c.obs.record(op, start, 0, -1, cerr)
+		return nil, cerr
 	}
+	c.obs.record(op, start, 0, -1, nil)
 	r := newFileReader(ctx, file, c)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		_ = r.Close()

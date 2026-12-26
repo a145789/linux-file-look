@@ -106,7 +106,7 @@ func (p *EmbeddedProvider) Start(ctx context.Context, cfg ConnectConfig) (Sessio
 	if err != nil {
 		return nil, err
 	}
-	sf, err := sftp.NewClient(sshClient)
+	sf, err := sftp.NewClient(sshClient, sftp.UseConcurrentWrites(true))
 	if err != nil {
 		return nil, fmt.Errorf("start companion SFTP: %w", err)
 	}
