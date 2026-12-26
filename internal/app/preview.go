@@ -761,7 +761,7 @@ func (v *Viewer) startAudio(fs remote.FS) {
 	a := v.app
 	entry := v.entry
 	base := previewBase(entry, v.ordinary)
-	token, err := a.stream.Activate(a.videoStreamFS(fs, entry), entry.Path, entry.Size)
+	token, err := a.stream.ActivateCached(a.videoStreamFS(fs, entry), entry.Path, entry.Size, a.streamCacheKey(entry))
 	if err != nil {
 		m := base
 		m.Phase = PreviewError
