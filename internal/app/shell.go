@@ -13,12 +13,13 @@ import (
 // independent of browser tabs and preview viewers: closing it ends only its
 // SSH shell channel. All fields except Conn are owned by the UI thread.
 type ShellSession struct {
-	app    *App
-	ID     string
-	Dir    string
-	Conn   remote.ShellConn
-	order  int
-	closed bool
+	app       *App
+	ID        string
+	Dir       string
+	HostLabel string
+	Conn      remote.ShellConn
+	order     int
+	closed    bool
 }
 
 // SetShellHooks installs the UI layer's callbacks for opening and closing
@@ -54,6 +55,10 @@ func (a *App) OpenShell(dir string) error {
 		return errors.New("连接尚未就绪")
 	}
 	gen := a.gen
+	hostLabel := ""
+	if a.activeProfile != nil {
+		hostLabel = a.activeProfile.Username + "@" + a.activeProfile.Host
+	}
 
 	a.background.Add(1)
 	go func() {
@@ -83,11 +88,12 @@ func (a *App) OpenShell(dir string) error {
 			}
 			a.shellSeq++
 			s := &ShellSession{
-				app:   a,
-				ID:    a.makeID("shell"),
-				Dir:   dir,
-				Conn:  conn,
-				order: a.shellSeq,
+				app:       a,
+				ID:        a.makeID("shell"),
+				Dir:       dir,
+				HostLabel: hostLabel,
+				Conn:      conn,
+				order:     a.shellSeq,
 			}
 			a.shells[s.ID] = s
 			a.logf("shell opened id=%s dir=%q", s.ID, dir)

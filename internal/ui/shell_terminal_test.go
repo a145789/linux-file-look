@@ -11,6 +11,7 @@ import (
 
 	mgo "github.com/egoist/mygo/ui"
 
+	"linux-file-look/internal/app"
 	"linux-file-look/internal/config"
 	"linux-file-look/internal/remote"
 )
@@ -187,4 +188,13 @@ func TestShellMenuIsDisabledWithoutConnection(t *testing.T) {
 	}
 	tt.CloseMenu()
 	tt.Frame()
+}
+
+func TestShellWindowTitle(t *testing.T) {
+	if got := shellWindowTitle(&app.ShellSession{HostLabel: "alice@server", Dir: "/var/log"}); got != "Shell — alice@server — /var/log" {
+		t.Fatalf("shellWindowTitle with host = %q", got)
+	}
+	if got := shellWindowTitle(&app.ShellSession{Dir: "/tmp"}); got != "Shell — /tmp" {
+		t.Fatalf("shellWindowTitle without host = %q", got)
+	}
 }

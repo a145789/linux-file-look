@@ -64,6 +64,8 @@ type Config struct {
 	VideoMuted  bool     `json:"video_muted,omitempty"`
 	// LastDownloadDir remembers the last local folder chosen in the Save dialog.
 	LastDownloadDir string `json:"last_download_dir,omitempty"`
+	// HelperPromptDismissed hides the Large Icons discovery banner for the optional helper.
+	HelperPromptDismissed bool `json:"helper_prompt_dismissed,omitempty"`
 }
 
 // UpdateConfig controls automatic and silent application updates.

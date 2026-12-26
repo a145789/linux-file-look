@@ -388,10 +388,11 @@ type App struct {
 	UploadPrompt      *ui.Signal[*UploadPrompt]
 	Banner            *ui.Signal[*Banner]
 	Notice            *ui.Signal[*Notice]
-	ThumbnailState    *ui.Signal[ThumbnailStatus]
-	ThumbnailQuality  *ui.Signal[string]
-	ThumbnailRevision *ui.Signal[uint64]
-	UpdateState       *ui.Signal[UpdateStatus]
+	ThumbnailState        *ui.Signal[ThumbnailStatus]
+	ThumbnailQuality      *ui.Signal[string]
+	ThumbnailRevision     *ui.Signal[uint64]
+	HelperPromptDismissed *ui.Signal[bool]
+	UpdateState           *ui.Signal[UpdateStatus]
 	PendingHostKey    *ui.Signal[*HostKeyRequest]
 	CanBack           *ui.Signal[bool]
 	CanForward        *ui.Signal[bool]
@@ -471,10 +472,11 @@ func New(opts Options) (*App, error) {
 		UploadPrompt:        ui.NewSignal[*UploadPrompt](nil),
 		Banner:              ui.NewSignal[*Banner](nil),
 		Notice:              ui.NewSignal[*Notice](nil),
-		ThumbnailState:      ui.NewSignal(ThumbnailStatus{}),
-		ThumbnailQuality:    ui.NewSignal(config.ThumbnailQualityMedium),
-		ThumbnailRevision:   ui.NewSignal(uint64(0)),
-		UpdateState:         ui.NewSignal(UpdateStatus{}),
+		ThumbnailState:        ui.NewSignal(ThumbnailStatus{}),
+		ThumbnailQuality:      ui.NewSignal(config.ThumbnailQualityMedium),
+		ThumbnailRevision:     ui.NewSignal(uint64(0)),
+		HelperPromptDismissed: ui.NewSignal(cfg.HelperPromptDismissed),
+		UpdateState:           ui.NewSignal(UpdateStatus{}),
 		PendingHostKey:      ui.NewSignal[*HostKeyRequest](nil),
 		RetryAvailable:      ui.NewSignal(false),
 		Dropped:             ui.NewSignal(false),
@@ -751,6 +753,18 @@ func (a *App) SetLastDownloadDir(dir string) {
 	}
 	a.cfg.LastDownloadDir = dir
 	a.savePreference("last_download_dir")
+}
+
+// DismissHelperPrompt permanently hides the optional helper discovery banner.
+func (a *App) DismissHelperPrompt() {
+	if a == nil || a.closed || a.cfg.HelperPromptDismissed {
+		return
+	}
+	a.cfg.HelperPromptDismissed = true
+	if a.HelperPromptDismissed != nil {
+		a.HelperPromptDismissed.Set(true)
+	}
+	a.savePreference("helper_prompt_dismissed")
 }
 
 // ActiveBusySummary returns a human-readable Chinese summary of active

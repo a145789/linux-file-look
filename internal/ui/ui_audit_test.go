@@ -1143,7 +1143,7 @@ func TestSettingsCachePanelsKeepIdentityAndDisableWhenInactive(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("open settings: %v", err)
 	}
-	if err := tt.Click("启用缩略图 helper"); err != nil {
+	if err := tt.Click("启用远端加速与缩略图助手"); err != nil {
 		t.Fatalf("toggle helper on: %v", err)
 	}
 	if err := tt.Click("同意并启用"); err != nil {

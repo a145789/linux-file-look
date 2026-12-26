@@ -240,7 +240,7 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 								mgo.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Surface))
 								return
 							}
-							shellListPane(a, win, tab, connUI, dropOver, dragCtl)
+							shellListPane(a, win, tab, connUI, settingsUI, dropOver, dragCtl)
 						})
 					})
 				})

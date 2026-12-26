@@ -31,13 +31,13 @@ func TestSettingsDefaultConnectionSelectionPersists(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("open settings: %v", err)
 	}
-	if !tt.HasExactText("设置") || !tt.HasExactText("默认连接") || !tt.HasExactText("图片缩略图 helper") {
+	if !tt.HasExactText("设置") || !tt.HasExactText("默认连接") || !tt.HasExactText("远端加速与缩略图助手") {
 		t.Fatalf("settings sections missing; texts=%q", tt.Texts())
 	}
 	if !tt.HasExactText("不自动连接") {
 		t.Fatalf("default connection starts as 不自动连接; texts=%q", tt.Texts())
 	}
-	if sw, ok := tt.AccessByRole(mgo.RoleSwitch, "启用缩略图 helper"); !ok || !sw.Disabled {
+	if sw, ok := tt.AccessByRole(mgo.RoleSwitch, "启用远端加速与缩略图助手"); !ok || !sw.Disabled {
 		t.Fatalf("helper switch should be present and disabled before connecting: ok=%v info=%+v", ok, sw)
 	}
 	if err := tt.Click("默认连接"); err != nil {
@@ -145,7 +145,7 @@ func TestSettingsShowsHelperUnavailableStatusAndRetry(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("open settings: %v", err)
 	}
-	if err := tt.Click("启用缩略图 helper"); err != nil {
+	if err := tt.Click("启用远端加速与缩略图助手"); err != nil {
 		t.Fatalf("toggle helper on: %v", err)
 	}
 	if err := tt.Click("同意并启用"); err != nil {
@@ -159,7 +159,7 @@ func TestSettingsShowsHelperUnavailableStatusAndRetry(t *testing.T) {
 	if !tt.HasExactText("未运行") || !tt.HasText("未获取（helper 未运行）") || !tt.HasExactText("重试启用") {
 		t.Fatalf("failed helper status missing; texts=%q", tt.Texts())
 	}
-	if !tt.Checked("启用缩略图 helper") {
+	if !tt.Checked("启用远端加速与缩略图助手") {
 		t.Fatal("enabled preference should keep the switch on after a start failure")
 	}
 	p.mu.Lock()
@@ -217,7 +217,7 @@ func TestSettingsThumbnailQualitySelectorPersistsAndRestarts(t *testing.T) {
 		t.Fatalf("changing quality while disabled started helper %d times", p.startCount())
 	}
 	// Enable helper and switch to 低; helper should restart.
-	if err := tt.Click("启用缩略图 helper"); err != nil {
+	if err := tt.Click("启用远端加速与缩略图助手"); err != nil {
 		t.Fatalf("toggle helper on: %v", err)
 	}
 	if err := tt.Click("同意并启用"); err != nil {
@@ -242,6 +242,52 @@ func TestSettingsThumbnailQualitySelectorPersistsAndRestarts(t *testing.T) {
 	}
 	if err := tt.Click("完成"); err != nil {
 		t.Fatalf("close settings: %v", err)
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestLargeIconsHelperDiscoveryBannerAndDismiss(t *testing.T) {
+	fs := shellTestNewFS()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	fs.setDir("/home/u", append(fs.dirs["/home/u"], uiFileEntry("/home/u/photo.png", 100, now))...)
+	p := newUIThumbProvider(func(ctx context.Context, req thumbhelper.Request) (thumbhelper.Result, error) {
+		return thumbhelper.Result{Status: thumbhelper.StatusOK, Format: thumbhelper.FormatPNG, Width: 8, Height: 6, Data: uiThumbPNG(t)}, nil
+	})
+	h := uiThumbMount(t, fs, p, 1000, 720)
+	tt := h.tt
+	h.connect("sftp.example.test", "alice", 22)
+
+	// Banner stays hidden in list view.
+	if tt.HasText("开启可选远端助手可显示图片缩略图并加速浏览") {
+		t.Fatal("discovery banner should not show in list view")
+	}
+	if err := tt.Click("大图标视图"); err != nil {
+		t.Fatalf("switch to grid view: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("开启可选远端助手可显示图片缩略图并加速浏览") {
+		t.Fatalf("discovery banner missing in large icons view with images; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("前往设置"); err != nil {
+		t.Fatalf("click 前往设置: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasExactText("远端加速与缩略图助手") {
+		t.Fatalf("settings dialog did not open from banner; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("close settings: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("不再提示"); err != nil {
+		t.Fatalf("click 不再提示: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("开启可选远端助手可显示图片缩略图并加速浏览") {
+		t.Fatal("discovery banner did not hide after dismiss")
+	}
+	if !h.savedConfig().HelperPromptDismissed {
+		t.Fatal("HelperPromptDismissed was not persisted")
 	}
 	shellTestCheckDiagnostics(t, tt)
 }

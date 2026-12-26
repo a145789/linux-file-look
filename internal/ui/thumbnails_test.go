@@ -248,22 +248,22 @@ func TestShellThumbnailOptInConsentDialogAndDisable(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("open settings dialog: %v", err)
 	}
-	if !tt.HasExactText("设置") || !tt.HasExactText("默认连接") || !tt.HasExactText("图片缩略图 helper") {
+	if !tt.HasExactText("设置") || !tt.HasExactText("默认连接") || !tt.HasExactText("远端加速与缩略图助手") {
 		t.Fatalf("settings dialog missing sections; texts=%q", tt.Texts())
 	}
-	if tt.Checked("启用缩略图 helper") {
+	if tt.Checked("启用远端加速与缩略图助手") {
 		t.Fatal("helper switch should start off")
 	}
 	if p.startCount() != 0 {
 		t.Fatal("opening settings deployed helper")
 	}
-	if err := tt.Click("启用缩略图 helper"); err != nil {
+	if err := tt.Click("启用远端加速与缩略图助手"); err != nil {
 		t.Fatalf("toggle helper on: %v", err)
 	}
-	if !tt.HasText("应用将向此远端账号上传并执行固定程序，读取当前视图中可见的图片以生成缩略图，并在该账号私有目录写入缩略图缓存") {
+	if !tt.HasText("向当前普通用户账号的私有目录上传并执行固定只读程序") || !tt.HasText("读取当前可见图片生成缩略图，并在该账号私有目录写入缩略图缓存") {
 		t.Fatalf("consent text missing; texts=%q", tt.Texts())
 	}
-	if tt.Checked("启用缩略图 helper") {
+	if tt.Checked("启用远端加速与缩略图助手") {
 		t.Fatal("helper switch turned on before consent was confirmed")
 	}
 	if p.startCount() != 0 {
@@ -275,7 +275,7 @@ func TestShellThumbnailOptInConsentDialogAndDisable(t *testing.T) {
 	if p.startCount() != 0 {
 		t.Fatal("helper started after declining consent")
 	}
-	if err := tt.Click("启用缩略图 helper"); err != nil {
+	if err := tt.Click("启用远端加速与缩略图助手"); err != nil {
 		t.Fatalf("toggle helper on again: %v", err)
 	}
 	if err := tt.Click("同意并启用"); err != nil {
@@ -288,7 +288,7 @@ func TestShellThumbnailOptInConsentDialogAndDisable(t *testing.T) {
 	if p.startCount() != 1 {
 		t.Fatalf("helper starts = %d, want 1", p.startCount())
 	}
-	if !tt.Checked("启用缩略图 helper") {
+	if !tt.Checked("启用远端加速与缩略图助手") {
 		t.Fatal("helper switch should be on after enabling")
 	}
 	if !tt.HasExactText("运行中") || !tt.HasExactText("远端应用版本") || !tt.HasText("ui-build-1") {
@@ -301,7 +301,7 @@ func TestShellThumbnailOptInConsentDialogAndDisable(t *testing.T) {
 		t.Fatalf("cache usage not displayed; texts=%q", tt.Texts())
 	}
 	// Turning the switch off immediately restores icons and closes the helper.
-	if err := tt.Click("启用缩略图 helper"); err != nil {
+	if err := tt.Click("启用远端加速与缩略图助手"); err != nil {
 		t.Fatalf("toggle helper off: %v", err)
 	}
 	h.waitFor("thumbnail helper disabled", func() bool {
@@ -316,7 +316,7 @@ func TestShellThumbnailOptInConsentDialogAndDisable(t *testing.T) {
 		_, closed, _, _ := s.snapshot()
 		return closed
 	})
-	if tt.Checked("启用缩略图 helper") {
+	if tt.Checked("启用远端加速与缩略图助手") {
 		t.Fatal("helper switch should be off after disabling")
 	}
 	if err := tt.Click("完成"); err != nil {

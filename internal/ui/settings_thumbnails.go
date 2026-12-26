@@ -122,12 +122,21 @@ func (u *settingsUI) helperSection() {
 				mgo.Icon(icoPhoto).Style(s.FontSize(18), s.TextColor(s.Palette.Accent), s.NoShrink(true))
 			})
 			mgo.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-				mgo.Text("图片缩略图 helper").Style(s.FontSize(15), s.FontWeight(s.Semibold))
-				mgo.Text("关闭时列表和大图标视图里的图片显示原图标；启用后默认展示当前可见图片的缩略图，并用于只读的大图预览降采样、文本预检、流式读取（下载、拖出暂存与视频 Range）、目录流式列举及视频容器头探针。").Style(
-					s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45),
+				mgo.Text("远端加速与缩略图助手").Style(s.FontSize(15), s.FontWeight(s.Semibold))
+				mgo.Text("默认关闭；启用后全程只读，断线或停用自动停止并清理临时程序：").Style(
+					s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4),
 				)
+				mgo.Column().Style(s.Gap(2), s.Padding(2, 0, 0, 0)).Children(func() {
+					for _, line := range []string{
+						"• 在列表与大图标视图显示当前可见图片缩略图",
+						"• 远端降采样大图预览、快速预检文本与大目录流式列举",
+						"• 加速下载/拖出暂存（带 SHA-256 校验）与视频头探测预热",
+					} {
+						mgo.Text(line).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
+					}
+				})
 			})
-			mgo.Switch(u.helperOn, "启用缩略图 helper").
+			mgo.Switch(u.helperOn, "启用远端加速与缩略图助手").
 				Tooltip("启用后会在远端账号私有目录部署固定 helper，生成缩略图并只读加速大图预览、文本预检、流式读取、目录列举与视频头探测").
 				Disabled(func() bool { return !u.helperAvailable() }).
 				Style(s.NoShrink(true))
@@ -157,11 +166,18 @@ func (u *settingsUI) helperSection() {
 			).Children(func() {
 				mgo.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Start)).Children(func() {
 					mgo.Icon(icoShield).Style(s.FontSize(17), s.TextColor(s.Palette.Accent), s.NoShrink(true))
-					mgo.Text("确认启用可选缩略图 helper？").Style(s.FontWeight(s.Semibold))
+					mgo.Text("确认启用远端加速与缩略图助手？").Style(s.FontWeight(s.Semibold))
 				})
-				mgo.Text("我了解：应用将向此远端账号上传并执行固定程序，读取当前视图中可见的图片以生成缩略图，并在该账号私有目录写入缩略图缓存；此外，helper 还会用于只读的大图预览降采样、文本预检（快速判断文本/二进制并读取首段，不传输二进制正文）、流式读取（下载、拖出暂存与视频 Range，带内容摘要校验）、目录流式列举及视频容器头探针（仅读取有限头/尾字节并可在本地预热 moov），大图预览不写入缩略图缓存。仅在此连接上保存启用偏好；helper 构建变化后会再次询问。").Style(
-					s.FontSize(12.5), s.LineHeight(1.55),
-				)
+				mgo.Column().Style(s.Gap(3)).Children(func() {
+					for _, bullet := range []string{
+						"• 向当前普通用户账号的私有目录上传并执行固定只读程序（支持架构探测仅调用 uname -m）",
+						"• 读取当前可见图片生成缩略图，并在该账号私有目录写入缩略图缓存（大图预览不落盘）",
+						"• 只读执行大图预览降采样、文本预检（二进制不传正文）、带摘要校验的流式读取（下载/拖出/视频 Range）、目录流式列举与视频容器头探测（有限头/尾字节，moov 仅本地预热）",
+						"• 仅在此连接上保存启用偏好；停用或断线自动清理，helper 构建变更后会重新询问",
+					} {
+						mgo.Text(bullet).Style(s.FontSize(12), s.LineHeight(1.5))
+					}
+				})
 				mgo.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 					compactPrimaryButton("同意并启用", u.enable)
 					compactSecondaryButton("取消", func() { u.confirming.Set(false) })

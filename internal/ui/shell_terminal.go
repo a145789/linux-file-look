@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"fmt"
+
 	mygo "github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
@@ -9,13 +11,24 @@ import (
 	"linux-file-look/internal/app"
 )
 
+func shellWindowTitle(sess *app.ShellSession) string {
+	if sess == nil {
+		return "Shell"
+	}
+	if sess.HostLabel != "" {
+		return "Shell — " + sess.HostLabel + " — " + sess.Dir
+	}
+	return "Shell — " + sess.Dir
+}
+
 // shellWindowRoot is the root view of one remote shell window. Terminal
 // emulation comes from MyGo's terminal plugin (libghostty-vt); this view only
 // mounts it and owns the cleanup that ends the shell channel when the window
 // closes.
-func shellWindowRoot(sess *app.ShellSession, term *terminal.Terminal, onClosed func()) func() {
+func shellWindowRoot(sess *app.ShellSession, term *terminal.Terminal, exitedCode *mgo.Signal[*int], onClosed func()) func() {
 	return func() {
 		applyExplorerTheme()
+		native := mygo.CurrentWindow()
 		mgo.OnCleanup(func() {
 			if onClosed != nil {
 				onClosed()
@@ -23,7 +36,30 @@ func shellWindowRoot(sess *app.ShellSession, term *terminal.Terminal, onClosed f
 			_ = term.Close()
 			sess.Close()
 		})
-		terminal.View(term).Style(s.Width(s.Fill), s.Height(s.Fill)).Focus()
+		mgo.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
+			if exitedCode != nil {
+				mgo.Show(func() bool { return exitedCode.Get() != nil }, func() {
+					mgo.Row().Style(
+						s.Width(s.Fill), s.NoShrink(true), s.Padding(7, 12), s.Gap(8), s.Align(s.Center),
+						s.Background(colBannerWarnBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+					).Children(func() {
+						mgo.Icon(icoAlertTriangle).Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
+						mgo.Text(func() string {
+							if code := exitedCode.Get(); code != nil {
+								return fmt.Sprintf("远程 Shell 已退出（退出码 %d），内容仍可复制。", *code)
+							}
+							return ""
+						}).Style(s.FontSize(12.5), s.TextColor(s.Palette.Warning), s.Grow(1), s.MinWidth(0))
+						compactSecondaryButton("关闭窗口", func() {
+							if native != nil && !native.IsDestroyed() {
+								native.Close()
+							}
+						}).Style(s.Height(24), s.Padding(0, 10), s.FontSize(11.5))
+					})
+				})
+			}
+			terminal.View(term).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Focus()
+		})
 	}
 }
 
@@ -36,19 +72,27 @@ func (m *windowManager) onShellOpened(sess *app.ShellSession) {
 		return
 	}
 	pos := m.nextCascadePoint()
+	exitedCode := mgo.NewSignal[*int](nil)
 
-	// OnExit runs on the terminal's goroutine. Wait until the native window
-	// exists before closing it, and let the root cleanup close the session on
-	// the UI thread.
+	// OnExit runs on the terminal's goroutine. Clean exits (0) close the
+	// window automatically; non-zero exits keep the terminal readable so the
+	// user can copy error output before closing it.
 	var win *mygo.Window
 	ready := make(chan struct{})
 	term, err := terminal.New(terminal.Options{
 		Conn: sess.Conn,
-		OnExit: func(int) {
+		OnExit: func(code int) {
 			<-ready
-			if win != nil && !win.IsDestroyed() {
-				win.Close()
+			if code == 0 {
+				if win != nil && !win.IsDestroyed() {
+					win.Close()
+				}
+				return
 			}
+			exitCopy := code
+			m.post(func() {
+				exitedCode.Set(&exitCopy)
+			})
 		},
 	})
 	if err != nil {
@@ -58,13 +102,13 @@ func (m *windowManager) onShellOpened(sess *app.ShellSession) {
 	}
 
 	opts := mygo.WindowOptions{
-		Title:     "Shell — " + sess.Dir,
+		Title:     shellWindowTitle(sess),
 		Width:     920,
 		Height:    560,
 		MinWidth:  480,
 		MinHeight: 300,
 		Position:  &pos,
-		Content:   mgo.View(shellWindowRoot(sess, term, func() { m.forgetShell(sess.ID) })),
+		Content:   mgo.View(shellWindowRoot(sess, term, exitedCode, func() { m.forgetShell(sess.ID) })),
 	}
 	win = mygo.NewWindow(opts)
 	if win != nil && !win.IsDestroyed() {

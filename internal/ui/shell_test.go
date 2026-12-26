@@ -726,7 +726,7 @@ func TestShellFooterGroupsConnectManageAndSettings(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("open settings from the sidebar footer: %v", err)
 	}
-	if !tt.HasExactText("默认连接") || !tt.HasExactText("图片缩略图 helper") {
+	if !tt.HasExactText("默认连接") || !tt.HasExactText("远端加速与缩略图助手") {
 		t.Fatalf("sidebar 设置 did not open the settings dialog; texts=%q", tt.Texts())
 	}
 	tt.Key(0, mgo.KeyEscape)

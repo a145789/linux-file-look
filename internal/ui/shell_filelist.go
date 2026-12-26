@@ -11,6 +11,7 @@ import (
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
+	"linux-file-look/internal/preview"
 	"linux-file-look/internal/remote"
 )
 
@@ -35,7 +36,7 @@ const (
 	selectionSyncDebounce       = 120 * time.Millisecond
 )
 
-func shellListPane(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, connUI *connectionUI, dropOver *mgo.Signal[bool], dragCtl *fileDragController) {
+func shellListPane(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, connUI *connectionUI, settingsUI *settingsUI, dropOver *mgo.Signal[bool], dragCtl *fileDragController) {
 	// Mirror the table's selection into the tab. Watching Len with nil equal
 	// wakes on every set revision without allocating a key slice on every
 	// change; small selections sync immediately while large DragSelect sweeps
@@ -83,6 +84,26 @@ func shellListPane(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, conn
 				return tab.FilterOpen.Get() && a.Phase.Get() == app.PhaseConnected
 			}, func() {
 				shellFilterBar(tab)
+			})
+		}
+		if settingsUI != nil {
+			mgo.Show(func() bool {
+				if a.Phase.Get() != app.PhaseConnected || tab.ViewMode.Get() != app.ViewLargeIcons {
+					return false
+				}
+				if a.HelperPromptDismissed != nil && a.HelperPromptDismissed.Get() {
+					return false
+				}
+				st := a.ThumbnailState.Get()
+				if !st.Supported || st.Enabled {
+					return false
+				}
+				if ap := a.ActiveProfile.Get(); ap != nil && strings.EqualFold(strings.TrimSpace(ap.Username), "root") {
+					return false
+				}
+				return hasOrdinaryImageEntry(tab.Entries.Get())
+			}, func() {
+				shellHelperDiscoveryBanner(a, settingsUI)
 			})
 		}
 		mgo.DynamicOn(func() shellListState {
@@ -204,6 +225,29 @@ func shellBusyPane(text, spinnerLabel string) {
 			mgo.Spinner().Label(spinnerLabel)
 		})
 		mgo.Text(text).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
+	})
+}
+
+func hasOrdinaryImageEntry(entries []remote.Entry) bool {
+	for i := range entries {
+		if app.IsOrdinaryFile(entries[i]) && preview.Classify(entries[i].Name) == preview.KindImage {
+			return true
+		}
+	}
+	return false
+}
+
+func shellHelperDiscoveryBanner(a *app.App, settingsUI *settingsUI) {
+	mgo.Row().Style(
+		s.Width(s.Fill), s.NoShrink(true), s.Padding(7, 12), s.Gap(8), s.Align(s.Center),
+		s.Background(colAccentTint), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+	).Children(func() {
+		mgo.Icon(icoPhoto).Style(s.FontSize(15), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+		mgo.Text("开启可选远端助手可显示图片缩略图并加速浏览").Style(s.FontSize(12.5), s.Grow(1), s.MinWidth(0))
+		compactPrimaryButton("前往设置", func() { settingsUI.Open.Set(true) }).
+			Style(s.Height(24), s.Padding(0, 10), s.FontSize(11.5))
+		compactSecondaryButton("不再提示", func() { a.DismissHelperPrompt() }).
+			Style(s.Height(24), s.Padding(0, 10), s.FontSize(11.5))
 	})
 }
 
