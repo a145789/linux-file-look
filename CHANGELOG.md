@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
 ### Added
 
 - **图片预览交互增强**：支持滚轮/按钮缩放（25%–800%）、拖拽平移、双击切换适应/200%、`1:1` 原始像素查看、`← / →` 方向键切换同目录相邻图片，以及顶栏「复制图片」。
@@ -57,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **签名与静默自动更新**：基于 Ed25519 签名的 GitHub Releases 更新机制，支持增量 delta 更新、启动后与定期后台自动检查、后台静默下载安装（下次启动生效或一键重启）、异常启动自动回滚及设置界面管理。
 - **发布与 CI 基础设施**：提供 Windows 安装包（NSIS）、便携版 ZIP、PowerShell 一键安装脚本（`install.ps1`）、`SHA256SUMS` 校验清单以及 GitHub Actions 自动化构建与发版流程。
 
-[Unreleased]: https://github.com/a145789/linux-file-look/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/a145789/linux-file-look/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/a145789/linux-file-look/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/a145789/linux-file-look/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/a145789/linux-file-look/releases/tag/v0.1.0
