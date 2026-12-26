@@ -8,7 +8,9 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"io/fs"
+	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
@@ -1438,5 +1440,110 @@ func TestRefreshTextUpdatesModTimeAndMode(t *testing.T) {
 	got := v.Entry()
 	if got.Size != int64(len(newData)) || !got.ModTime.Equal(newMod) || got.Mode != 0o600 {
 		t.Fatalf("entry after RefreshText = %+v, want size=%d mod=%v mode=0600", got, len(newData), newMod)
+	}
+}
+
+func TestViewerAudioOpenStreamAndPlaybackFailed(t *testing.T) {
+	f := newViewerFixture(t)
+	a := f.a
+	mod := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	audioPath := f.home + "/track.mp3"
+	audioData := []byte("ID3\x04\x00\x00\x00\x00\x00\x00FAKE-MP3-AUDIO-DATA")
+	f.fsys.setFile(audioPath, audioData)
+	e := fileEntry(audioPath, audioData, mod)
+	f.fsys.setDir(f.home, e)
+	a.Refresh()
+	f.env.pumpUntil("audio dir ready", func() bool { return a.NavPhase.Peek() == NavReady && len(a.Entries.Peek()) == 1 })
+
+	var opened []*Viewer
+	var closed []*Viewer
+	a.SetViewerHooks(func(v *Viewer, created bool) {
+		if created {
+			opened = append(opened, v)
+		}
+	}, func(v *Viewer) {
+		closed = append(closed, v)
+	})
+
+	// Audio opens immediately without text preflight or video probe.
+	v := a.OpenViewer(e)
+	if v == nil {
+		t.Fatal("OpenViewer returned nil for audio entry")
+	}
+	if len(opened) != 1 || opened[0] != v {
+		t.Fatalf("opened hooks = %v, want [%v]", opened, v)
+	}
+	if v.Kind() != preview.KindAudio {
+		t.Fatalf("v.Kind() = %v, want KindAudio", v.Kind())
+	}
+	m := v.Preview.Peek()
+	if m == nil || m.Phase != PreviewReady || m.Kind != PreviewAudio || m.AudioURL == "" || m.Token == "" || m.VideoURL != "" || !m.CanDownload {
+		t.Fatalf("audio preview model = %+v", m)
+	}
+	if v.videoProbeCancel != nil {
+		t.Fatalf("audio viewer must not start video probe")
+	}
+	token, audioURL := m.Token, m.AudioURL
+
+	// Stream URL serves bytes with audio/mpeg Content-Type.
+	resp, err := http.Get(audioURL)
+	if err != nil {
+		t.Fatalf("GET audio URL: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != string(audioData) {
+		t.Fatalf("GET audio URL = (%d, %q), want (200, %q)", resp.StatusCode, body, audioData)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "audio/mpeg" {
+		t.Fatalf("audio Content-Type = %q, want audio/mpeg", ct)
+	}
+	f.env.pumpUntil("audio reader closed", func() bool { return f.fsys.allReadersClosed() })
+
+	// Foreign/stale token is ignored.
+	v.PlaybackFailed("wrong-token", errors.New("stale"))
+	if p := v.Preview.Peek(); p == nil || p.Phase != PreviewReady || p.Token != token {
+		t.Fatalf("stale PlaybackFailed changed audio viewer: %+v", p)
+	}
+
+	// Matching PlaybackFailed revokes token and publishes audio error state.
+	v.PlaybackFailed(token, errors.New("unsupported codec"))
+	em := v.Preview.Peek()
+	if em == nil || em.Phase != PreviewError || em.Kind != PreviewAudio {
+		t.Fatalf("audio error model = %+v", em)
+	}
+	if em.Message != "无法播放此音频（可能不支持该格式或缺少系统解码器）" {
+		t.Fatalf("audio error message = %q", em.Message)
+	}
+	if em.CanRetry || !em.CanDownload || em.Token != "" || em.AudioURL != "" {
+		t.Fatalf("unexpected audio error flags/fields: %+v", em)
+	}
+	if status, _ := httpGetOK(t, audioURL); status != 404 {
+		t.Fatalf("GET revoked audio URL status = %d, want 404", status)
+	}
+
+	// Close revokes token and cleans up viewer registration.
+	v2 := a.OpenViewer(e)
+	if v2 != v {
+		t.Fatalf("re-activating open audio viewer returned new instance")
+	}
+	v.Close()
+	if len(closed) != 1 || closed[0] != v || a.ViewerForPath(audioPath) != nil {
+		t.Fatalf("viewer close did not clean up: closed=%v path=%v", closed, a.ViewerForPath(audioPath))
+	}
+
+	// Reopen and verify Close revokes an active audio token directly.
+	v3 := a.OpenViewer(e)
+	if v3 == nil || v3 == v {
+		t.Fatalf("reopen after close failed: %v", v3)
+	}
+	m3 := v3.Preview.Peek()
+	if m3 == nil || m3.Phase != PreviewReady || m3.AudioURL == "" {
+		t.Fatalf("reopened audio preview = %+v", m3)
+	}
+	url3 := m3.AudioURL
+	v3.Close()
+	if status, _ := httpGetOK(t, url3); status != 404 {
+		t.Fatalf("GET audio URL after Close status = %d, want 404", status)
 	}
 }

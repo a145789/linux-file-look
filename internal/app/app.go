@@ -64,6 +64,7 @@ const (
 	PreviewText
 	PreviewImage
 	PreviewVideo
+	PreviewAudio
 	PreviewOther
 )
 
@@ -94,6 +95,7 @@ type PreviewModel struct {
 	ImageWidth   int
 	ImageHeight  int
 	VideoURL     string
+	AudioURL     string
 	Token        string
 	CanRetry     bool
 	CanDownload  bool

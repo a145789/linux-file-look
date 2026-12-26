@@ -47,6 +47,8 @@ func previewKindOf(kind preview.Kind) PreviewKind {
 		return PreviewImage
 	case preview.KindVideo:
 		return PreviewVideo
+	case preview.KindAudio:
+		return PreviewAudio
 	case preview.KindOther:
 		return PreviewOther
 	default:
@@ -60,6 +62,8 @@ func kindName(kind preview.Kind) string {
 		return "image"
 	case preview.KindVideo:
 		return "video"
+	case preview.KindAudio:
+		return "audio"
 	case preview.KindOther:
 		return "other"
 	default:
@@ -665,6 +669,10 @@ func (v *Viewer) reloadInternal(announce, refreshSize bool) {
 		v.startVideo(fs)
 		return
 	}
+	if kind == preview.KindAudio {
+		v.startAudio(fs)
+		return
+	}
 
 	m := base
 	m.Phase = PreviewLoading
@@ -745,6 +753,33 @@ func (v *Viewer) startVideo(fs remote.FS) {
 	v.Preview.Set(&m)
 	v.startVideoProbe(fs)
 	a.logf("viewer video ready id=%s path=%q size=%d", v.ID, entry.Path, entry.Size)
+}
+
+// startAudio registers a stream token for this viewer and publishes the ready
+// audio state without starting a video container probe.
+func (v *Viewer) startAudio(fs remote.FS) {
+	a := v.app
+	entry := v.entry
+	base := previewBase(entry, v.ordinary)
+	token, err := a.stream.Activate(a.videoStreamFS(fs, entry), entry.Path, entry.Size)
+	if err != nil {
+		m := base
+		m.Phase = PreviewError
+		m.Kind = PreviewAudio
+		m.Message = "无法开始播放此音频。"
+		m.CanRetry = true
+		v.Preview.Set(&m)
+		a.logf("viewer audio activate failed id=%s path=%q err=%v", v.ID, entry.Path, err)
+		return
+	}
+	v.token = token.ID
+	m := base
+	m.Phase = PreviewReady
+	m.Kind = PreviewAudio
+	m.AudioURL = token.URL
+	m.Token = token.ID
+	v.Preview.Set(&m)
+	a.logf("viewer audio ready id=%s path=%q size=%d", v.ID, entry.Path, entry.Size)
 }
 
 // previewTaskSlots bounds how many preview reads, Markdown parses and image
@@ -1208,8 +1243,9 @@ func previewTextTailViaHelper(ctx context.Context, sess thumbhelper.Session, ent
 	return res, false, nil, nil
 }
 
-// PlaybackFailed is called when the system video player reports an error for
-// this viewer's current stream token. A stale or foreign token is ignored.
+// PlaybackFailed is called when the system video or audio player reports an
+// error for this viewer's current stream token. A stale or foreign token is
+// ignored.
 func (v *Viewer) PlaybackFailed(token string, err error) {
 	if v == nil || v.closed {
 		return
@@ -1219,18 +1255,24 @@ func (v *Viewer) PlaybackFailed(token string, err error) {
 		return
 	}
 	current := v.Preview.Peek()
-	if current == nil || current.Kind != PreviewVideo {
+	if current == nil || (current.Kind != PreviewVideo && current.Kind != PreviewAudio) {
 		return
 	}
+	kind := current.Kind
 	v.req++
 	a.stream.Revoke(token)
 	v.token = ""
 	m := previewBase(v.entry, v.ordinary)
 	m.Phase = PreviewError
-	m.Kind = PreviewVideo
-	m.Message = "无法播放此视频（可能缺少系统解码器）"
+	m.Kind = kind
+	if kind == PreviewAudio {
+		m.Message = "无法播放此音频（可能不支持该格式或缺少系统解码器）"
+		a.logf("audio playback failed viewer=%s path=%q err=%v", v.ID, v.entry.Path, err)
+	} else {
+		m.Message = "无法播放此视频（可能缺少系统解码器）"
+		a.logf("video playback failed viewer=%s path=%q err=%v", v.ID, v.entry.Path, err)
+	}
 	m.CanRetry = false
 	m.CanDownload = v.ordinary
 	v.Preview.Set(&m)
-	a.logf("video playback failed viewer=%s path=%q err=%v", v.ID, v.entry.Path, err)
 }

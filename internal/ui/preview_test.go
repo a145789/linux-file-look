@@ -2539,3 +2539,282 @@ func TestPreviewVideoMountNoSaveAndDebouncedVolume(t *testing.T) {
 		t.Fatalf("volume did not persist after 350ms debounce: %v", vol)
 	}
 }
+
+type fakeAudioPlayer struct {
+	mu      sync.Mutex
+	ready   *mgo.Signal[bool]
+	playing *mgo.Signal[bool]
+	buffer  *mgo.Signal[bool]
+	ended   *mgo.Signal[bool]
+	dur     *mgo.Signal[time.Duration]
+	pos     *mgo.Signal[time.Duration]
+	vol     *mgo.Signal[float64]
+	muted   *mgo.Signal[bool]
+	errSig  *mgo.Signal[error]
+
+	calls  []string
+	seeks  []time.Duration
+	closed bool
+}
+
+func newFakeAudioPlayer(dur time.Duration) *fakeAudioPlayer {
+	return &fakeAudioPlayer{
+		ready:   mgo.NewSignal(false).OwnedWrite(),
+		playing: mgo.NewSignal(true).OwnedWrite(),
+		buffer:  mgo.NewSignal(false).OwnedWrite(),
+		ended:   mgo.NewSignal(false).OwnedWrite(),
+		dur:     mgo.NewSignal(dur).OwnedWrite(),
+		pos:     mgo.NewSignal(time.Duration(0)).OwnedWrite(),
+		vol:     mgo.NewSignal(0.8).OwnedWrite(),
+		muted:   mgo.NewSignal(false).OwnedWrite(),
+		errSig:  mgo.NewSignalFunc(error(nil), func(a, b error) bool { return a == b }).OwnedWrite(),
+	}
+}
+
+func (f *fakeAudioPlayer) Ready() bool             { return f.ready.Get() }
+func (f *fakeAudioPlayer) Playing() bool           { return f.playing.Get() }
+func (f *fakeAudioPlayer) Buffering() bool         { return f.buffer.Get() }
+func (f *fakeAudioPlayer) Ended() bool             { return f.ended.Get() }
+func (f *fakeAudioPlayer) Duration() time.Duration { return f.dur.Get() }
+func (f *fakeAudioPlayer) Position() time.Duration { return f.pos.Get() }
+func (f *fakeAudioPlayer) Volume() float64         { return f.vol.Get() }
+func (f *fakeAudioPlayer) Muted() bool             { return f.muted.Get() }
+func (f *fakeAudioPlayer) Err() error              { return f.errSig.Get() }
+
+func (f *fakeAudioPlayer) Play() {
+	f.mu.Lock()
+	f.calls = append(f.calls, "play")
+	f.mu.Unlock()
+	if f.ended.Peek() {
+		f.ended.Set(false)
+		f.pos.Set(0)
+	}
+	f.playing.Set(true)
+}
+
+func (f *fakeAudioPlayer) Pause() {
+	f.mu.Lock()
+	f.calls = append(f.calls, "pause")
+	f.mu.Unlock()
+	f.playing.Set(false)
+}
+
+func (f *fakeAudioPlayer) Seek(d time.Duration) {
+	f.mu.Lock()
+	f.seeks = append(f.seeks, d)
+	f.mu.Unlock()
+	f.pos.Set(d)
+}
+
+func (f *fakeAudioPlayer) SetVolume(v float64) {
+	f.vol.Set(v)
+}
+
+func (f *fakeAudioPlayer) SetMuted(m bool) {
+	f.muted.Set(m)
+}
+
+func (f *fakeAudioPlayer) Close() {
+	f.mu.Lock()
+	f.closed = true
+	f.calls = append(f.calls, "close")
+	f.mu.Unlock()
+}
+
+func audioModel(token, name string) *app.PreviewModel {
+	return &app.PreviewModel{
+		Phase: app.PreviewReady, Kind: app.PreviewAudio, HasEntry: true,
+		Path: "/home/u/" + name, Name: name, TypeLabel: "MP3", Size: 4096,
+		AudioURL: "http://127.0.0.1:1/v/" + token, Token: token, CanDownload: true,
+	}
+}
+
+func TestPreviewAudioPreparingAndStatuses(t *testing.T) {
+	fp := newFakeAudioPlayer(125 * time.Second)
+	h := newPreviewHarness(t, 560, 360, func(c *previewController) {
+		c.openAudioURL = func(string) (audioPlayer, error) { return fp, nil }
+	})
+
+	// When AudioPlayer signal does not match token, show preparing placeholder.
+	h.ctrl.audioToken = "other"
+	previewAudioModel := audioModel("tok-prep", "song.mp3")
+	h.ctrl.AudioPlayer.Set(nil)
+	tt := mgo.NewTester(func() {
+		previewAudioView(h.ctrl, previewAudioModel)
+	}, 560, 360)
+	if !tt.HasText("正在准备音频…") {
+		t.Fatalf("expected preparing audio placeholder")
+	}
+	shellTestCheckDiagnostics(t, tt)
+
+	// Full harness opens fake player and tracks status transitions.
+	h.v.Preview.Set(audioModel("tok-audio-1", "song.mp3"))
+	h.tt.Frame()
+	if !h.tt.HasText("song.mp3") || !h.tt.HasText("MP3 · "+app.FormatSize(4096, false)) {
+		t.Fatalf("audio card missing name/meta")
+	}
+	if !h.tt.HasText("正在加载音频…") {
+		t.Fatalf("expected loading status before ready")
+	}
+
+	fp.ready.Set(true)
+	fp.buffer.Set(true)
+	h.tt.Frame()
+	if !h.tt.HasText("缓冲中…") {
+		t.Fatalf("expected buffering status")
+	}
+
+	fp.buffer.Set(false)
+	h.tt.Frame()
+	if !h.tt.HasText("播放中") {
+		t.Fatalf("expected playing status")
+	}
+
+	fp.Pause()
+	h.tt.Frame()
+	if !h.tt.HasText("已暂停") {
+		t.Fatalf("expected paused status")
+	}
+
+	fp.ended.Set(true)
+	h.tt.Frame()
+	if !h.tt.HasText("播放完毕") {
+		t.Fatalf("expected ended status")
+	}
+
+	shellTestCheckDiagnostics(t, h.tt)
+	if w := h.tt.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("unexpected owned writes: %v", w)
+	}
+}
+
+func TestPreviewAudioControlsShortcutsAndPrefPersistence(t *testing.T) {
+	fp := newFakeAudioPlayer(60 * time.Second)
+	fp.ready.Set(true)
+	h := newPreviewHarness(t, 560, 360, func(c *previewController) {
+		c.openAudioURL = func(string) (audioPlayer, error) { return fp, nil }
+	})
+	h.v.Preview.Set(audioModel("tok-audio-ctrl", "track.mp3"))
+	h.tt.Frame()
+
+	// Pause via button, play via Space shortcut.
+	btn, ok := h.tt.AccessByRole(mgo.RoleButton, "暂停")
+	if !ok {
+		t.Fatalf("pause button missing")
+	}
+	h.tt.ClickAt(btn.Bounds.Center())
+	h.tt.Frame()
+	if fp.playing.Peek() {
+		t.Fatalf("expected paused after clicking pause button")
+	}
+	h.tt.Key(0, mgo.KeySpace)
+	h.tt.Frame()
+	if !fp.playing.Peek() {
+		t.Fatalf("expected playing after pressing Space")
+	}
+
+	// Arrow Right/Left seek +/-5s, rapid Right accumulates.
+	h.tt.Key(0, mgo.KeyRight)
+	h.tt.Key(0, mgo.KeyRight)
+	h.tt.Frame()
+	fp.mu.Lock()
+	seeks := append([]time.Duration(nil), fp.seeks...)
+	fp.mu.Unlock()
+	if len(seeks) != 2 || seeks[0] != 5*time.Second || seeks[1] != 10*time.Second {
+		t.Fatalf("rapid Right seeks = %v, want [5s 10s]", seeks)
+	}
+	h.tt.Key(0, mgo.KeyLeft)
+	h.tt.Frame()
+	fp.mu.Lock()
+	lastSeek := fp.seeks[len(fp.seeks)-1]
+	fp.mu.Unlock()
+	if lastSeek != 5*time.Second {
+		t.Fatalf("Left seek = %v, want 5s", lastSeek)
+	}
+
+	// Mute via M shortcut persists immediately.
+	h.tt.Key(0, mgo.KeyM)
+	h.tt.Frame()
+	if !fp.muted.Peek() {
+		t.Fatalf("expected muted after pressing M")
+	}
+	if _, muted := h.a.VideoAudioPref(); !muted {
+		t.Fatalf("expected muted preference persisted immediately")
+	}
+
+	// Volume slider applies immediately and persists after 300ms debounce.
+	vInfo, ok := h.tt.AccessByRole(mgo.RoleSlider, "音量")
+	if !ok {
+		t.Fatalf("volume slider missing")
+	}
+	h.tt.ClickAt(vInfo.Bounds.Center())
+	h.tt.Key(0, mgo.KeyHome)
+	if fp.vol.Peek() != 0 {
+		t.Fatalf("audio volume not updated immediately: %v", fp.vol.Peek())
+	}
+	if vol, _ := h.a.VideoAudioPref(); vol != 0.8 {
+		t.Fatalf("volume persisted before debounce: %v", vol)
+	}
+	h.tt.Advance(350 * time.Millisecond)
+	if vol, muted := h.a.VideoAudioPref(); vol != 0 || !muted {
+		t.Fatalf("volume/mute not persisted after debounce: (%v, %v)", vol, muted)
+	}
+
+	// Switching away pauses then closes the audio player.
+	h.v.Preview.Set(previewIdleModel("选择一个文件以预览"))
+	h.tt.Frame()
+	fp.mu.Lock()
+	closed := fp.closed
+	calls := append([]string(nil), fp.calls...)
+	fp.mu.Unlock()
+	if !closed || len(calls) < 2 || calls[len(calls)-2] != "pause" || calls[len(calls)-1] != "close" {
+		t.Fatalf("expected pause then close on switch, got closed=%v calls=%v", closed, calls)
+	}
+	if !h.tt.HasText("支持文本、图片、视频和音频预览。预览全程只读，不会修改远程文件。") {
+		t.Fatalf("idle message should mention audio preview")
+	}
+	shellTestCheckDiagnostics(t, h.tt)
+}
+
+func TestPreviewAudioPlayerErrorReportedNoRetry(t *testing.T) {
+	fp := newFakeAudioPlayer(30 * time.Second)
+	var reportedToken string
+	var reportedErr error
+	h := newPreviewHarness(t, 560, 360, func(c *previewController) {
+		c.openAudioURL = func(string) (audioPlayer, error) { return fp, nil }
+		c.reportFailure = func(token string, err error) {
+			reportedToken = token
+			reportedErr = err
+			c.v.Preview.Set(&app.PreviewModel{
+				Phase: app.PreviewError, Kind: app.PreviewAudio, HasEntry: true,
+				Path: "/home/u/bad.flac", Name: "bad.flac", TypeLabel: "FLAC", Size: 2048,
+				Message: "无法播放此音频（可能不支持该格式或缺少系统解码器）",
+				CanRetry: false, CanDownload: true,
+			})
+		}
+	})
+	h.v.Preview.Set(audioModel("tok-audio-err", "bad.flac"))
+	h.tt.Frame()
+
+	fp.errSig.Set(errors.New("codec unsupported"))
+	h.tt.Frame()
+	if reportedToken != "tok-audio-err" || reportedErr == nil {
+		t.Fatalf("expected failure report, got token=%q err=%v", reportedToken, reportedErr)
+	}
+	if !h.tt.HasText("无法播放此音频（可能不支持该格式或缺少系统解码器）") {
+		t.Fatalf("audio error message missing")
+	}
+	if _, ok := h.tt.AccessByRole(mgo.RoleButton, "重试"); ok {
+		t.Fatalf("audio error view must not show retry button")
+	}
+	if _, ok := h.tt.AccessByRole(mgo.RoleButton, "下载到本地…"); !ok {
+		t.Fatalf("audio error view missing download button")
+	}
+	fp.mu.Lock()
+	closed := fp.closed
+	fp.mu.Unlock()
+	if !closed {
+		t.Fatalf("audio player should be closed after error transition")
+	}
+	shellTestCheckDiagnostics(t, h.tt)
+}

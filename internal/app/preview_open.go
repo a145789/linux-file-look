@@ -143,7 +143,7 @@ func (a *App) requestPreview(entry remote.Entry, ordinary bool, target string, o
 			a.notifyPreviewUnsupported(target, owner, entry.Name)
 		}
 		return nil, nil
-	case preview.KindImage, preview.KindVideo:
+	case preview.KindImage, preview.KindVideo, preview.KindAudio:
 		// .ts may be an MPEG-TS video or TypeScript source: sniff the content
 		// through the text preflight before deciding which viewer to open.
 		if kind == preview.KindVideo && preview.IsAmbiguousVideoExt(entry.Name) {

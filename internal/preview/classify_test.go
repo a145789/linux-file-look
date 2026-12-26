@@ -65,7 +65,19 @@ func TestClassifyImagesAndVideosCaseInsensitive(t *testing.T) {
 			if got := Classify(candidate); got != KindVideo {
 				t.Errorf("Classify(%q) = %v, want KindVideo", candidate, got)
 			}
-			if IsImageExt(candidate) || IsAmbiguousVideoExt(candidate) != (ext == "ts") {
+			if IsImageExt(candidate) || IsAudioExt(candidate) || IsAmbiguousVideoExt(candidate) != (ext == "ts") {
+				t.Errorf("extension helpers disagree for %q", candidate)
+			}
+		}
+	}
+
+	audioExts := []string{"mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma", "aif", "aiff", "m4b", "mka"}
+	for _, ext := range audioExts {
+		for _, candidate := range []string{"track." + ext, "track." + strings.ToUpper(ext)} {
+			if got := Classify(candidate); got != KindAudio {
+				t.Errorf("Classify(%q) = %v, want KindAudio", candidate, got)
+			}
+			if !IsAudioExt(candidate) || IsImageExt(candidate) || IsAmbiguousVideoExt(candidate) {
 				t.Errorf("extension helpers disagree for %q", candidate)
 			}
 		}
@@ -77,7 +89,6 @@ func TestKnownBinaryExtensions(t *testing.T) {
 	required := []string{
 		"exe", "dll", "so", "dylib", "bin", "zip", "gz", "bz2", "xz", "7z", "rar", "tar",
 		"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt",
-		"mp3", "wav", "flac", "ogg", "aac", "m4a",
 		"woff", "woff2", "ttf", "otf",
 		"class", "jar", "war", "pyc", "o", "a", "obj", "lib",
 		"db", "sqlite", "sqlite3", "iso", "dmg", "msi", "deb", "rpm", "apk", "ipa",
@@ -88,8 +99,8 @@ func TestKnownBinaryExtensions(t *testing.T) {
 			if got := Classify(candidate); got != KindOther {
 				t.Errorf("Classify(%q) = %v, want KindOther", candidate, got)
 			}
-			if IsImageExt(candidate) || IsAmbiguousVideoExt(candidate) {
-				t.Errorf("%q must not be classified as an image or video extension", candidate)
+			if IsImageExt(candidate) || IsAudioExt(candidate) || IsAmbiguousVideoExt(candidate) {
+				t.Errorf("%q must not be classified as an image, audio, or video extension", candidate)
 			}
 		}
 	}
@@ -101,7 +112,7 @@ func TestKnownBinaryExtras(t *testing.T) {
 		"data.tgz", "data.zst", "data.lz4", "data.epub", "data.odp", "data.ods",
 		"lib.aar", "app.dex", "app.apk", "app.ipa", "font.ttc", "font.eot",
 		"image.tiff", "image.tif", "image.avif", "image.jxl", "image.psb",
-		"audio.opus", "audio.mka", "audio.wma", "cert.der", "cert.p12", "cert.jks",
+		"cert.der", "cert.p12", "cert.jks",
 		"model.onnx", "model.pt", "model.safetensors", "movie.ogv",
 	} {
 		if Classify(name) != KindOther {
@@ -139,17 +150,28 @@ func TestExtensionSetsAreDisjoint(t *testing.T) {
 		if _, ok := videoExts[ext]; ok {
 			t.Errorf("image extension %q also listed as video", ext)
 		}
+		if _, ok := audioExts[ext]; ok {
+			t.Errorf("image extension %q also listed as audio", ext)
+		}
 	}
 	for ext := range videoExts {
 		if _, ok := knownBinaryExts[ext]; ok {
 			t.Errorf("video extension %q also listed as known binary", ext)
 		}
+		if _, ok := audioExts[ext]; ok {
+			t.Errorf("video extension %q also listed as audio", ext)
+		}
+	}
+	for ext := range audioExts {
+		if _, ok := knownBinaryExts[ext]; ok {
+			t.Errorf("audio extension %q also listed as known binary", ext)
+		}
 	}
 }
 
 func TestExtensionHelpersIgnoreLeadingDotOnlyName(t *testing.T) {
-	for _, name := range []string{".bashrc", ".exe", ".png", "README", "file."} {
-		if IsImageExt(name) || IsAmbiguousVideoExt(name) || Classify(name) != KindText {
+	for _, name := range []string{".bashrc", ".exe", ".png", ".mp3", "README", "file."} {
+		if IsImageExt(name) || IsAudioExt(name) || IsAmbiguousVideoExt(name) || Classify(name) != KindText {
 			t.Errorf("%q should not have a classified extension", name)
 		}
 	}

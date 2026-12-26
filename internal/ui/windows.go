@@ -470,6 +470,8 @@ func (m *windowManager) onViewerOpened(v *app.Viewer, created bool) {
 	switch kind {
 	case preview.KindVideo:
 		width, height = 960, 640
+	case preview.KindAudio:
+		width, height = 560, 360
 	case preview.KindImage:
 		width, height = 900, 660
 	case preview.KindText:

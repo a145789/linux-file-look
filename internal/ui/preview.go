@@ -171,6 +171,8 @@ func previewContent(a *app.App, v *app.Viewer, c *previewController, p *app.Prev
 			previewImageView(a, v, p)
 		case app.PreviewVideo:
 			previewVideoView(c, p)
+		case app.PreviewAudio:
+			previewAudioView(c, p)
 		default:
 			msg := p.Message
 			if msg == "" {
@@ -191,7 +193,7 @@ func previewContent(a *app.App, v *app.Viewer, c *previewController, p *app.Prev
 func previewMessageView(msg string) {
 	if msg == "" || msg == "选择一个文件以预览" {
 		previewStateView(icoPanelRight, s.Palette.Accent, colAccentSoft,
-			"选择一个文件以预览", "支持文本、图片和视频预览。预览全程只读，不会修改远程文件。", s.Color{}, nil)
+			"选择一个文件以预览", "支持文本、图片、视频和音频预览。预览全程只读，不会修改远程文件。", s.Color{}, nil)
 		return
 	}
 	previewStateView(icoInfo, s.Palette.Accent, colAccentSoft, msg, "", s.Color{}, nil)
@@ -232,10 +234,10 @@ func previewErrorView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 	if msg == "" {
 		msg = "预览失败"
 	}
-	// Video failures are not retried from the pane: the player reported them
-	// and the app marks them as not retryable. Guard the kind as well so a
-	// video error never offers "retry".
-	canRetry := p.CanRetry && p.Kind != app.PreviewVideo
+	// Video and audio failures are not retried from the pane: the player
+	// reported them and the app marks them as not retryable. Guard the kind as
+	// well so a media error never offers "retry".
+	canRetry := p.CanRetry && p.Kind != app.PreviewVideo && p.Kind != app.PreviewAudio
 	previewStateView(icoAlertCircle, s.Palette.Danger, colDangerSoft,
 		"无法预览此文件", msg, s.Palette.Danger, func() {
 			if canRetry {

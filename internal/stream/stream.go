@@ -679,6 +679,26 @@ func ContentTypeFor(name string) string {
 		return "video/x-msvideo"
 	case ".ts", ".m2ts":
 		return "video/mp2t"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".wav":
+		return "audio/wav"
+	case ".m4a", ".m4b":
+		return "audio/mp4"
+	case ".aac":
+		return "audio/aac"
+	case ".flac":
+		return "audio/flac"
+	case ".ogg":
+		return "audio/ogg"
+	case ".opus":
+		return "audio/opus"
+	case ".wma":
+		return "audio/x-ms-wma"
+	case ".aif", ".aiff":
+		return "audio/aiff"
+	case ".mka":
+		return "audio/x-matroska"
 	}
 	if ext != "" {
 		if ct := mime.TypeByExtension(ext); ct != "" {

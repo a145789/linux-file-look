@@ -13,6 +13,7 @@ const (
 	KindText
 	KindImage
 	KindVideo
+	KindAudio
 )
 
 var imageExts = map[string]struct{}{
@@ -35,6 +36,21 @@ var videoExts = map[string]struct{}{
 	".m2ts": {},
 }
 
+var audioExts = map[string]struct{}{
+	".mp3":  {},
+	".wav":  {},
+	".m4a":  {},
+	".aac":  {},
+	".flac": {},
+	".ogg":  {},
+	".opus": {},
+	".wma":  {},
+	".aif":  {},
+	".aiff": {},
+	".m4b":  {},
+	".mka":  {},
+}
+
 // ambiguousVideoExts 列出既可能是视频、也可能是同名文本源码的扩展名。
 // 它们仍属于视频扩展名（IsVideoExt / Classify 返回 KindVideo），但预览前
 // 必须先嗅探内容：文本走文本查看窗，二进制才按视频播放。目前只有 .ts：
@@ -54,17 +70,14 @@ var markdownExts = map[string]struct{}{
 }
 
 // knownBinaryExts 列出不交给文本嗅探的已知二进制类型。它与 imageExts、
-// videoExts 互斥；未列出的未知扩展名仍走嗅探，以免把少见的文本格式误判为
+// videoExts、audioExts 互斥；未列出的未知扩展名仍走嗅探，以免把少见的文本格式误判为
 // 二进制。
 var knownBinaryExts = map[string]struct{}{
 	".7z":          {},
 	".a":           {},
-	".aac":         {},
 	".aar":         {},
 	".accdb":       {},
 	".ac3":         {},
-	".aif":         {},
-	".aiff":        {},
 	".amr":         {},
 	".apk":         {},
 	".ar":          {},
@@ -103,7 +116,6 @@ var knownBinaryExts = map[string]struct{}{
 	".exe":         {},
 	".exr":         {},
 	".fla":         {},
-	".flac":        {},
 	".gz":          {},
 	".gzip":        {},
 	".h5":          {},
@@ -129,16 +141,12 @@ var knownBinaryExts = map[string]struct{}{
 	".lz":          {},
 	".lz4":         {},
 	".lzma":        {},
-	".m4a":         {},
-	".m4b":         {},
 	".m4p":         {},
 	".mdb":         {},
 	".mid":         {},
 	".midi":        {},
-	".mka":         {},
 	".mobi":        {},
 	".mp2":         {},
-	".mp3":         {},
 	".msi":         {},
 	".nef":         {},
 	".npy":         {},
@@ -148,10 +156,8 @@ var knownBinaryExts = map[string]struct{}{
 	".odp":         {},
 	".ods":         {},
 	".odt":         {},
-	".ogg":         {},
 	".ogv":         {},
 	".onnx":        {},
-	".opus":        {},
 	".orf":         {},
 	".otf":         {},
 	".p12":         {},
@@ -200,8 +206,6 @@ var knownBinaryExts = map[string]struct{}{
 	".vdex":        {},
 	".war":         {},
 	".wasm":        {},
-	".wav":         {},
-	".wma":         {},
 	".woff":        {},
 	".woff2":       {},
 	".xcf":         {},
@@ -263,6 +267,11 @@ func IsImageExt(name string) bool {
 	return hasExt(name, imageExts)
 }
 
+// IsAudioExt 报告文件名是否以受支持的音频扩展名结尾（不区分大小写）。
+func IsAudioExt(name string) bool {
+	return hasExt(name, audioExts)
+}
+
 // IsAmbiguousVideoExt 报告文件名是否以需要内容嗅探才能区分视频与文本的
 // 扩展名结尾（目前仅 .ts，不区分大小写）。
 func IsAmbiguousVideoExt(name string) bool {
@@ -292,6 +301,9 @@ func Classify(name string) Kind {
 	}
 	if _, found := videoExts[string(ext)]; found {
 		return KindVideo
+	}
+	if _, found := audioExts[string(ext)]; found {
+		return KindAudio
 	}
 	return KindText
 }
