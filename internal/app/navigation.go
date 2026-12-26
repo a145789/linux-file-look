@@ -407,6 +407,19 @@ func (t *BrowserTab) SyncSelection(keys []string) {
 	}
 }
 
+// ClearSelection removes all selected entries from this tab without
+// disturbing navigation state or issuing any remote request.
+func (t *BrowserTab) ClearSelection() {
+	if t == nil || t.closed {
+		return
+	}
+	if t.Selected.PeekLen() == 0 && len(t.lastSelection) == 0 {
+		return
+	}
+	clearSelectionRelease(t.Selected)
+	t.setLastSelection(nil)
+}
+
 // SetShowHidden toggles dotfile visibility, persists the preference and
 // refilters every tab's loaded entries. When turning it off, selected hidden
 // entries are removed from each tab's selection.

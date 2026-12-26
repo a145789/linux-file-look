@@ -143,9 +143,11 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 						}
 					})
 				}, func() {
-					mgo.Row().OnClick(startEdit).Style(
+					crumbRow := mgo.Row().OnClick(startEdit).Style(
 						s.Width(s.Fill), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(1),
-					).Children(func() {
+					)
+					attachClearSelectionOnBlank(crumbRow, tab)
+					crumbRow.Children(func() {
 						mgo.DynamicOn(func() shellCrumbKey {
 							return shellCrumbKey{
 								connected: a.Phase.Get() == app.PhaseConnected,

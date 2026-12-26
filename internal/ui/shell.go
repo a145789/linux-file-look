@@ -131,6 +131,13 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 		root := mgo.Column().Style(
 			s.Width(s.Fill), s.Height(s.Fill), s.Background(colPreviewBg),
 		)
+		root.OnPointer(func(ev mgo.PointerEvent) {
+			if ev.Kind == mgo.PointerPress && ev.Button == 0 && ev.Mods == 0 {
+				if tab := win.ActiveTabPeek(); tab != nil {
+					tab.ClearSelection()
+				}
+			}
+		})
 		// Files dragged in from Windows Explorer or the desktop are uploaded
 		// to the active tab's currently displayed directory. The handlers sit
 		// on the window root so a drop anywhere in the content area counts.

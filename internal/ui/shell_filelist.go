@@ -78,6 +78,7 @@ func shellListPane(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, conn
 		s.Background(s.Palette.Surface),
 	)
 	pane.ContextMenu(shellMenuBuilder(a, tab, connUI, nil))
+	attachClearSelectionOnBlank(pane, tab)
 	pane.Children(func() {
 		if tab.FilterOpen != nil && tab.FilterQuery != nil {
 			mgo.Show(func() bool {
@@ -387,10 +388,29 @@ func fileDragHandle(dragCtl *fileDragController, tab *app.BrowserTab, entry remo
 // range (DragSelect). The icon and filename form one contiguous drag-out
 // handle whose start distance (< DragSelect slop) guarantees drag-out never
 // wipes a multi-selection or selects neighboring rows.
+// attachClearSelectionOnBlank clears tab's selection on a plain primary-button
+// press hitting el directly (blank space not claimed by an interactive child).
+func attachClearSelectionOnBlank(el mgo.Element, tab *app.BrowserTab) {
+	if tab == nil {
+		return
+	}
+	el.OnPointer(func(ev mgo.PointerEvent) {
+		if ev.Kind == mgo.PointerPress && ev.Button == 0 && ev.Mods == 0 {
+			tab.ClearSelection()
+		}
+	})
+}
+
 func handleFileViewKey(a *app.App, tab *app.BrowserTab, ev mgo.KeyEvent) bool {
-	if ev.Mods == 0 && ev.Key == mgo.KeyEscape && tab.FilterOpen != nil && tab.FilterOpen.Peek() {
-		tab.ClearFilter()
-		return true
+	if ev.Mods == 0 && ev.Key == mgo.KeyEscape {
+		if tab.FilterOpen != nil && tab.FilterOpen.Peek() {
+			tab.ClearFilter()
+			return true
+		}
+		if tab.Selected.PeekLen() > 0 {
+			tab.ClearSelection()
+			return true
+		}
 	}
 	if ev.Mods == mgo.Ctrl && ev.Key == mgo.KeyC {
 		copySelectedFiles(a, tab, nil)
@@ -474,6 +494,7 @@ func shellFileTable(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, sor
 			}).
 			Style(s.Width(s.Fill), s.Height(s.Fill))
 		tb.Rows.SelectionColor(colRowSelected).SelectionTextColor(colRowSelectedText)
+		attachClearSelectionOnBlank(tb.Rows.Element, tab)
 		tb.Rows.OnKey(func(ev mgo.KeyEvent) bool {
 			return handleFileViewKey(a, tab, ev)
 		})

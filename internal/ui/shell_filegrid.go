@@ -52,7 +52,7 @@ func shellFileGrid(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, sort
 		s.Width(s.Fill), s.Height(s.Fill), s.Padding(6, 8, 0, 8),
 		s.Background(s.Palette.Surface),
 	).Children(func() {
-		mgo.GridView(sorted, func(e remote.Entry) string { return e.Path },
+		grid := mgo.GridView(sorted, func(e remote.Entry) string { return e.Path },
 			func(e remote.Entry, r mgo.ListRow) {
 				entry := e
 				dragData, nameTip := fileDragHandle(dragCtl, tab, entry)
@@ -87,5 +87,6 @@ func shellFileGrid(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, sort
 			OnKey(func(ev mgo.KeyEvent) bool {
 				return handleFileViewKey(a, tab, ev)
 			})
+		attachClearSelectionOnBlank(grid, tab)
 	})
 }
