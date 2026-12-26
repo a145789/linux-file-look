@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -872,5 +873,105 @@ func TestTargetArchMapping(t *testing.T) {
 		if _, ok := TargetArch(in); ok {
 			t.Errorf("TargetArch(%q) unexpectedly supported", in)
 		}
+	}
+}
+
+type mockSSHStdin struct {
+	writeStarted chan struct{}
+	unblock      chan struct{}
+	unblockOnce  sync.Once
+	inWrite      atomic.Int32
+	inClose      atomic.Int32
+	overlap      atomic.Bool
+	writeCalls   atomic.Int32
+	closeCalls   atomic.Int32
+}
+
+func (m *mockSSHStdin) Write(p []byte) (int, error) {
+	m.writeCalls.Add(1)
+	if m.inClose.Load() > 0 {
+		m.overlap.Store(true)
+	}
+	m.inWrite.Add(1)
+	defer m.inWrite.Add(-1)
+	select {
+	case m.writeStarted <- struct{}{}:
+	default:
+	}
+	<-m.unblock
+	return len(p), nil
+}
+
+func (m *mockSSHStdin) Close() error {
+	m.closeCalls.Add(1)
+	if m.inWrite.Load() > 0 {
+		m.overlap.Store(true)
+	}
+	m.inClose.Add(1)
+	defer m.inClose.Add(-1)
+	return nil
+}
+
+func (m *mockSSHStdin) release() {
+	m.unblockOnce.Do(func() { close(m.unblock) })
+}
+
+func TestSSHStdinWriteCloserSerializesWriteAndClose(t *testing.T) {
+	raw := &mockSSHStdin{
+		writeStarted: make(chan struct{}, 1),
+		unblock:      make(chan struct{}),
+	}
+	var abortCalls atomic.Int32
+	w := newSSHStdinWriteCloser(raw, func() {
+		abortCalls.Add(1)
+		raw.release()
+	})
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := w.Write([]byte("hello"))
+		writeDone <- err
+	}()
+
+	select {
+	case <-raw.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Write did not enter underlying stdin")
+	}
+
+	// Close while Write is blocked: must invoke abort instead of calling
+	// underlying Close concurrently, then the returning Write closes once.
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("Write returned err = %v, want nil", err)
+	}
+	if abortCalls.Load() != 1 {
+		t.Fatalf("abortCalls = %d, want 1", abortCalls.Load())
+	}
+	if raw.overlap.Load() {
+		t.Fatal("underlying Write and Close overlapped")
+	}
+	if raw.closeCalls.Load() != 1 {
+		t.Fatalf("closeCalls = %d, want 1", raw.closeCalls.Load())
+	}
+
+	// Second Close is a no-op.
+	if err := w.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if raw.closeCalls.Load() != 1 {
+		t.Fatalf("closeCalls after second Close = %d, want 1", raw.closeCalls.Load())
+	}
+
+	// Write after Close returns io.EOF without touching underlying stdin.
+	writesBefore := raw.writeCalls.Load()
+	n, err := w.Write([]byte("after"))
+	if n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("Write after Close = (%d, %v), want (0, io.EOF)", n, err)
+	}
+	if raw.writeCalls.Load() != writesBefore {
+		t.Fatal("Write after Close reached underlying stdin")
 	}
 }

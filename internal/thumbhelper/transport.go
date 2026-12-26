@@ -134,11 +134,12 @@ func (p *EmbeddedProvider) Start(ctx context.Context, cfg ConnectConfig) (Sessio
 	if err != nil {
 		return nil, fmt.Errorf("open helper exec channel: %w", err)
 	}
-	stdin, err := process.StdinPipe()
+	rawStdin, err := process.StdinPipe()
 	if err != nil {
 		_ = process.Close()
 		return nil, fmt.Errorf("helper stdin: %w", err)
 	}
+	stdin := newSSHStdinWriteCloser(rawStdin, func() { _ = process.Close() })
 	stdout, err := process.StdoutPipe()
 	if err != nil {
 		_ = process.Close()
@@ -354,6 +355,71 @@ func (s *embeddedSession) Close() error {
 		waitProcessExit(waitDone, terminateExitWait)
 	})
 	return s.closeErr
+}
+
+// sshStdinWriteCloser prevents concurrent Write and Close calls on an
+// x/crypto/ssh session stdin pipe. ssh.(*channel) reads sentEOF in
+// WriteExtended and mutates it in CloseWrite without synchronization, so
+// closing the pipe from readLoop while writerLoop is inside Write is a data
+// race. When Close arrives during an active Write, it invokes abort (closing
+// the SSH channel without touching sentEOF) to unblock the Write, and lets the
+// returning Write call Close exactly once.
+type sshStdinWriteCloser struct {
+	mu       sync.Mutex
+	stdin    io.WriteCloser
+	abort    func()
+	writing  bool
+	closed   bool
+	didClose bool
+}
+
+func newSSHStdinWriteCloser(stdin io.WriteCloser, abort func()) io.WriteCloser {
+	return &sshStdinWriteCloser{stdin: stdin, abort: abort}
+}
+
+func (w *sshStdinWriteCloser) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return 0, io.EOF
+	}
+	w.writing = true
+	w.mu.Unlock()
+
+	n, err := w.stdin.Write(p)
+
+	w.mu.Lock()
+	w.writing = false
+	closeNow := w.closed && !w.didClose
+	if closeNow {
+		w.didClose = true
+	}
+	w.mu.Unlock()
+
+	if closeNow {
+		_ = w.stdin.Close()
+	}
+	return n, err
+}
+
+func (w *sshStdinWriteCloser) Close() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
+	w.closed = true
+	if w.writing {
+		abort := w.abort
+		w.mu.Unlock()
+		if abort != nil {
+			abort()
+		}
+		return nil
+	}
+	w.didClose = true
+	w.mu.Unlock()
+	return w.stdin.Close()
 }
 
 func dialPinnedSSH(ctx context.Context, cfg ConnectConfig) (*ssh.Client, error) {
