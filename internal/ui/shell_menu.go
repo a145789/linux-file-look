@@ -34,6 +34,41 @@ func selectedPreviewEntries(tab *app.BrowserTab, keys []string) []remote.Entry {
 	return out
 }
 
+func buildSortMenu(tab *app.BrowserTab, m *mgo.Menu) {
+	if tab == nil {
+		return
+	}
+	order := tab.SortOrder.Peek()
+	setCol := func(col string) {
+		cur := tab.SortOrder.Peek()
+		tab.SortOrder.Set(mgo.SortOrder{Column: col, Descending: cur.Descending})
+	}
+	setDesc := func(desc bool) {
+		cur := tab.SortOrder.Peek()
+		col := cur.Column
+		if col == "" {
+			col = "name"
+		}
+		tab.SortOrder.Set(mgo.SortOrder{Column: col, Descending: desc})
+	}
+	for _, opt := range []struct {
+		id    string
+		label string
+	}{
+		{"name", "名称"},
+		{"modified", "修改时间"},
+		{"type", "类型"},
+		{"size", "大小"},
+	} {
+		id := opt.id
+		checked := order.Column == id || (order.Column == "" && id == "name")
+		m.Item(opt.label).Checked(checked).OnClick(func() { setCol(id) })
+	}
+	m.Separator()
+	m.Item("升序").Checked(!order.Descending).OnClick(func() { setDesc(false) })
+	m.Item("降序").Checked(order.Descending).OnClick(func() { setDesc(true) })
+}
+
 // shellMenuBuilder returns the context-menu builder shared by table cells and
 // blank areas of a tab's list pane. target is the entry under the pointer for
 // a cell menu, or nil for the pane itself. State is read with Peek when the
@@ -143,9 +178,19 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 			Disabled(!connected || nav != app.NavReady || len(copyEntries) == 0).
 			OnClick(func() { copySelectedFiles(a, tab, target) })
 
-		m.Item("复制远程路径").
-			Disabled(!connected || len(keys) == 0).
+		copyPathLabel := "复制远程路径"
+		copyPathEnabled := connected && len(keys) > 0
+		if connected && nav == app.NavReady && len(keys) == 0 && tab.CurrentPath.Peek() != "" {
+			copyPathLabel = "复制当前目录路径"
+			copyPathEnabled = true
+		}
+		m.Item(copyPathLabel).
+			Disabled(!copyPathEnabled).
 			OnClick(func() { copySelectedPaths(a, tab) })
+
+		m.Submenu("排序方式", func(sub *mgo.Menu) {
+			buildSortMenu(tab, sub)
+		}).Disabled(!connected)
 
 		m.Item("刷新").
 			Disabled(!connected).

@@ -78,6 +78,13 @@ func TestQuickAccessLabel(t *testing.T) {
 	}
 }
 
+func TestQuickAccessDisplayLabelsDisambiguate(t *testing.T) {
+	labels := quickAccessDisplayLabels([]string{"/var/log/nginx", "/etc/nginx", "/home/alice"})
+	if labels["/var/log/nginx"] != "log/nginx" || labels["/etc/nginx"] != "etc/nginx" || labels["/home/alice"] != "alice" {
+		t.Fatalf("quickAccessDisplayLabels = %#v", labels)
+	}
+}
+
 func TestQuickAccessSidebarLoadsFromConfigNavigatesAndIsolatesProfiles(t *testing.T) {
 	fs := shellTestNewFS()
 	cfg := quickAccessTestConfig()
@@ -388,8 +395,8 @@ func TestQuickAccessContextMenusPinUnpinAndSidebarUpdates(t *testing.T) {
 	}
 	tt.RightClickAt(docsBtn.Bounds.Center())
 	tt.Frame()
-	if got := tt.Menu(); !slices.Equal(got, []string{"取消固定"}) {
-		t.Fatalf("quick access row context menu = %q, want [取消固定]", got)
+	if got := tt.Menu(); !slices.Equal(got, []string{"在新标签页打开", "在新窗口打开", "打开 Shell", "-", "取消固定"}) {
+		t.Fatalf("quick access row context menu = %q, want [在新标签页打开 在新窗口打开 打开 Shell - 取消固定]", got)
 	}
 	items = shellTestMenuItems(tt)
 	if enabled, ok := items["取消固定"]; !ok || !enabled {

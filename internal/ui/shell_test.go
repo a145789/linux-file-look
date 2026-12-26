@@ -1534,7 +1534,7 @@ func TestShellContextMenu(t *testing.T) {
 	}
 	tt.Frame()
 	menu := tt.Menu()
-	want := []string{"预览", "下载到本地…", "复制文件", "复制远程路径", "刷新", "隐藏文件", "断开"}
+	want := []string{"预览", "下载到本地…", "复制文件", "复制远程路径", "排序方式", "刷新", "隐藏文件", "断开"}
 	if !slices.Equal(menu, want) {
 		t.Fatalf("file cell menu = %q, want %q", menu, want)
 	}
@@ -1589,7 +1589,7 @@ func TestShellContextMenu(t *testing.T) {
 	tt.RightClickAt(blank)
 	tt.Frame()
 	menu = tt.Menu()
-	want = []string{"打开", "在新窗口打开", "打开 Shell", "固定到快速访问", "下载到本地…", "复制文件", "复制远程路径", "刷新", "隐藏文件", "断开"}
+	want = []string{"打开", "在新窗口打开", "打开 Shell", "固定到快速访问", "下载到本地…", "复制文件", "复制远程路径", "排序方式", "刷新", "隐藏文件", "断开"}
 	if !slices.Equal(menu, want) {
 		t.Fatalf("blank-area menu = %q, want %q", menu, want)
 	}
@@ -1627,7 +1627,7 @@ func TestShellContextMenu(t *testing.T) {
 	}
 	tt.Frame()
 	menu = tt.Menu()
-	want = []string{"打开/预览", "在新窗口打开", "打开 Shell", "固定到快速访问", "下载到本地…", "复制文件", "复制远程路径", "刷新", "隐藏文件", "连接…"}
+	want = []string{"打开/预览", "在新窗口打开", "打开 Shell", "固定到快速访问", "下载到本地…", "复制文件", "复制远程路径", "排序方式", "刷新", "隐藏文件", "连接…"}
 	if !slices.Equal(menu, want) {
 		t.Fatalf("disconnected menu = %q, want %q", menu, want)
 	}

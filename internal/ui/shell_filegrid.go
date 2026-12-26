@@ -39,7 +39,7 @@ var (
 // date, type and size columns are intentionally omitted. All selection,
 // activation, context-menu and drag-out commands act on the same tab model
 // as the detailed list.
-func shellFileGrid(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.Entry], connUI *connectionUI, dragCtl *fileDragController) {
+func shellFileGrid(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.Entry], connUI *connectionUI, dragCtl *fileDragController) {
 	var dragOpts transfer.DragOptions
 	if dragCtl != nil {
 		dragOpts = transfer.DragOptions{
@@ -85,11 +85,7 @@ func shellFileGrid(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.En
 			Label("文件网格").
 			ContextMenu(shellMenuBuilder(a, tab, connUI, nil)).
 			OnKey(func(ev mgo.KeyEvent) bool {
-				if ev.Mods == mgo.Ctrl && ev.Key == mgo.KeyC {
-					copySelectedFiles(a, tab, nil)
-					return true
-				}
-				return false
+				return handleFileViewKey(a, tab, ev)
 			})
 	})
 }

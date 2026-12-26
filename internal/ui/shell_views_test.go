@@ -212,12 +212,15 @@ func TestShellViewModeIsRememberedPerTab(t *testing.T) {
 		return len(tabs) == 2 && win.ActiveTabPeek() == tabs[1] && tabs[1].NavPhase.Peek() == app.NavReady
 	})
 	second := win.ActiveTabPeek()
-	if got := second.ViewMode.Peek(); got != app.ViewList {
-		t.Fatalf("new tab view = %v, want default list", got)
+	if got := second.ViewMode.Peek(); got != app.ViewLargeIcons {
+		t.Fatalf("new tab view = %v, want inherited large icons", got)
+	}
+	if err := tt.Click("列表视图"); err != nil {
+		t.Fatalf("put second tab in list: %v", err)
 	}
 	tt.Frame()
 	if _, ok := tt.Find("文件列表"); !ok || !shellTestButton(t, tt, "列表视图").Checked {
-		t.Fatalf("new tab should start in list view; texts=%q", tt.Texts())
+		t.Fatalf("second tab should be in list view after toggle; texts=%q", tt.Texts())
 	}
 	second.NavigateTo("/var")
 	h.waitFor("second tab at /var", func() bool {

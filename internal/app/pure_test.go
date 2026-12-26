@@ -627,6 +627,31 @@ func TestResolveAddressPath(t *testing.T) {
 	}
 }
 
+func TestFilterEntriesAndFormatPermissions(t *testing.T) {
+	entries := []remote.Entry{
+		{Name: ".env", Path: "/.env", Mode: 0o600},
+		{Name: "App.Log", Path: "/App.Log", Mode: 0o644},
+		{Name: "docs", Path: "/docs", IsDir: true, Mode: 0o755},
+	}
+	got := FilterEntries(entries, false, "log")
+	if len(got) != 1 || got[0].Name != "App.Log" {
+		t.Fatalf("FilterEntries(false, log) = %+v", got)
+	}
+	got = FilterEntries(entries, true, "env")
+	if len(got) != 1 || got[0].Name != ".env" {
+		t.Fatalf("FilterEntries(true, env) = %+v", got)
+	}
+	if p := FormatPermissions(0o755); p != "rwxr-xr-x" {
+		t.Fatalf("FormatPermissions(0755) = %q", p)
+	}
+	if p := FormatPermissions(0o644); p != "rw-r--r--" {
+		t.Fatalf("FormatPermissions(0644) = %q", p)
+	}
+	if p := FormatPermissions(0); p != "—" {
+		t.Fatalf("FormatPermissions(0) = %q", p)
+	}
+}
+
 func sortedKeys(keys []string) []string {
 	out := make([]string, len(keys))
 	copy(out, keys)

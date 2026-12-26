@@ -293,6 +293,12 @@ func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fr
 		clearSelectionRelease(t.Selected)
 		t.setLastSelection(nil)
 		t.allEntries = nil
+		if t.FilterQuery != nil && t.FilterQuery.Peek() != "" {
+			t.FilterQuery.Set("")
+		}
+		if t.FilterOpen != nil && t.FilterOpen.Peek() {
+			t.FilterOpen.Set(false)
+		}
 	}
 	t.Entries.Set([]remote.Entry{})
 	t.NavPhase.Set(NavLoading)
@@ -353,7 +359,11 @@ func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fr
 				return
 			}
 			t.allEntries = entries
-			visible := FilterHidden(entries, a.ShowHidden.Peek())
+			query := ""
+			if t.FilterQuery != nil {
+				query = t.FilterQuery.Peek()
+			}
+			visible := FilterEntries(entries, a.ShowHidden.Peek(), query)
 			t.Entries.Set(visible)
 			t.NavPhase.Set(NavReady)
 			t.NavError.Set("")
@@ -476,10 +486,69 @@ func (t *BrowserTab) retainVisibleSelection(visible []remote.Entry, alwaysReplac
 	return before, after
 }
 
-func (t *BrowserTab) applyHiddenFilter(show bool) {
-	visible := FilterHidden(t.allEntries, show)
+// SetFilterQuery updates the current-directory instant filter without
+// issuing any remote SFTP request.
+func (t *BrowserTab) SetFilterQuery(query string) {
+	if t == nil || t.closed || t.FilterQuery == nil {
+		return
+	}
+	if t.FilterQuery.Peek() == query {
+		return
+	}
+	t.FilterQuery.Set(query)
+	t.applyFilters()
+}
+
+// ClearFilter empties the current-directory filter query and closes the bar.
+func (t *BrowserTab) ClearFilter() {
+	if t == nil || t.closed {
+		return
+	}
+	if t.FilterOpen != nil {
+		t.FilterOpen.Set(false)
+	}
+	if t.FilterQuery != nil && t.FilterQuery.Peek() != "" {
+		t.FilterQuery.Set("")
+		t.applyFilters()
+	}
+}
+
+func (t *BrowserTab) applyFilters() {
+	if t == nil || t.closed || t.app == nil {
+		return
+	}
+	query := ""
+	if t.FilterQuery != nil {
+		query = t.FilterQuery.Peek()
+	}
+	visible := FilterEntries(t.allEntries, t.app.ShowHidden.Peek(), query)
 	t.Entries.Set(visible)
-	if show || len(visible) == len(t.allEntries) {
+	before, after := t.retainVisibleSelection(visible, false)
+	if after != before {
+		t.app.logf("tab filter removed selection tab=%s: before=%d after=%d", t.ID, before, after)
+	}
+}
+
+// AllEntriesCount returns the count of entries after hidden-file filtering
+// (before the current-directory search query).
+func (t *BrowserTab) AllEntriesCount() int {
+	if t == nil || t.closed || t.app == nil {
+		return 0
+	}
+	return len(FilterHidden(t.allEntries, t.app.ShowHidden.Peek()))
+}
+
+func (t *BrowserTab) applyHiddenFilter(show bool) {
+	query := ""
+	if t.FilterQuery != nil {
+		query = t.FilterQuery.Peek()
+	}
+	visible := FilterEntries(t.allEntries, show, query)
+	t.Entries.Set(visible)
+	if show && strings.TrimSpace(query) == "" {
+		return
+	}
+	if len(visible) == len(t.allEntries) {
 		return
 	}
 	before, after := t.retainVisibleSelection(visible, false)
@@ -633,6 +702,15 @@ func (t *BrowserTab) resetForDisconnect() {
 	t.CurrentPath.Set("")
 	t.NavPhase.Set(NavIdle)
 	t.NavError.Set("")
+	if t.FilterQuery != nil {
+		t.FilterQuery.Set("")
+	}
+	if t.FilterOpen != nil {
+		t.FilterOpen.Set(false)
+	}
+	if t.window != nil {
+		t.window.closedTabs = nil
+	}
 	t.back = nil
 	t.forward = nil
 	t.updateHistorySignals()

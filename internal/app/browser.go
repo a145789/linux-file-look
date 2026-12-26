@@ -27,6 +27,8 @@ type BrowserWindow struct {
 	// clicks, closes or reorders tabs; the model keeps the list in step.
 	Tabs   *ui.Signal[[]*BrowserTab]
 	Active *ui.Signal[int]
+
+	closedTabs []string
 }
 
 // equalTabLists replaced with slices.Equal.
@@ -62,6 +64,8 @@ type BrowserTab struct {
 	CanForward  *ui.Signal[bool]
 	SortOrder   *ui.Signal[ui.SortOrder]
 	ViewMode    *ui.Signal[BrowserViewMode]
+	FilterQuery *ui.Signal[string]
+	FilterOpen  *ui.Signal[bool]
 
 	// allEntries is the full read-only listing. Entries may share its backing
 	// array when FilterHidden keeps every entry, so neither slice may be
@@ -92,6 +96,8 @@ func newBrowserTab(a *App) *BrowserTab {
 		CanForward:  ui.NewSignal(false),
 		SortOrder:   ui.NewSignal(DefaultSortOrder()),
 		ViewMode:    ui.NewSignal(DefaultViewMode()),
+		FilterQuery: ui.NewSignal(""),
+		FilterOpen:  ui.NewSignal(false),
 	}
 }
 
@@ -145,11 +151,15 @@ func (w *BrowserWindow) ActiveTabPeek() *BrowserTab {
 }
 
 // AddTab creates a new tab at the remote home directory (or leaves it empty
-// while disconnected), appends it and chooses it. It returns the new tab.
+// while disconnected), inheriting the active tab's view mode and sort order.
 func (w *BrowserWindow) AddTab() *BrowserTab {
 	a := w.app
 	t := newBrowserTab(a)
 	t.window = w
+	if cur := w.ActiveTabPeek(); cur != nil && !cur.closed {
+		t.ViewMode.Set(cur.ViewMode.Peek())
+		t.SortOrder.Set(cur.SortOrder.Peek())
+	}
 	tabs := append(append([]*BrowserTab(nil), w.Tabs.Peek()...), t)
 	w.Tabs.Set(tabs)
 	w.Active.Set(len(tabs) - 1)
@@ -163,6 +173,62 @@ func (w *BrowserWindow) AddTab() *BrowserTab {
 		t.startLoad(a.gen, start, false)
 	}
 	return t
+}
+
+// OpenTabAt opens a new tab inside w at the given absolute POSIX directory.
+func (w *BrowserWindow) OpenTabAt(dir string) *BrowserTab {
+	if w == nil {
+		return nil
+	}
+	a := w.app
+	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
+		return nil
+	}
+	if dir == "" || strings.IndexByte(dir, 0) >= 0 || !strings.HasPrefix(dir, "/") {
+		return nil
+	}
+	cleaned := path.Clean(dir)
+	if !strings.HasPrefix(cleaned, "/") {
+		return nil
+	}
+	t := newBrowserTab(a)
+	t.window = w
+	if cur := w.ActiveTabPeek(); cur != nil && !cur.closed {
+		t.ViewMode.Set(cur.ViewMode.Peek())
+		t.SortOrder.Set(cur.SortOrder.Peek())
+	}
+	tabs := append(append([]*BrowserTab(nil), w.Tabs.Peek()...), t)
+	w.Tabs.Set(tabs)
+	w.Active.Set(len(tabs) - 1)
+	t.lastPath = cleaned
+	t.CurrentPath.Set(cleaned)
+	t.startLoad(a.gen, cleaned, false)
+	return t
+}
+
+// ReopenClosedTab reopens the most recently closed directory tab in w.
+func (w *BrowserWindow) ReopenClosedTab() *BrowserTab {
+	if w == nil || len(w.closedTabs) == 0 {
+		return nil
+	}
+	dir := w.closedTabs[len(w.closedTabs)-1]
+	w.closedTabs = w.closedTabs[:len(w.closedTabs)-1]
+	return w.OpenTabAt(dir)
+}
+
+func (w *BrowserWindow) recordClosedTab(t *BrowserTab) {
+	if w == nil || t == nil {
+		return
+	}
+	p := t.CurrentPath.Peek()
+	if !strings.HasPrefix(p, "/") {
+		return
+	}
+	const maxClosedTabs = 10
+	w.closedTabs = append(w.closedTabs, p)
+	if len(w.closedTabs) > maxClosedTabs {
+		w.closedTabs = append([]string(nil), w.closedTabs[len(w.closedTabs)-maxClosedTabs:]...)
+	}
 }
 
 // OpenDirectoryInNewWindow creates an independent peer browser window holding a
@@ -319,6 +385,7 @@ func (w *BrowserWindow) CloseTab(i int) {
 	}
 	tabs := slices.Clone(cur)
 	t := tabs[i]
+	w.recordClosedTab(t)
 	t.close()
 	tabs = slices.Delete(tabs, i, i+1)
 	if len(tabs) == 0 {

@@ -188,6 +188,10 @@ func (d *fileDragController) attachGridSelectionGuard(tab *app.BrowserTab, entry
 				}
 			}
 		case mgo.PointerRelease:
+			if ev.Button == 2 && entry.IsDir && d.win != nil && d.a.Phase.Peek() == app.PhaseConnected {
+				d.win.OpenTabAt(entry.Path)
+				return
+			}
 			if ev.Button != 0 {
 				return
 			}

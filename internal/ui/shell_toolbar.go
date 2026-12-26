@@ -212,6 +212,11 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 				func() { a.SetShowHidden(!a.ShowHidden.Peek()) })
 			toolbarCommandButton(icoDownload, "下载", "下载当前选中的单个文件到本地",
 				func() bool { return !tab.CanDownload() }, func() { startDownloadDialogForTab(a, tab) })
+			mgo.PopoverMenuButton("排序", func(m *mgo.Menu) {
+				buildSortMenu(tab, m)
+			}).Label("排序").Tooltip("选择排序字段与升降序（列表与大图标视图通用）").
+				Disabled(func() bool { return a.Phase.Get() != app.PhaseConnected }).
+				Style(styleCompactSecondary, s.Height(30), s.Padding(0, 9), s.FontSize(12.5))
 			mgo.Box().Style(
 				s.Width(1), s.Height(20), s.NoShrink(true), s.Margin(0, 3), s.Background(colDivider),
 			).AccessHidden(true)

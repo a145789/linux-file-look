@@ -19,12 +19,70 @@ func quickAccessLabel(dir string) string {
 	return path.Base(dir)
 }
 
+// quickAccessDisplayLabels disambiguates duplicate basenames among pinned
+// directories by prefixing the parent directory name (or falling back to the
+// full path if parent/base still collides).
+func quickAccessDisplayLabels(paths []string) map[string]string {
+	labels := make(map[string]string, len(paths))
+	baseCount := make(map[string]int, len(paths))
+	for _, dir := range paths {
+		baseCount[quickAccessLabel(dir)]++
+	}
+	withParent := make(map[string]string, len(paths))
+	parentCount := make(map[string]int, len(paths))
+	for _, dir := range paths {
+		base := quickAccessLabel(dir)
+		if baseCount[base] <= 1 {
+			labels[dir] = base
+			continue
+		}
+		parent := path.Base(path.Dir(dir))
+		candidate := base
+		if parent != "" && parent != "." && parent != "/" {
+			candidate = parent + "/" + base
+		} else {
+			candidate = dir
+		}
+		withParent[dir] = candidate
+		parentCount[candidate]++
+	}
+	for dir, candidate := range withParent {
+		if parentCount[candidate] > 1 {
+			labels[dir] = dir
+		} else {
+			labels[dir] = candidate
+		}
+	}
+	return labels
+}
+
 // quickAccessRowMenu builds the context menu of a Quick Access sidebar row.
 // State is read with Peek because the menu is built once as it opens.
-func quickAccessRowMenu(a *app.App, dir string) func(m *mgo.Menu) {
+func quickAccessRowMenu(a *app.App, win *app.BrowserWindow, dir string) func(m *mgo.Menu) {
 	return func(m *mgo.Menu) {
+		connected := a.Phase.Peek() == app.PhaseConnected
+		m.Item("在新标签页打开").
+			Disabled(!connected).
+			OnClick(func() {
+				if win != nil {
+					win.OpenTabAt(dir)
+				}
+			})
+		m.Item("在新窗口打开").
+			Disabled(!connected).
+			OnClick(func() {
+				managerFor(a).openDirectoryInNewWindow(dir)
+			})
+		m.Item("打开 Shell").
+			Disabled(!connected).
+			OnClick(func() {
+				if err := a.OpenShell(dir); err != nil {
+					a.Notify(app.NoticeWarning, "无法打开 Shell", err.Error())
+				}
+			})
+		m.Separator()
 		m.Item("取消固定").
-			Disabled(a.Phase.Peek() != app.PhaseConnected).
+			Disabled(!connected).
 			OnClick(func() { a.UnpinQuickAccess(dir) })
 	}
 }
@@ -42,9 +100,17 @@ func shellQuickAccessSection(a *app.App, win *app.BrowserWindow, activeTab *mgo.
 			s.Padding(6, 8, 4, 8), s.NoWrap(true),
 		)
 		disabled := func() bool { return a.Phase.Get() != app.PhaseConnected }
+		labels := mgo.NewMemoFunc(func() map[string]string {
+			return quickAccessDisplayLabels(a.QuickAccessPaths.Get())
+		}, nil)
 		mgo.For(a.QuickAccessPaths, func(p string) string { return p }, func(p string) {
 			dir := p
-			name := quickAccessLabel(dir)
+			name := func() string {
+				if l, ok := labels.Get()[dir]; ok {
+					return l
+				}
+				return quickAccessLabel(dir)
+			}
 			current := func() bool {
 				tab := activeTab.Get()
 				return tab != nil && tab.CurrentPath.Get() == dir
@@ -55,7 +121,12 @@ func shellQuickAccessSection(a *app.App, win *app.BrowserWindow, activeTab *mgo.
 						tab.NavigateTo(dir)
 					}
 				}).
-				ContextMenu(quickAccessRowMenu(a, dir)).
+				OnPointer(func(ev mgo.PointerEvent) {
+					if ev.Kind == mgo.PointerRelease && ev.Button == 2 && a.Phase.Peek() == app.PhaseConnected {
+						win.OpenTabAt(dir)
+					}
+				}).
+				ContextMenu(quickAccessRowMenu(a, win, dir)).
 				Style(styleNavRow, s.Dynamic(func() s.Attr {
 					if current() {
 						return styleAccentActive

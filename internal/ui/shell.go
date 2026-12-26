@@ -110,6 +110,21 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 		root := mgo.Column().Style(
 			s.Width(s.Fill), s.Height(s.Fill), s.Background(colPreviewBg),
 		)
+		root.OnPointer(func(ev mgo.PointerEvent) {
+			if ev.Kind != mgo.PointerPress || a.Phase.Peek() != app.PhaseConnected {
+				return
+			}
+			tab := win.ActiveTabPeek()
+			if tab == nil || tab.Closed() {
+				return
+			}
+			switch ev.Button {
+			case 3:
+				tab.Back()
+			case 4:
+				tab.Forward()
+			}
+		})
 		// Files dragged in from Windows Explorer or the desktop are uploaded
 		// to the active tab's currently displayed directory. The handlers sit
 		// on the window root so a drop anywhere in the content area counts.
@@ -204,7 +219,7 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 								mgo.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Surface))
 								return
 							}
-							shellListPane(a, tab, connUI, dropOver, dragCtl)
+							shellListPane(a, win, tab, connUI, dropOver, dragCtl)
 						})
 					})
 				})
@@ -314,13 +329,21 @@ func startDownloadDialogForViewer(a *app.App, v *app.Viewer) {
 var writeClipboardText = mygo.Clipboard.WriteText
 
 // copySelectedPaths writes the selected remote absolute paths of tab to the
-// system clipboard, one per line, and publishes a passive notice.
+// system clipboard, one per line, and publishes a passive notice. When nothing
+// is selected and the tab has a loaded directory, it copies the current
+// directory path instead.
 func copySelectedPaths(a *app.App, tab *app.BrowserTab) {
 	if tab == nil {
 		return
 	}
 	paths := sortedStringKeys(tab.Selected.PeekKeys())
 	if len(paths) == 0 {
+		cur := tab.CurrentPath.Peek()
+		if cur == "" || a.Phase.Peek() != app.PhaseConnected {
+			return
+		}
+		writeClipboardText(cur)
+		a.Notify(app.NoticeInfo, "已复制当前目录路径", cur)
 		return
 	}
 	writeClipboardText(strings.Join(paths, "\n"))

@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"io/fs"
 	"path"
 	"slices"
 	"strconv"
@@ -406,6 +407,49 @@ func FilterHidden(entries []remote.Entry, showHidden bool) []remote.Entry {
 		}
 	}
 	return out
+}
+
+// FilterEntries applies dotfile filtering and optional case-insensitive
+// substring matching on entry names. When query is blank it delegates directly
+// to FilterHidden so no extra allocation happens.
+func FilterEntries(entries []remote.Entry, showHidden bool, query string) []remote.Entry {
+	base := FilterHidden(entries, showHidden)
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" || len(base) == 0 {
+		return base
+	}
+	out := make([]remote.Entry, 0, len(base))
+	for i := range base {
+		if strings.Contains(strings.ToLower(base[i].Name), q) {
+			out = append(out, base[i])
+		}
+	}
+	return out
+}
+
+// FormatPermissions renders the 9 POSIX permission bits (e.g. "rwxr-xr-x").
+// When mode is zero/unknown it returns "—".
+func FormatPermissions(mode fs.FileMode) string {
+	perm := mode.Perm()
+	if mode == 0 {
+		return "—"
+	}
+	var buf [9]byte
+	for i := 0; i < 9; i++ {
+		if perm&(1<<uint(8-i)) != 0 {
+			switch i % 3 {
+			case 0:
+				buf[i] = 'r'
+			case 1:
+				buf[i] = 'w'
+			default:
+				buf[i] = 'x'
+			}
+		} else {
+			buf[i] = '-'
+		}
+	}
+	return string(buf[:])
 }
 
 // DefaultSortOrder is the initial table ordering.

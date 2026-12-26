@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -15,11 +17,12 @@ import (
 // shellListState is what the middle pane redraws for. It carries only the
 // coarse state; entry contents, sort order and selection are bindings.
 type shellListState struct {
-	phase app.Phase
-	nav   app.NavPhase
-	view  app.BrowserViewMode
-	empty bool
-	retry bool
+	phase    app.Phase
+	nav      app.NavPhase
+	view     app.BrowserViewMode
+	empty    bool
+	filtered bool
+	retry    bool
 }
 
 // shellListPane is the middle pane for one tab: one state driven by the
@@ -32,7 +35,7 @@ const (
 	selectionSyncDebounce       = 120 * time.Millisecond
 )
 
-func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dropOver *mgo.Signal[bool], dragCtl *fileDragController) {
+func shellListPane(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, connUI *connectionUI, dropOver *mgo.Signal[bool], dragCtl *fileDragController) {
 	// Mirror the table's selection into the tab. Watching Len with nil equal
 	// wakes on every set revision without allocating a key slice on every
 	// change; small selections sync immediately while large DragSelect sweeps
@@ -75,6 +78,13 @@ func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dropOv
 	)
 	pane.ContextMenu(shellMenuBuilder(a, tab, connUI, nil))
 	pane.Children(func() {
+		if tab.FilterOpen != nil && tab.FilterQuery != nil {
+			mgo.Show(func() bool {
+				return tab.FilterOpen.Get() && a.Phase.Get() == app.PhaseConnected
+			}, func() {
+				shellFilterBar(tab)
+			})
+		}
 		mgo.DynamicOn(func() shellListState {
 			st := shellListState{phase: a.Phase.Get()}
 			st.view = tab.ViewMode.Get()
@@ -83,6 +93,9 @@ func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dropOv
 				st.nav = tab.NavPhase.Get()
 				if st.nav == app.NavReady {
 					st.empty = len(tab.Entries.Get()) == 0
+					if tab.FilterQuery != nil {
+						st.filtered = strings.TrimSpace(tab.FilterQuery.Get()) != ""
+					}
 				}
 			case app.PhaseDisconnected:
 				st.retry = a.RetryAvailable.Get() || a.Dropped.Get()
@@ -100,11 +113,15 @@ func shellListPane(a *app.App, tab *app.BrowserTab, connUI *connectionUI, dropOv
 					shellNavErrorPane(a, tab)
 				case app.NavReady:
 					if st.empty {
-						shellEmptyFolderPane()
+						if st.filtered {
+							shellNoMatchPane(tab)
+						} else {
+							shellEmptyFolderPane()
+						}
 					} else if st.view == app.ViewLargeIcons {
-						shellFileGrid(a, tab, sorted, connUI, dragCtl)
+						shellFileGrid(a, win, tab, sorted, connUI, dragCtl)
 					} else {
-						shellFileTable(a, tab, sorted, connUI, dragCtl)
+						shellFileTable(a, win, tab, sorted, connUI, dragCtl)
 					}
 				default:
 					// Idle and Loading: never keep the old folder's rows.
@@ -190,9 +207,56 @@ func shellBusyPane(text, spinnerLabel string) {
 	})
 }
 
+func shellFilterBar(tab *app.BrowserTab) {
+	draft := mgo.NewSignal(tab.FilterQuery.Peek())
+	mgo.Watch(draft.Get, func(q, prev string) {
+		if q != prev {
+			tab.SetFilterQuery(q)
+		}
+	})
+	mgo.Row().Style(
+		s.Width(s.Fill), s.NoShrink(true), s.Padding(6, 10), s.Gap(8), s.Align(s.Center),
+		s.Background(colNavPane), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+	).Children(func() {
+		input := mgo.TextInput(draft).Label("筛选当前目录").
+			Placeholder("筛选当前目录中的文件或文件夹（Esc 关闭）…").
+			AutoFocus().
+			OnKey(func(ev mgo.KeyEvent) bool {
+				if ev.Key == mgo.KeyEscape {
+					tab.ClearFilter()
+					return true
+				}
+				return false
+			}).
+			Style(
+				s.Grow(1), s.MinWidth(0), s.Height(28), s.MinHeight(28),
+				s.Padding(0, 8), s.Background(colInputBg),
+				s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(6),
+			)
+		_ = input
+		mgo.Text(func() string {
+			shown := len(tab.Entries.Get())
+			total := tab.AllEntriesCount()
+			return fmt.Sprintf("%d / %d", shown, total)
+		}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+		mgo.Button("").Label("清除筛选").Tooltip("清除筛选并关闭（Esc）").
+			OnClick(func() { tab.ClearFilter() }).
+			Style(styleGhostIconButton, s.Width(26), s.Height(26)).Children(func() {
+			mgo.Icon(icoClose).Style(s.FontSize(13), s.NoShrink(true))
+		})
+	})
+}
+
+func shellNoMatchPane(tab *app.BrowserTab) {
+	shellStatePanel(icoFolderOutline, s.Palette.Accent, colAccentSoft,
+		"没有匹配的结果", func() string { return "当前筛选条件下没有找到文件或文件夹。" }, func() {
+			compactSecondaryButton("清除筛选", func() { tab.ClearFilter() })
+		})
+}
+
 func shellEmptyFolderPane() {
 	shellStatePanel(icoFolderOutline, s.Palette.Accent, colAccentSoft,
-		"此文件夹为空", func() string { return "这个目录中没有可显示的条目。" }, nil)
+		"此文件夹为空", func() string { return "这个目录中没有可显示的条目。可将本地文件或文件夹拖入此处上传。" }, nil)
 }
 
 func shellDisconnectedPane(a *app.App, connUI *connectionUI, retry bool) {
@@ -225,6 +289,7 @@ var (
 		{ID: "modified", Title: "修改时间", Width: 148, MinWidth: 112, Sortable: true},
 		{ID: "type", Title: "类型", Width: 92, MinWidth: 68, Sortable: true},
 		{ID: "size", Title: "大小", Width: 88, MinWidth: 64, Align: s.End, Sortable: true},
+		{ID: "mode", Title: "权限", Width: 88, MinWidth: 68, Sortable: false},
 	}
 	styleListCellRow = s.Of(
 		s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Align(s.Center),
@@ -267,7 +332,31 @@ func fileDragHandle(dragCtl *fileDragController, tab *app.BrowserTab, entry remo
 // range (DragSelect). The icon and filename form one contiguous drag-out
 // handle whose start distance (< DragSelect slop) guarantees drag-out never
 // wipes a multi-selection or selects neighboring rows.
-func shellFileTable(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.Entry], connUI *connectionUI, dragCtl *fileDragController) {
+func handleFileViewKey(a *app.App, tab *app.BrowserTab, ev mgo.KeyEvent) bool {
+	if ev.Mods == mgo.Ctrl && ev.Key == mgo.KeyC {
+		copySelectedFiles(a, tab, nil)
+		return true
+	}
+	if ev.Mods == 0 && ev.Key == mgo.KeyBackspace {
+		tab.Up()
+		return true
+	}
+	if ev.Mods == 0 && ev.Key == mgo.KeySpace && a.Phase.Peek() == app.PhaseConnected && tab.NavPhase.Peek() == app.NavReady {
+		keys := tab.Selected.PeekKeys()
+		if len(keys) == 1 {
+			entries := tab.Entries.Peek()
+			for i := range entries {
+				if entries[i].Path == keys[0] && app.IsOrdinaryFile(entries[i]) {
+					tab.ActivateEntry(entries[i])
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func shellFileTable(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.Entry], connUI *connectionUI, dragCtl *fileDragController) {
 	var dragOpts transfer.DragOptions
 	if dragCtl != nil {
 		dragOpts = transfer.DragOptions{
@@ -298,6 +387,8 @@ func shellFileTable(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.E
 			mgo.Text(app.EntryTypeLabel(e)).Style(styleListCellMuted)
 		case 3:
 			mgo.Text(app.FormatSize(e.Size, e.IsDir)).Style(styleListCellMuted)
+		case 4:
+			mgo.Text(app.FormatPermissions(e.Mode)).Style(styleListCellMuted, s.Font("monospace"), s.FontSize(12))
 		}
 	}
 
@@ -325,11 +416,7 @@ func shellFileTable(a *app.App, tab *app.BrowserTab, sorted *mgo.Memo[[]remote.E
 			Style(s.Width(s.Fill), s.Height(s.Fill))
 		tb.Rows.SelectionColor(colRowSelected).SelectionTextColor(colRowSelectedText)
 		tb.Rows.OnKey(func(ev mgo.KeyEvent) bool {
-			if ev.Mods == mgo.Ctrl && ev.Key == mgo.KeyC {
-				copySelectedFiles(a, tab, nil)
-				return true
-			}
-			return false
+			return handleFileViewKey(a, tab, ev)
 		})
 	})
 }

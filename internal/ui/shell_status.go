@@ -9,6 +9,7 @@ import (
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
+	"linux-file-look/internal/remote"
 )
 
 var (
@@ -266,11 +267,38 @@ func shellCountsText(a *app.App, tab *app.BrowserTab) string {
 	default:
 		return ""
 	}
-	s := fmt.Sprintf("%d 项", len(tab.Entries.Get()))
+	entries := tab.Entries.Get()
+	s := fmt.Sprintf("%d 项", len(entries))
 	if n := tab.Selected.Len(); n > 0 {
 		s += fmt.Sprintf(" · 已选 %d 项", n)
+		if totalSize, hasFiles := selectedOrdinarySize(tab, entries); hasFiles {
+			s += " (" + app.FormatSize(totalSize, false) + ")"
+		}
 	}
 	return s
+}
+
+func selectedOrdinarySize(tab *app.BrowserTab, entries []remote.Entry) (int64, bool) {
+	keys := tab.Selected.PeekKeys()
+	if len(keys) == 0 || len(entries) == 0 {
+		return 0, false
+	}
+	want := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		want[k] = struct{}{}
+	}
+	var total int64
+	hasFile := false
+	for i := range entries {
+		if _, ok := want[entries[i].Path]; !ok {
+			continue
+		}
+		if app.IsOrdinaryFile(entries[i]) && entries[i].Size >= 0 {
+			total += entries[i].Size
+			hasFile = true
+		}
+	}
+	return total, hasFile
 }
 
 func shellDownloadAmount(d *app.DownloadState) string {

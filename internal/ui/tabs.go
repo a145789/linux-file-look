@@ -125,6 +125,17 @@ func browserTabBar(a *app.App, win *app.BrowserWindow, activeTab *mgo.Memo[*app.
 						return styleTabInactive
 					})).
 					ContextMenu(tabMenuBuilder(a, win, tab, mgr)).
+					OnPointer(func(ev mgo.PointerEvent) {
+						if ev.Kind == mgo.PointerRelease && ev.Button == 2 {
+							tabs := win.Tabs.Peek()
+							for i, item := range tabs {
+								if item == tab {
+									mgr.closeTab(win, i)
+									return
+								}
+							}
+						}
+					}).
 					OnDragMissed(func(at mgo.Point) {
 						// The list ends at the last tab, so a drop just past it
 						// lands on "+" or on the strip's empty tail. Inside
@@ -215,4 +226,48 @@ func browserShortcuts(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 			tab.Refresh()
 		}
 	})
+	mgo.Shortcut(mgo.Ctrl, mgo.KeyF, func() {
+		if tab := navTab(); tab != nil && tab.FilterOpen != nil {
+			tab.FilterOpen.Set(true)
+		}
+	})
+	mgo.Shortcut(mgo.Ctrl|mgo.Shift, mgo.KeyC, func() {
+		if tab := navTab(); tab != nil {
+			copySelectedPaths(a, tab)
+		}
+	})
+	mgo.Shortcut(mgo.Ctrl, mgo.KeyH, func() {
+		a.SetShowHidden(!a.ShowHidden.Peek())
+	})
+	mgo.Shortcut(mgo.Ctrl|mgo.Shift, mgo.KeyT, func() {
+		win.ReopenClosedTab()
+	})
+	cycleTab := func(delta int) {
+		tabs := win.Tabs.Peek()
+		if len(tabs) <= 1 {
+			return
+		}
+		cur := win.Active.Peek()
+		next := (cur + delta + len(tabs)) % len(tabs)
+		win.Active.Set(next)
+	}
+	mgo.Shortcut(mgo.Ctrl, mgo.KeyTab, func() { cycleTab(1) })
+	mgo.Shortcut(mgo.Ctrl|mgo.Shift, mgo.KeyTab, func() { cycleTab(-1) })
+	for i := 1; i <= 9; i++ {
+		idx := i
+		key := mgo.Key1 + mgo.Key(i-1)
+		mgo.Shortcut(mgo.Ctrl, key, func() {
+			tabs := win.Tabs.Peek()
+			if len(tabs) == 0 {
+				return
+			}
+			if idx == 9 {
+				win.Active.Set(len(tabs) - 1)
+				return
+			}
+			if idx-1 < len(tabs) {
+				win.Active.Set(idx - 1)
+			}
+		})
+	}
 }
