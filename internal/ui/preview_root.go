@@ -41,6 +41,16 @@ func viewerRootFor(a *app.App, v *app.Viewer, onClosed func()) func() {
 				v.StepImage(1)
 			}
 		})
+		mgo.Shortcut(0, mgo.KeyPageUp, func() {
+			if canStepImage(v) {
+				v.StepImage(-1)
+			}
+		})
+		mgo.Shortcut(0, mgo.KeyPageDown, func() {
+			if canStepImage(v) {
+				v.StepImage(1)
+			}
+		})
 		mgo.Shortcut(mgo.Ctrl, mgo.KeyW, func() {
 			if native != nil && !native.IsDestroyed() {
 				native.Close()

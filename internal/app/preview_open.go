@@ -89,6 +89,8 @@ func (a *App) openPreviewEntries(tab *BrowserTab, entries []remote.Entry) []*Vie
 	a.previewBatches[batch] = struct{}{}
 	seen := make(map[string]struct{}, ordinary)
 	var out []*Viewer
+	var imgSiblings []remote.Entry
+	imgSiblingsReady := false
 	for _, entry := range entries {
 		if !isOrdinaryFile(entry) || entry.Path == "" {
 			continue
@@ -98,6 +100,13 @@ func (a *App) openPreviewEntries(tab *BrowserTab, entries []remote.Entry) []*Vie
 		}
 		seen[entry.Path] = struct{}{}
 		if v, _ := a.requestPreview(entry, true, "", tab, batch); v != nil {
+			if tab != nil && v.kind == preview.KindImage {
+				if !imgSiblingsReady {
+					imgSiblings = tab.imageSiblings()
+					imgSiblingsReady = true
+				}
+				v.SetImageSiblings(imgSiblings)
+			}
 			out = append(out, v)
 		}
 	}

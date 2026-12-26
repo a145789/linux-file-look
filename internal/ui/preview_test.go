@@ -1,9 +1,11 @@
 package ui
 
 import (
+	"bytes"
 	"errors"
 	"image"
 	"image/color"
+	"image/png"
 	"io"
 	"math"
 	"os"
@@ -2215,6 +2217,146 @@ func TestPreviewImageNavAcrossLoadingAndError(t *testing.T) {
 	drain()
 	if v.Entry().Path != e2.Path {
 		t.Fatalf("KeyRight on text preview stole image navigation: %q", v.Entry().Path)
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func previewTestPNG(t *testing.T, r, g, b uint8) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 12, 12))
+	c := color.RGBA{R: r, G: g, B: b, A: 255}
+	for y := 0; y < 12; y++ {
+		for x := 0; x < 12; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestPreviewImageFloatingNavButtonsAndPageKeys(t *testing.T) {
+	a, fs, drain := newPreviewTestAppWithFSDrain(t)
+	dataA := previewTestPNG(t, 200, 60, 60)
+	dataB := previewTestPNG(t, 60, 200, 60)
+	dataC := previewTestPNG(t, 60, 60, 200)
+	e1 := remote.Entry{Path: "/home/u/a.png", Name: "a.png", Size: int64(len(dataA)), Mode: 0o644, Type: "file"}
+	e2 := remote.Entry{Path: "/home/u/b.png", Name: "b.png", Size: int64(len(dataB)), Mode: 0o644, Type: "file"}
+	e3 := remote.Entry{Path: "/home/u/c.png", Name: "c.png", Size: int64(len(dataC)), Mode: 0o644, Type: "file"}
+	fs.addFile(e1.Path, dataA)
+	fs.addFile(e2.Path, dataB)
+	fs.addFile(e3.Path, dataC)
+
+	v := a.OpenViewer(e1)
+	if v == nil {
+		t.Fatalf("OpenViewer returned nil")
+	}
+	tt := mgo.NewTester(func() {
+		ctx := mgo.Current()
+		a.Attach(ctx.Post, ctx.After)
+		viewerRootFor(a, v, nil)()
+	}, 640, 440)
+	t.Cleanup(tt.Close)
+
+	waitReady := func(wantPath string) {
+		t.Helper()
+		previewPump(t, tt, wantPath+" ready", func() bool {
+			drain()
+			p := v.Preview.Peek()
+			return p != nil && p.Phase == app.PreviewReady && p.Kind == app.PreviewImage && p.Path == wantPath
+		})
+		tt.Frame()
+	}
+
+	// Single image: both floating nav buttons are hidden.
+	waitReady(e1.Path)
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "切换上一张"); ok {
+		t.Fatalf("floating prev button should be hidden with a single image")
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "切换下一张"); ok {
+		t.Fatalf("floating next button should be hidden with a single image")
+	}
+
+	// Attach three siblings: at index 0 only next is visible.
+	v.SetImageSiblings([]remote.Entry{e1, e2, e3})
+	tt.Frame()
+	if !tt.HasExactText("1 / 3") {
+		t.Fatalf("toolbar counter missing; texts=%q", tt.Texts())
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "切换上一张"); ok {
+		t.Fatalf("floating prev button should be hidden on first image")
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "切换下一张"); !ok {
+		t.Fatalf("floating next button should be visible on first image")
+	}
+
+	// Click floating next -> middle image shows both buttons.
+	if err := tt.Click("切换下一张"); err != nil {
+		t.Fatalf("click floating next to b.png: %v", err)
+	}
+	drain()
+	waitReady(e2.Path)
+	if !tt.HasExactText("2 / 3") {
+		t.Fatalf("expected counter 2 / 3; texts=%q", tt.Texts())
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "切换上一张"); !ok {
+		t.Fatalf("floating prev button should be visible on middle image")
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "切换下一张"); !ok {
+		t.Fatalf("floating next button should be visible on middle image")
+	}
+
+	// Click floating next -> last image hides next and keeps prev.
+	if err := tt.Click("切换下一张"); err != nil {
+		t.Fatalf("click floating next to c.png: %v", err)
+	}
+	drain()
+	waitReady(e3.Path)
+	if !tt.HasExactText("3 / 3") {
+		t.Fatalf("expected counter 3 / 3; texts=%q", tt.Texts())
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "切换上一张"); !ok {
+		t.Fatalf("floating prev button should be visible on last image")
+	}
+	if _, ok := tt.AccessByRole(mgo.RoleButton, "切换下一张"); ok {
+		t.Fatalf("floating next button should be hidden on last image")
+	}
+
+	// Click floating prev -> middle image.
+	if err := tt.Click("切换上一张"); err != nil {
+		t.Fatalf("click floating prev to b.png: %v", err)
+	}
+	drain()
+	waitReady(e2.Path)
+
+	// PageDown advances to c.png, PageUp rewinds to b.png.
+	tt.Key(0, mgo.KeyPageDown)
+	drain()
+	waitReady(e3.Path)
+	if v.Entry().Path != e3.Path || !tt.HasExactText("3 / 3") {
+		t.Fatalf("KeyPageDown did not advance to c.png: path=%q texts=%q", v.Entry().Path, tt.Texts())
+	}
+	tt.Key(0, mgo.KeyPageUp)
+	drain()
+	waitReady(e2.Path)
+	if v.Entry().Path != e2.Path || !tt.HasExactText("2 / 3") {
+		t.Fatalf("KeyPageUp did not rewind to b.png: path=%q texts=%q", v.Entry().Path, tt.Texts())
+	}
+
+	// Non-image preview ignores PageUp/PageDown.
+	v.Preview.Set(previewTextModel("note.txt", "hello"))
+	tt.Frame()
+	tt.Key(0, mgo.KeyPageDown)
+	drain()
+	if v.Entry().Path != e2.Path {
+		t.Fatalf("KeyPageDown on text preview stole image navigation: %q", v.Entry().Path)
+	}
+	tt.Key(0, mgo.KeyPageUp)
+	drain()
+	if v.Entry().Path != e2.Path {
+		t.Fatalf("KeyPageUp on text preview stole image navigation: %q", v.Entry().Path)
 	}
 	shellTestCheckDiagnostics(t, tt)
 }

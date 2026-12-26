@@ -616,6 +616,19 @@ func (t *BrowserTab) imageSiblings() []remote.Entry {
 	return out
 }
 
+func (t *BrowserTab) imageSiblingsFor(target remote.Entry) []remote.Entry {
+	out := t.imageSiblings()
+	if target.Path == "" || target.IsDir || preview.Classify(target.Name) != preview.KindImage {
+		return out
+	}
+	for i := range out {
+		if out[i].Path == target.Path {
+			return out
+		}
+	}
+	return SortEntries(append(out, target), t.SortOrder.Peek())
+}
+
 func (t *BrowserTab) activateRegularFile(entry remote.Entry) {
 	a := t.app
 	// Activating the same pending text candidate again is a duplicate request:
@@ -688,7 +701,9 @@ func (t *BrowserTab) activateSymlink(link remote.Entry) {
 			target.IsSymlink = true
 			t.Selected.Replace(link.Path)
 			t.setLastSelection([]string{link.Path})
-			if _, listener := a.requestPreview(target, false, "", t, nil); listener != nil {
+			if v, listener := a.requestPreview(target, false, "", t, nil); v != nil && v.kind == preview.KindImage {
+				v.SetImageSiblings(t.imageSiblingsFor(target))
+			} else if listener != nil {
 				t.activateCancel = func() { a.removePreviewListener(listener) }
 			}
 		})

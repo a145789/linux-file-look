@@ -263,6 +263,48 @@ func previewImageView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 						}),
 					).Label(label)
 			})
+
+			if v != nil && v.ImageNav != nil {
+				mgo.Show(func() bool {
+					nav := v.ImageNav.Get()
+					return nav.Total > 1 && nav.HasPrev
+				}, func() {
+					mgo.Box().Style(
+						s.Position(s.Absolute), s.Left(20), s.Top(0), s.Bottom(0), s.Justify(s.Center),
+					).Children(func() {
+						previewFloatingNavButton(icoBack, "切换上一张", "上一张图片（←）", func() {
+							v.StepImage(-1)
+						})
+					})
+				})
+				mgo.Show(func() bool {
+					nav := v.ImageNav.Get()
+					return nav.Total > 1 && nav.HasNext
+				}, func() {
+					mgo.Box().Style(
+						s.Position(s.Absolute), s.Right(20), s.Top(0), s.Bottom(0), s.Justify(s.Center),
+					).Children(func() {
+						previewFloatingNavButton(icoForward, "切换下一张", "下一张图片（→）", func() {
+							v.StepImage(1)
+						})
+					})
+				})
+			}
 		})
+	})
+}
+
+func previewFloatingNavButton(icon *mgo.SVG, label, tip string, click func()) mgo.Element {
+	return mgo.Button("").Label(label).Tooltip(tip).OnClick(click).
+		Style(
+			s.Width(36), s.Height(36), s.Padding(0), s.Gap(0), s.Shrink(0),
+			s.Align(s.Center), s.Justify(s.Center), s.Radius(18),
+			s.Background(colOverlayNavBg), s.BorderWidth(1), s.BorderColor(colOverlayNavBorder),
+			s.TextColor(s.Palette.Text),
+			s.Shadow(s.BoxShadow{Y: 2, Blur: 8, Color: s.RGBA(0, 0, 0, 0.16)}),
+			s.Hover(s.Background(colOverlayNavHover)),
+			s.Pressed(s.Background(colOverlayNavPressed)),
+		).Children(func() {
+		mgo.Icon(icon).Style(s.FontSize(18), s.NoShrink(true))
 	})
 }

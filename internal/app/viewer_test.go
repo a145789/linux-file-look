@@ -1096,6 +1096,158 @@ func TestViewerImageSiblingsAndStep(t *testing.T) {
 	}
 }
 
+func TestOpenPreviewEntriesForTabAttachesImageSiblings(t *testing.T) {
+	f := newViewerFixture(t)
+	a := f.a
+	mod := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	imgA := f.home + "/a.png"
+	imgB := f.home + "/b.png"
+	imgC := f.home + "/c.png"
+	pngData := testPNG(t, 4, 4)
+	f.fsys.setFile(imgA, pngData)
+	f.fsys.setFile(imgB, pngData)
+	f.fsys.setFile(imgC, pngData)
+	eA := fileEntry(imgA, pngData, mod)
+	eB := fileEntry(imgB, pngData, mod)
+	eC := fileEntry(imgC, pngData, mod)
+	eNote := fileEntry(f.note, f.noteData, mod)
+	f.fsys.setDir(f.home, eA, eB, eC, eNote)
+	a.Refresh()
+	f.env.pumpUntil("dir ready", func() bool { return a.NavPhase.Peek() == NavReady && len(a.Entries.Peek()) == 4 })
+
+	tab := a.primaryTab()
+	out := a.OpenPreviewEntriesForTab(tab, []remote.Entry{eB, eNote})
+	if len(out) != 1 || out[0].Entry().Path != imgB {
+		t.Fatalf("OpenPreviewEntriesForTab sync viewers = %v, want [b.png]", out)
+	}
+	vB := out[0]
+	f.env.waitViewer("b.png ready", vB, PreviewReady)
+	nav := vB.ImageNav.Peek()
+	if nav.Total != 3 || nav.Index != 1 || !nav.HasPrev || !nav.HasNext {
+		t.Fatalf("b.png ImageNav = %+v, want {Index:1 Total:3 HasPrev:true HasNext:true}", nav)
+	}
+	if !vB.StepImage(1) || vB.Entry().Path != imgC {
+		t.Fatalf("StepImage(1) did not advance to c.png, got %q", vB.Entry().Path)
+	}
+	f.env.waitViewer("c.png ready", vB, PreviewReady)
+	if nav := vB.ImageNav.Peek(); nav.Total != 3 || nav.Index != 2 || !nav.HasPrev || nav.HasNext {
+		t.Fatalf("c.png ImageNav = %+v, want {Index:2 Total:3 HasPrev:true HasNext:false}", nav)
+	}
+	if !vB.StepImage(-1) || vB.Entry().Path != imgB {
+		t.Fatalf("StepImage(-1) did not rewind to b.png, got %q", vB.Entry().Path)
+	}
+
+	// Opening multiple images in one batch attaches siblings to each.
+	vB.Close()
+	outMulti := a.OpenPreviewEntriesForTab(tab, []remote.Entry{eA, eC})
+	if len(outMulti) != 2 {
+		t.Fatalf("OpenPreviewEntriesForTab multi sync viewers = %d, want 2", len(outMulti))
+	}
+	if got := outMulti[0].ImageNav.Peek(); got.Total != 3 || got.Index != 0 || got.HasPrev || !got.HasNext {
+		t.Fatalf("multi a.png ImageNav = %+v", got)
+	}
+	if got := outMulti[1].ImageNav.Peek(); got.Total != 3 || got.Index != 2 || !got.HasPrev || got.HasNext {
+		t.Fatalf("multi c.png ImageNav = %+v", got)
+	}
+}
+
+func TestActivateSymlinkImageAttachesSiblingsAndSteps(t *testing.T) {
+	f := newViewerFixture(t)
+	a := f.a
+	mod := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	imgA := f.home + "/a.png"
+	linkB := f.home + "/b-link.png"
+	imgC := f.home + "/c.png"
+	pngData := testPNG(t, 4, 4)
+	f.fsys.setFile(imgA, pngData)
+	f.fsys.setFile(linkB, pngData)
+	f.fsys.setFile(imgC, pngData)
+	eA := fileEntry(imgA, pngData, mod)
+	eLinkB := symlinkEntry(linkB, mod)
+	eC := fileEntry(imgC, pngData, mod)
+	f.fsys.setStat(linkB, fileEntry(linkB, pngData, mod))
+	f.fsys.setDir(f.home, eA, eLinkB, eC)
+	a.Refresh()
+	f.env.pumpUntil("dir ready", func() bool { return a.NavPhase.Peek() == NavReady && len(a.Entries.Peek()) == 3 })
+
+	tab := a.primaryTab()
+	tab.ActivateEntry(eLinkB)
+	f.env.pumpUntil("symlink image viewer opened", func() bool { return a.ViewerForPath(linkB) != nil })
+	v := a.ViewerForPath(linkB)
+	f.env.waitViewer("b-link.png ready", v, PreviewReady)
+	if v.CanDownload() {
+		t.Fatal("symlink viewer should not be downloadable")
+	}
+	nav := v.ImageNav.Peek()
+	if nav.Total != 3 || nav.Index != 1 || !nav.HasPrev || !nav.HasNext {
+		t.Fatalf("symlink ImageNav = %+v, want {Index:1 Total:3 HasPrev:true HasNext:true}", nav)
+	}
+	if !v.StepImage(1) || v.Entry().Path != imgC || !v.CanDownload() {
+		t.Fatalf("StepImage(1) from symlink failed: path=%q canDownload=%t", v.Entry().Path, v.CanDownload())
+	}
+	f.env.waitViewer("c.png ready", v, PreviewReady)
+	if !v.StepImage(-1) || v.Entry().Path != linkB || v.CanDownload() {
+		t.Fatalf("StepImage(-1) back to symlink failed: path=%q canDownload=%t", v.Entry().Path, v.CanDownload())
+	}
+	v.Close()
+
+	// Descending sort order is respected when inserting the symlink target.
+	desc := DefaultSortOrder()
+	desc.Descending = true
+	tab.SortOrder.Set(desc)
+	tab.ActivateEntry(eLinkB)
+	f.env.pumpUntil("symlink viewer reopened", func() bool { return a.ViewerForPath(linkB) != nil })
+	v = a.ViewerForPath(linkB)
+	f.env.waitViewer("b-link.png ready desc", v, PreviewReady)
+	if !v.StepImage(1) || v.Entry().Path != imgA {
+		t.Fatalf("descending StepImage(1) from b-link.png went to %q, want a.png", v.Entry().Path)
+	}
+}
+
+func TestOpenViewerAutoDiscoversImageSiblings(t *testing.T) {
+	f := newViewerFixture(t)
+	a := f.a
+	mod := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	imgA := f.home + "/a.png"
+	imgB := f.home + "/b.png"
+	imgC := f.home + "/c.png"
+	otherImg := "/other/solo.png"
+	pngData := testPNG(t, 4, 4)
+	f.fsys.setFile(imgA, pngData)
+	f.fsys.setFile(imgB, pngData)
+	f.fsys.setFile(imgC, pngData)
+	f.fsys.setFile(otherImg, pngData)
+	eA := fileEntry(imgA, pngData, mod)
+	eB := fileEntry(imgB, pngData, mod)
+	eC := fileEntry(imgC, pngData, mod)
+	eOther := fileEntry(otherImg, pngData, mod)
+	f.fsys.setDir(f.home, eA, eB, eC)
+	a.Refresh()
+	f.env.pumpUntil("dir ready", func() bool { return a.NavPhase.Peek() == NavReady && len(a.Entries.Peek()) == 3 })
+
+	vB := a.OpenViewer(eB)
+	if vB == nil {
+		t.Fatal("OpenViewer(b.png) returned nil")
+	}
+	f.env.waitViewer("b.png ready", vB, PreviewReady)
+	if nav := vB.ImageNav.Peek(); nav.Total != 3 || nav.Index != 1 || !nav.HasPrev || !nav.HasNext {
+		t.Fatalf("OpenViewer auto-discovered ImageNav = %+v, want {Index:1 Total:3 HasPrev:true HasNext:true}", nav)
+	}
+	if !vB.StepImage(1) || vB.Entry().Path != imgC {
+		t.Fatalf("StepImage(1) after OpenViewer discovery got %q, want c.png", vB.Entry().Path)
+	}
+
+	// An image whose parent directory is not open in any ready tab gets no siblings.
+	vOther := a.OpenViewer(eOther)
+	if vOther == nil {
+		t.Fatal("OpenViewer(solo.png) returned nil")
+	}
+	f.env.waitViewer("solo.png ready", vOther, PreviewReady)
+	if nav := vOther.ImageNav.Peek(); nav.Total != 0 || nav.HasPrev || nav.HasNext {
+		t.Fatalf("unmatched dir OpenViewer ImageNav = %+v, want empty", nav)
+	}
+}
+
 func TestViewerTextTailAndVideoAudioPref(t *testing.T) {
 	f := newViewerFixture(t)
 	a := f.a

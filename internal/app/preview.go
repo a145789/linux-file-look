@@ -153,7 +153,29 @@ func (a *App) SetViewerHooks(opened func(v *Viewer, created bool), closed func(v
 // or after Shutdown.
 func (a *App) OpenViewer(entry remote.Entry) *Viewer {
 	v, _ := a.requestPreview(entry, isOrdinaryFile(entry), "", nil, nil)
+	if v != nil && v.kind == preview.KindImage && v.ImageNav != nil && v.ImageNav.Peek().Total <= 1 {
+		if tab := a.readyTabForPath(RemoteParent(entry.Path)); tab != nil {
+			v.SetImageSiblings(tab.imageSiblingsFor(entry))
+		}
+	}
 	return v
+}
+
+func (a *App) readyTabForPath(dir string) *BrowserTab {
+	if a == nil || dir == "" {
+		return nil
+	}
+	for _, w := range a.windows {
+		if w == nil || w.Tabs == nil {
+			continue
+		}
+		for _, t := range w.Tabs.Peek() {
+			if t != nil && !t.closed && t.NavPhase.Peek() == NavReady && t.CurrentPath.Peek() == dir {
+				return t
+			}
+		}
+	}
+	return nil
 }
 
 // focusViewer announces that an existing viewer should be focused and returns it.
