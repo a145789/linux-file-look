@@ -100,7 +100,7 @@ jobs:
         run: pwsh -NoProfile -File .\build.ps1 -SkipInstaller
 
       - name: Upload Windows CI snapshot artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-file-look-windows-amd64-snapshot
           retention-days: 7
