@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -62,6 +63,26 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 		uploadUI.Dialogs()
 		dragCtl := newFileDragController(a, win, native)
 		dropOver := mgo.NewSignal(false)
+
+		if native != nil {
+			var forceClose atomic.Bool
+			offClose := native.OnClose(func(e *mygo.CloseEvent) {
+				if e.Quitting || forceClose.Load() || len(a.BrowserWindows()) > 1 {
+					return
+				}
+				if a.ActiveBusySummary() == "" {
+					return
+				}
+				e.PreventDefault()
+				connUI.requestCloseWindow(func() {
+					forceClose.Store(true)
+					if !native.IsDestroyed() {
+						native.Close()
+					}
+				})
+			})
+			mgo.OnCleanup(offClose)
+		}
 
 		mgo.OnCleanup(func() {
 			dragCtl.close()
@@ -261,8 +282,15 @@ func startDownloadDialogForEntry(a *app.App, entry remote.Entry) {
 	// download must never silently read the same path from a different session.
 	gen := a.SessionGen()
 	defaultPath := entry.Name
-	if downloads, err := mygo.App.Path(mygo.PathDownloads); err == nil && downloads != "" {
-		defaultPath = filepath.Join(downloads, entry.Name)
+	if lastDir := a.LastDownloadDir(); lastDir != "" {
+		if info, err := os.Stat(lastDir); err == nil && info.IsDir() {
+			defaultPath = filepath.Join(lastDir, entry.Name)
+		}
+	}
+	if defaultPath == entry.Name {
+		if downloads, err := mygo.App.Path(mygo.PathDownloads); err == nil && downloads != "" {
+			defaultPath = filepath.Join(downloads, entry.Name)
+		}
 	}
 	go func() {
 		posted := false
@@ -285,6 +313,7 @@ func startDownloadDialogForEntry(a *app.App, entry remote.Entry) {
 			if path == "" {
 				return // canceled: nothing changes
 			}
+			a.SetLastDownloadDir(filepath.Dir(path))
 			// StartDownloadEntryForGen drops a stale generation silently (no
 			// banner, no download); live failures still reach the app's banner.
 			_ = a.StartDownloadEntryForGen(gen, entry, path)

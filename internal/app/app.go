@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -135,6 +137,8 @@ type Notice struct {
 	Title       string
 	Description string
 	WindowID    string
+	ActionLabel string
+	RevealPath  string
 }
 
 // Banner is a dismissible message above the file area.
@@ -147,14 +151,15 @@ type Banner struct {
 // DragCopyState describes the active or recently completed Ctrl+C /
 // "复制文件" local staging operation shown in the status bar.
 type DragCopyState struct {
-	Count     int
-	DoneCount int
-	Name      string
-	Written   int64
-	Total     int64
-	Ready     bool
-	Canceling bool
-	Files     []DragOutFile
+	Count       int
+	DoneCount   int
+	Name        string
+	Written     int64
+	Total       int64
+	BytesPerSec float64
+	Ready       bool
+	Canceling   bool
+	Files       []DragOutFile
 }
 
 // DownloadState is the active download shown in the status bar.
@@ -163,6 +168,7 @@ type DownloadState struct {
 	Dest         string
 	Written      int64
 	Total        int64
+	BytesPerSec  float64
 	UnknownTotal bool
 	Canceling    bool
 }
@@ -603,6 +609,10 @@ func (a *App) Notify(kind NoticeKind, title, description string) {
 // notifyWindow publishes a notice for one browser window, or app-wide when
 // windowID is empty. Background work reaches it only through dispatch.
 func (a *App) notifyWindow(windowID string, kind NoticeKind, title, description string) {
+	a.notifyWindowAction(windowID, kind, title, description, "", "")
+}
+
+func (a *App) notifyWindowAction(windowID string, kind NoticeKind, title, description, actionLabel, revealPath string) {
 	if a.closed || title == "" {
 		return
 	}
@@ -618,6 +628,8 @@ func (a *App) notifyWindow(windowID string, kind NoticeKind, title, description 
 		Title:       title,
 		Description: description,
 		WindowID:    windowID,
+		ActionLabel: actionLabel,
+		RevealPath:  revealPath,
 	})
 }
 
@@ -722,6 +734,46 @@ func (a *App) SetVideoAudioPref(volume float64, muted bool) {
 	a.cfg.VideoVolume = &v
 	a.cfg.VideoMuted = muted
 	a.savePreference("video_audio")
+}
+
+// LastDownloadDir returns the last local directory chosen in the Save dialog.
+func (a *App) LastDownloadDir() string {
+	if a == nil {
+		return ""
+	}
+	return a.cfg.LastDownloadDir
+}
+
+// SetLastDownloadDir persists the last local directory chosen in the Save dialog.
+func (a *App) SetLastDownloadDir(dir string) {
+	if a == nil || a.closed || dir == "" || a.cfg.LastDownloadDir == dir {
+		return
+	}
+	a.cfg.LastDownloadDir = dir
+	a.savePreference("last_download_dir")
+}
+
+// ActiveBusySummary returns a human-readable Chinese summary of active
+// transfers or open interactive shells that would be interrupted by
+// disconnecting or closing the last browser window. Returns "" when idle.
+func (a *App) ActiveBusySummary() string {
+	if a == nil {
+		return ""
+	}
+	var parts []string
+	if a.Upload != nil && a.Upload.Peek() != nil {
+		parts = append(parts, "正在进行的上传任务")
+	}
+	if a.Download != nil && a.Download.Peek() != nil {
+		parts = append(parts, "正在进行的下载任务")
+	}
+	if n := len(a.shells); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个远程 Shell 窗口", n))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "、")
 }
 
 // ConnectionByID returns the saved connection profile.

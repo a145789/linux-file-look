@@ -153,6 +153,41 @@ func FormatSize(size int64, isDir bool) string {
 	return string(b)
 }
 
+// FormatSpeed renders a transfer rate such as "8.4 MB/s". Returns "" for
+// non-positive values.
+func FormatSpeed(bytesPerSec float64) string {
+	if bytesPerSec <= 0 {
+		return ""
+	}
+	return FormatSize(int64(bytesPerSec), false) + "/s"
+}
+
+// FormatETA renders an estimated remaining time such as "约 12s" or "约 2m 15s".
+// Returns "" when remaining bytes or speed are unknown/non-positive.
+func FormatETA(remaining int64, bytesPerSec float64) string {
+	if remaining <= 0 || bytesPerSec <= 0 {
+		return ""
+	}
+	secs := int64(float64(remaining)/bytesPerSec + 0.5)
+	if secs < 1 {
+		secs = 1
+	}
+	if secs < 60 {
+		return "约 " + strconv.FormatInt(secs, 10) + "s"
+	}
+	mins := secs / 60
+	remSec := secs % 60
+	if mins < 60 {
+		if remSec == 0 {
+			return "约 " + strconv.FormatInt(mins, 10) + "m"
+		}
+		return "约 " + strconv.FormatInt(mins, 10) + "m " + strconv.FormatInt(remSec, 10) + "s"
+	}
+	hours := mins / 60
+	remMin := mins % 60
+	return "约 " + strconv.FormatInt(hours, 10) + "h " + strconv.FormatInt(remMin, 10) + "m"
+}
+
 // FormatModified renders a modification time in local time as YYYY-MM-DD HH:MM.
 func FormatModified(t time.Time) string {
 	if t.IsZero() {

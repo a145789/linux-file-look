@@ -215,6 +215,43 @@ func (a *App) StartDownloadEntryForGen(gen uint64, entry remote.Entry, dest stri
 	return a.beginDownloadEntry(entry, dest)
 }
 
+// speedTracker computes a smoothed transfer rate (bytes/sec) from cumulative
+// byte counts without allocating.
+type speedTracker struct {
+	startTime time.Time
+	lastTime  time.Time
+	lastBytes int64
+	rate      float64
+}
+
+func (st *speedTracker) sample(now time.Time, totalBytes int64) float64 {
+	if st.startTime.IsZero() {
+		st.startTime = now
+		st.lastTime = now
+		st.lastBytes = totalBytes
+		return 0
+	}
+	dt := now.Sub(st.lastTime).Seconds()
+	if dt >= 0.2 {
+		inst := float64(totalBytes-st.lastBytes) / dt
+		if inst >= 0 {
+			if st.rate <= 0 {
+				st.rate = inst
+			} else {
+				st.rate = st.rate*0.6 + inst*0.4
+			}
+		}
+		st.lastTime = now
+		st.lastBytes = totalBytes
+	} else if st.rate <= 0 {
+		elapsed := now.Sub(st.startTime).Seconds()
+		if elapsed > 0.05 && totalBytes > 0 {
+			st.rate = float64(totalBytes) / elapsed
+		}
+	}
+	return st.rate
+}
+
 func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 	fs := a.sessionFS
 	if fs == nil {
@@ -291,7 +328,7 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 					}
 					return
 				}
-				a.Notify(NoticeSuccess, "下载完成", "已保存到 "+dest)
+				a.notifyWindowAction("", NoticeSuccess, "下载完成", "已保存到 "+dest, "在文件夹中显示", dest)
 				a.logf("download complete path=%q bytes=%d", entry.Path, written)
 			})
 		}
@@ -304,6 +341,7 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 			var written int64
 			lastPosted := int64(0)
 			var lastPostTime time.Time
+			var tracker speedTracker
 			req := thumbhelper.StreamReadRequest{
 				Path: entry.Path, Size: uint64(max(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix(),
 				Offset: 0, Length: uint64(max(entry.Size, 0)), AdaptiveCompression: true, ReadToEOF: unknown,
@@ -324,6 +362,7 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 					lastPostTime = now
 					lastPosted = written
 					progressBytes := written
+					rate := tracker.sample(now, progressBytes)
 					a.dispatch(func() {
 						if a.closed || gen != a.gen || id != a.downloadID {
 							return
@@ -334,6 +373,7 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 						}
 						next := *cur
 						next.Written = progressBytes
+						next.BytesPerSec = rate
 						if unknown {
 							next.Total = 0
 							next.UnknownTotal = true
@@ -511,6 +551,7 @@ func (a *App) downloadPipelined(
 	var written int64
 	lastPosted := int64(0)
 	var lastPostTime time.Time
+	var tracker speedTracker
 	eof := false
 	firstDone := false
 	for !eof {
@@ -585,6 +626,7 @@ func (a *App) downloadPipelined(
 				lastPostTime = now
 				lastPosted = written
 				progressBytes := written
+				rate := tracker.sample(now, progressBytes)
 				a.dispatch(func() {
 					if a.closed || gen != a.gen || id != a.downloadID {
 						return
@@ -595,6 +637,7 @@ func (a *App) downloadPipelined(
 					}
 					next := *cur
 					next.Written = progressBytes
+					next.BytesPerSec = rate
 					if unknown {
 						next.Total = 0
 						next.UnknownTotal = true

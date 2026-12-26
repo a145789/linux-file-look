@@ -85,6 +85,14 @@ type connectionUI struct {
 	// while connected.
 	switchOpen   *mgo.Signal[bool]
 	switchTarget *mgo.Signal[*config.Connection]
+
+	// Guard dialog when disconnecting or closing the last browser window
+	// while transfers or interactive shells are active.
+	busyOpen    *mgo.Signal[bool]
+	busySummary *mgo.Signal[string]
+	busyTitle   *mgo.Signal[string]
+	busyConfirm *mgo.Signal[string]
+	busyAction  func()
 }
 
 // newConnectionUI creates the connection dialog state. It must be called
@@ -116,6 +124,10 @@ func newConnectionUI(a *app.App, windowID string) *connectionUI {
 		hostReq:         mgo.NewSignal[*app.HostKeyRequest](nil),
 		switchOpen:      mgo.NewSignal(false),
 		switchTarget:    mgo.NewSignal[*config.Connection](nil),
+		busyOpen:        mgo.NewSignal(false),
+		busySummary:     mgo.NewSignal(""),
+		busyTitle:       mgo.NewSignal(""),
+		busyConfirm:     mgo.NewSignal(""),
 	}
 	mgo.Watch(c.Open.Get, func(open, prev bool) {
 		switch {
@@ -190,6 +202,40 @@ func (c *connectionUI) connectOrOpenProfile(profile config.Connection) {
 	if needsDialog {
 		c.openProfile(profile)
 	}
+}
+
+func (c *connectionUI) requestDisconnect() {
+	if c == nil {
+		return
+	}
+	summary := c.a.ActiveBusySummary()
+	if summary == "" {
+		c.a.Disconnect()
+		return
+	}
+	c.busyTitle.Set("确定断开连接？")
+	c.busySummary.Set(summary)
+	c.busyConfirm.Set("仍要断开")
+	c.busyAction = func() { c.a.Disconnect() }
+	c.busyOpen.Set(true)
+}
+
+func (c *connectionUI) requestCloseWindow(onConfirm func()) {
+	if c == nil {
+		return
+	}
+	summary := c.a.ActiveBusySummary()
+	if summary == "" {
+		if onConfirm != nil {
+			onConfirm()
+		}
+		return
+	}
+	c.busyTitle.Set("确定关闭窗口？")
+	c.busySummary.Set(summary)
+	c.busyConfirm.Set("仍要关闭")
+	c.busyAction = onConfirm
+	c.busyOpen.Set(true)
 }
 
 func (c *connectionUI) confirmSwitch() {
@@ -269,6 +315,37 @@ func (c *connectionUI) Dialogs() {
 	mgo.Dialog(c.Open, c.connectionDialog)
 	mgo.Dialog(c.hostOpen, c.hostKeyDialog)
 	mgo.Dialog(c.switchOpen, c.switchHostDialog)
+	mgo.Dialog(c.busyOpen, c.busyGuardDialog)
+}
+
+func (c *connectionUI) busyGuardDialog(panel mgo.Element) {
+	panel.Label("操作确认")
+	panel.Style(s.Width(440), s.MaxWidth(s.Percent(92)), styleDialogPanel)
+	mgo.Column().Style(s.Width(s.Fill), s.Gap(0), s.Background(s.Palette.Surface)).Children(func() {
+		mgo.Column().Style(s.Width(s.Fill), s.Padding(18, 20, 14, 20), s.Gap(8)).Children(func() {
+			mgo.Text(c.busyTitle.Get).Style(s.FontSize(16), s.FontWeight(s.Semibold))
+			mgo.Text(func() string {
+				return "当前仍有：" + c.busySummary.Get() + "。继续将中断上述任务或关闭终端窗口。"
+			}).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
+		})
+		mgo.Row().Style(
+			s.Width(s.Fill), s.Padding(12, 20, 16, 20), s.Gap(8), s.Justify(s.End),
+			s.Background(colCardBg), s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider),
+		).Children(func() {
+			compactSecondaryButton("取消", func() {
+				c.busyOpen.Set(false)
+				c.busyAction = nil
+			}).Style(s.Padding(0, 16))
+			mgo.PrimaryButton(c.busyConfirm.Get).OnClick(func() {
+				fn := c.busyAction
+				c.busyAction = nil
+				c.busyOpen.Set(false)
+				if fn != nil {
+					fn()
+				}
+			}).Style(s.Height(30), s.Padding(0, 16), s.NoWrap(true))
+		})
+	})
 }
 
 func (c *connectionUI) switchHostDialog(panel mgo.Element) {

@@ -98,14 +98,44 @@ func (u *uploadUI) dialog(panel mgo.Element) {
 					s.Width(s.Fill), s.Padding(10, 12), s.Gap(4),
 					s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(8),
 				).Children(func() {
-					shown := req.Conflicts
-					if len(shown) > 6 {
-						shown = shown[:6]
+					shown := req.ConflictDetails
+					if len(shown) > 0 {
+						if len(shown) > 6 {
+							shown = shown[:6]
+						}
+						for _, c := range shown {
+							localDesc := "目录"
+							if !c.LocalIsDir {
+								localDesc = app.FormatSize(c.LocalSize, false)
+								if !c.LocalModTime.IsZero() {
+									localDesc += " " + app.FormatModified(c.LocalModTime)
+								}
+							}
+							remoteDesc := "目录"
+							if !c.RemoteIsDir {
+								remoteDesc = app.FormatSize(c.RemoteSize, false)
+								if !c.RemoteModTime.IsZero() {
+									remoteDesc += " " + app.FormatModified(c.RemoteModTime)
+								}
+							}
+							detail := "• " + c.RelPath
+							mgo.Column().Style(s.Width(s.Fill), s.Gap(1)).Children(func() {
+								mgo.Text(detail).Style(s.FontSize(12.5), s.SingleLine(true), s.NoWrap(true)).Tooltip(c.RelPath)
+								mgo.Text("  本地：" + localDesc + "  |  远端：" + remoteDesc).Style(
+									s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.NoWrap(true),
+								)
+							})
+						}
+					} else {
+						fallback := req.Conflicts
+						if len(fallback) > 6 {
+							fallback = fallback[:6]
+						}
+						for _, c := range fallback {
+							mgo.Text("• "+c).Style(s.FontSize(12.5), s.SingleLine(true), s.NoWrap(true)).Tooltip(c)
+						}
 					}
-					for _, c := range shown {
-						mgo.Text("• "+c).Style(s.FontSize(12.5), s.SingleLine(true), s.NoWrap(true)).Tooltip(c)
-					}
-					if len(req.Conflicts) > len(shown) {
+					if len(req.Conflicts) > 6 {
 						mgo.Textf("…等 %d 项", len(req.Conflicts)).Style(
 							s.FontSize(12), s.TextColor(s.Palette.TextMuted),
 						)
@@ -113,7 +143,7 @@ func (u *uploadUI) dialog(panel mgo.Element) {
 				})
 				mgo.Row().Style(s.Width(s.Fill), s.Gap(7), s.Align(s.Start)).Children(func() {
 					mgo.Icon(icoAlertTriangle).Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
-					mgo.Text("继续上传将用本地文件替换同名远端文件；取消则不会上传任何文件。").
+					mgo.Text("可选择覆盖同名远端文件、跳过冲突仅上传其余新项目，或取消本次上传。").
 						Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.5), s.Grow(1), s.MinWidth(0))
 				})
 			})
@@ -123,13 +153,17 @@ func (u *uploadUI) dialog(panel mgo.Element) {
 				s.Background(colCardBg), s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider),
 			).Children(func() {
 				compactSecondaryButton("取消", func() {
-					u.a.AnswerUploadPrompt(false)
+					u.a.AnswerUploadDecision(app.UploadDecisionCancel)
 					u.open.Set(false)
-				}).Style(s.Padding(0, 16))
+				}).Style(s.Padding(0, 14))
+				compactSecondaryButton("跳过冲突项", func() {
+					u.a.AnswerUploadDecision(app.UploadDecisionSkip)
+					u.open.Set(false)
+				}).Tooltip("保留远端同名文件，仅上传不冲突的项目").Style(s.Padding(0, 14))
 				mgo.PrimaryButton("覆盖并上传").
 					Tooltip("替换同名远端文件并继续上传").
 					OnClick(func() {
-						u.a.AnswerUploadPrompt(true)
+						u.a.AnswerUploadDecision(app.UploadDecisionOverwrite)
 						u.open.Set(false)
 					}).
 					Style(s.Height(30), s.Padding(0, 16), s.NoWrap(true))

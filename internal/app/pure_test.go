@@ -652,6 +652,21 @@ func TestFilterEntriesAndFormatPermissions(t *testing.T) {
 	}
 }
 
+func TestFormatSpeedAndETA(t *testing.T) {
+	if got := FormatSpeed(0); got != "" {
+		t.Fatalf("FormatSpeed(0) = %q", got)
+	}
+	if got := FormatSpeed(2 << 20); got != "2.00 MB/s" {
+		t.Fatalf("FormatSpeed(2MiB) = %q, want 2.00 MB/s", got)
+	}
+	if got := FormatETA(10<<20, 2<<20); got != "约 5s" {
+		t.Fatalf("FormatETA(10MiB, 2MiB/s) = %q, want 约 5s", got)
+	}
+	if got := FormatETA(125<<20, 1<<20); got != "约 2m 5s" {
+		t.Fatalf("FormatETA(125MiB, 1MiB/s) = %q, want 约 2m 5s", got)
+	}
+}
+
 func sortedKeys(keys []string) []string {
 	out := make([]string, len(keys))
 	copy(out, keys)

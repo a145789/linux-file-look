@@ -160,10 +160,21 @@ func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 					mgo.Show(func() bool { return uploadCount.Get() != "" }, func() {
 						mgo.Text(uploadCount.Get).Style(s.NoShrink(true), s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
 					})
+					mgo.Show(func() bool {
+						u := a.Upload.Get()
+						return u != nil && u.QueuedBatches > 0
+					}, func() {
+						mgo.Text(func() string {
+							if u := a.Upload.Get(); u != nil && u.QueuedBatches > 0 {
+								return fmt.Sprintf("排队 +%d", u.QueuedBatches)
+							}
+							return ""
+						}).Style(s.NoShrink(true), s.NoWrap(true), s.FontSize(11), s.TextColor(s.Palette.Accent))
+					})
 					mgo.Text(func() string {
 						u := a.Upload.Get()
 						if u != nil && u.Name != "" {
-							return shellByteAmount(u.Written, u.Total, false)
+							return shellTransferAmountWithSpeed(u.Written, u.Total, false, u.BytesPerSec)
 						}
 						return ""
 					}).Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
@@ -209,7 +220,7 @@ func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 					mgo.Text(func() string {
 						d := a.Download.Get()
 						if d != nil {
-							return shellDownloadAmount(d)
+							return shellTransferAmountWithSpeed(d.Written, d.Total, d.UnknownTotal, d.BytesPerSec)
 						}
 						return ""
 					}).Style(s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
@@ -311,6 +322,24 @@ func shellByteAmount(written, total int64, unknown bool) string {
 		return writtenText + " / 未知大小"
 	}
 	return writtenText + " / " + app.FormatSize(total, false)
+}
+
+func shellTransferAmountWithSpeed(written, total int64, unknown bool, bps float64) string {
+	base := shellByteAmount(written, total, unknown)
+	if bps <= 0 {
+		return base
+	}
+	speed := app.FormatSpeed(bps)
+	if speed == "" {
+		return base
+	}
+	extra := speed
+	if !unknown && total > written {
+		if eta := app.FormatETA(total-written, bps); eta != "" {
+			extra += " · " + eta
+		}
+	}
+	return base + " · " + extra
 }
 
 // shellEllipsizeMiddle shortens a long file name while keeping both the

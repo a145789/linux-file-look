@@ -200,7 +200,9 @@ func sidebarConnectButton(a *app.App, connUI *connectionUI) {
 		Disabled(func() bool { return a.Phase.Get() == app.PhaseDisconnecting }).
 		OnClick(func() {
 			switch a.Phase.Peek() {
-			case app.PhaseConnected, app.PhaseConnecting:
+			case app.PhaseConnected:
+				connUI.requestDisconnect()
+			case app.PhaseConnecting:
 				a.Disconnect()
 			case app.PhaseDisconnected:
 				connUI.Open.Set(true)

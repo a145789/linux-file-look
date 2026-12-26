@@ -1478,7 +1478,7 @@ func TestRemoveBrowserWindowRejectsItsPendingUploadPrompt(t *testing.T) {
 	}
 	f.env.waitTabReady("peer ready before upload prompt rejection", peer.ActiveTabPeek(), f.etc)
 
-	answer := make(chan bool, 1)
+	answer := make(chan UploadConflictDecision, 1)
 	prompt := &UploadPrompt{
 		ID:       9,
 		WindowID: peer.ID,
@@ -1490,8 +1490,8 @@ func TestRemoveBrowserWindowRejectsItsPendingUploadPrompt(t *testing.T) {
 	a.RemoveBrowserWindow(peer)
 	select {
 	case got := <-answer:
-		if got {
-			t.Fatal("RemoveBrowserWindow answered overwrite=true for pending UploadPrompt")
+		if got != UploadDecisionCancel {
+			t.Fatalf("RemoveBrowserWindow answered %v, want UploadDecisionCancel", got)
 		}
 	default:
 		t.Fatal("RemoveBrowserWindow did not reject the closing window's UploadPrompt")

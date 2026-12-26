@@ -203,7 +203,9 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 		switch phase {
 		case app.PhaseDisconnected:
 			m.Item("连接…").OnClick(func() { connUI.Open.Set(true) })
-		case app.PhaseConnected, app.PhaseConnecting:
+		case app.PhaseConnected:
+			m.Item("断开").OnClick(func() { connUI.requestDisconnect() })
+		case app.PhaseConnecting:
 			m.Item("断开").OnClick(a.Disconnect)
 		default:
 			// Disconnecting: no action until the session is closed.

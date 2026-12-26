@@ -62,6 +62,8 @@ type Config struct {
 	// audio level. Nil VideoVolume keeps the built-in default (0.8).
 	VideoVolume *float64 `json:"video_volume,omitempty"`
 	VideoMuted  bool     `json:"video_muted,omitempty"`
+	// LastDownloadDir remembers the last local folder chosen in the Save dialog.
+	LastDownloadDir string `json:"last_download_dir,omitempty"`
 }
 
 // UpdateConfig controls automatic and silent application updates.

@@ -36,27 +36,51 @@ const (
 // empty while the batch is still being prepared (scanning local files and
 // checking the destination).
 type UploadState struct {
-	Name      string
-	Dest      string
-	Dir       string
-	Written   int64
-	Total     int64
-	Index     int
-	Count     int
-	Canceling bool
+	Name          string
+	Dest          string
+	Dir           string
+	Written       int64
+	Total         int64
+	BytesPerSec   float64
+	Index         int
+	Count         int
+	QueuedBatches int
+	Canceling     bool
+}
+
+// UploadConflictDecision is the user's answer to an upload conflict prompt.
+type UploadConflictDecision uint8
+
+const (
+	UploadDecisionCancel UploadConflictDecision = iota
+	UploadDecisionOverwrite
+	UploadDecisionSkip
+)
+
+// UploadConflict carries local vs remote metadata for a colliding upload item.
+type UploadConflict struct {
+	RelPath       string
+	LocalSize     int64
+	LocalModTime  time.Time
+	RemoteSize    int64
+	RemoteModTime time.Time
+	LocalIsDir    bool
+	RemoteIsDir   bool
 }
 
 // UploadPrompt asks the window that started an upload to confirm replacing
-// existing remote entries. The UI answers with AnswerUploadPrompt.
+// existing remote entries. The UI answers with AnswerUploadDecision (or the
+// legacy AnswerUploadPrompt helper).
 type UploadPrompt struct {
-	ID        uint64
-	WindowID  string
-	Dir       string
-	Conflicts []string
-	Files     int
-	Dirs      int
+	ID              uint64
+	WindowID        string
+	Dir             string
+	Conflicts       []string
+	ConflictDetails []UploadConflict
+	Files           int
+	Dirs            int
 
-	answer chan bool
+	answer chan UploadConflictDecision
 }
 
 type uploadBatch struct {
@@ -74,6 +98,7 @@ type uploadFile struct {
 	localPath string
 	rel       string // POSIX path relative to the destination directory
 	size      int64
+	modTime   time.Time
 }
 
 type uploadPlan struct {
@@ -164,6 +189,11 @@ func (a *App) StartUploadDrop(tab *BrowserTab, localPaths []string) error {
 	}
 	if a.uploadActive != nil {
 		a.uploadQueue = append(a.uploadQueue, batch)
+		if cur := a.Upload.Peek(); cur != nil {
+			next := *cur
+			next.QueuedBatches = len(a.uploadQueue)
+			a.Upload.Set(&next)
+		}
 		a.logf("upload queued dir=%q inputs=%d", dir, len(cleaned))
 		return nil
 	}
@@ -173,7 +203,7 @@ func (a *App) StartUploadDrop(tab *BrowserTab, localPaths []string) error {
 
 func (a *App) startUploadBatch(b *uploadBatch) {
 	a.uploadActive = b
-	a.Upload.Set(&UploadState{Dir: b.dir, Count: len(b.localPaths)})
+	a.Upload.Set(&UploadState{Dir: b.dir, Count: len(b.localPaths), QueuedBatches: len(a.uploadQueue)})
 	a.logf("upload start dir=%q inputs=%d", b.dir, len(b.localPaths))
 	a.background.Add(1)
 	go func() {
@@ -188,9 +218,19 @@ func (a *App) startUploadBatch(b *uploadBatch) {
 	}()
 }
 
-// AnswerUploadPrompt answers the pending overwrite confirmation. It must be
-// called on the UI thread.
+// AnswerUploadPrompt answers the pending overwrite confirmation using the
+// legacy boolean contract (true = overwrite all, false = cancel).
 func (a *App) AnswerUploadPrompt(overwrite bool) {
+	if overwrite {
+		a.AnswerUploadDecision(UploadDecisionOverwrite)
+	} else {
+		a.AnswerUploadDecision(UploadDecisionCancel)
+	}
+}
+
+// AnswerUploadDecision resolves the pending upload conflict prompt. It must be
+// called on the UI thread.
+func (a *App) AnswerUploadDecision(decision UploadConflictDecision) {
 	if a == nil || a.closed {
 		return
 	}
@@ -201,7 +241,7 @@ func (a *App) AnswerUploadPrompt(overwrite bool) {
 	a.UploadPrompt.Set(nil)
 	if p.answer != nil {
 		select {
-		case p.answer <- overwrite:
+		case p.answer <- decision:
 		default:
 		}
 	}
@@ -237,7 +277,7 @@ func (a *App) CancelUpload() {
 func (a *App) showUploadPrompt(b *uploadBatch, prompt *UploadPrompt) {
 	if a.closed || a.uploadActive != b || b.gen != a.gen || !a.browserWindowExists(prompt.WindowID) {
 		select {
-		case prompt.answer <- false:
+		case prompt.answer <- UploadDecisionCancel:
 		default:
 		}
 		return
@@ -258,6 +298,7 @@ func (a *App) updateUploadState(b *uploadBatch, st UploadState) {
 	if a.closed || a.uploadActive != b || b.gen != a.gen {
 		return
 	}
+	st.QueuedBatches = len(a.uploadQueue)
 	if cur := a.Upload.Peek(); cur != nil && cur.Canceling {
 		st.Canceling = true
 	}
@@ -396,23 +437,57 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 
 	overwrite := false
 	if len(conflicts) > 0 {
-		answer := make(chan bool, 1)
+		names := make([]string, len(conflicts))
+		for i, c := range conflicts {
+			names[i] = c.RelPath
+		}
+		answer := make(chan UploadConflictDecision, 1)
 		prompt := &UploadPrompt{
-			ID:        b.id,
-			WindowID:  b.windowID,
-			Dir:       b.dir,
-			Conflicts: conflicts,
-			Files:     len(plan.files),
-			Dirs:      len(plan.dirs),
-			answer:    answer,
+			ID:              b.id,
+			WindowID:        b.windowID,
+			Dir:             b.dir,
+			Conflicts:       names,
+			ConflictDetails: conflicts,
+			Files:           len(plan.files),
+			Dirs:            len(plan.dirs),
+			answer:          answer,
 		}
 		a.dispatch(func() { a.showUploadPrompt(b, prompt) })
 		select {
-		case confirmed := <-answer:
-			if !confirmed {
+		case decision := <-answer:
+			switch decision {
+			case UploadDecisionOverwrite:
+				overwrite = true
+			case UploadDecisionSkip:
+				skipSet := make(map[string]struct{}, len(names))
+				for _, n := range names {
+					skipSet[n] = struct{}{}
+				}
+				keptDirs := make([]string, 0, len(plan.dirs))
+				for _, d := range plan.dirs {
+					if _, skip := skipSet[d]; skip {
+						res.skipped++
+						continue
+					}
+					keptDirs = append(keptDirs, d)
+				}
+				keptFiles := make([]uploadFile, 0, len(plan.files))
+				for _, f := range plan.files {
+					if _, skip := skipSet[f.rel]; skip {
+						res.skipped++
+						continue
+					}
+					keptFiles = append(keptFiles, f)
+				}
+				plan.dirs = keptDirs
+				plan.files = keptFiles
+				if len(plan.dirs) == 0 && len(plan.files) == 0 {
+					res.nothing = true
+					return res
+				}
+			default:
 				return uploadResult{canceled: true, skipped: plan.skipped, failed: plan.failed, firstErr: plan.firstErr}
 			}
-			overwrite = true
 		case <-ctx.Done():
 			return uploadResult{canceled: true, skipped: plan.skipped, failed: plan.failed, firstErr: plan.firstErr}
 		}
@@ -505,6 +580,7 @@ func (a *App) uploadFiles(ctx context.Context, b *uploadBatch, uploader remote.U
 		a.dispatch(func() { a.updateUploadState(b, st) })
 		lastPost := time.Time{}
 		lastBytes := int64(0)
+		var tracker speedTracker
 		onProgress := func(written int64) {
 			now := time.Now()
 			if !lastPost.IsZero() && now.Sub(lastPost) < uploadProgressInterval && written-lastBytes < uploadProgressBytes {
@@ -513,6 +589,7 @@ func (a *App) uploadFiles(ctx context.Context, b *uploadBatch, uploader remote.U
 			lastPost, lastBytes = now, written
 			next := st
 			next.Written = written
+			next.BytesPerSec = tracker.sample(now, written)
 			a.dispatch(func() { a.updateUploadState(b, next) })
 		}
 		if err := a.uploadOneFile(ctx, uploader, b.dir, f, overwrite, buf, onProgress); err != nil {
@@ -784,7 +861,7 @@ func addUploadEntry(ctx context.Context, localPath, rel string, info os.FileInfo
 		if !plan.claimRel(rel) {
 			return nil
 		}
-		plan.files = append(plan.files, uploadFile{localPath: localPath, rel: rel, size: info.Size()})
+		plan.files = append(plan.files, uploadFile{localPath: localPath, rel: rel, size: info.Size(), modTime: info.ModTime()})
 	default:
 		plan.skipped++
 	}
@@ -860,9 +937,9 @@ func uploadDropKey(p string) string {
 	return cleaned
 }
 
-func uploadTargetConflicts(ctx context.Context, uploader remote.UploadFS, dir string, plan *uploadPlan) ([]string, error) {
-	var conflicts []string
-	check := func(rel string, wantDir bool) error {
+func uploadTargetConflicts(ctx context.Context, uploader remote.UploadFS, dir string, plan *uploadPlan) ([]UploadConflict, error) {
+	var conflicts []UploadConflict
+	check := func(rel string, wantDir bool, localSize int64, localMod time.Time) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -877,16 +954,24 @@ func uploadTargetConflicts(ctx context.Context, uploader remote.UploadFS, dir st
 		if wantDir && entry.IsDir && !entry.IsSymlink {
 			return nil // merge into the existing directory
 		}
-		conflicts = append(conflicts, rel)
+		conflicts = append(conflicts, UploadConflict{
+			RelPath:       rel,
+			LocalSize:     localSize,
+			LocalModTime:  localMod,
+			RemoteSize:    entry.Size,
+			RemoteModTime: entry.ModTime,
+			LocalIsDir:    wantDir,
+			RemoteIsDir:   entry.IsDir,
+		})
 		return nil
 	}
 	for _, rel := range plan.dirs {
-		if err := check(rel, true); err != nil {
+		if err := check(rel, true, 0, time.Time{}); err != nil {
 			return nil, err
 		}
 	}
 	for _, f := range plan.files {
-		if err := check(f.rel, false); err != nil {
+		if err := check(f.rel, false, f.size, f.modTime); err != nil {
 			return nil, err
 		}
 	}

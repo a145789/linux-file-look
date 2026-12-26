@@ -4,11 +4,15 @@ import (
 	"fmt"
 	"time"
 
+	mygo "github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
 )
+
+// revealFile opens the OS file manager highlighting path. Tests replace it.
+var revealFile = mygo.Shell.RevealItem
 
 const (
 	// noticeToastTimeout is deliberately longer than MyGo's four-second
@@ -60,6 +64,15 @@ func installNotices(a *app.App, windowID string, replayCurrent bool) {
 		if n.WindowID != "" && n.WindowID != windowID {
 			return
 		}
+		var onAction func()
+		if n.ActionLabel != "" && n.RevealPath != "" {
+			revealPath := n.RevealPath
+			onAction = func() {
+				if err := revealFile(revealPath); err != nil {
+					a.Notify(app.NoticeWarning, "无法打开所在文件夹", err.Error())
+				}
+			}
+		}
 		c.AddToast(mgo.Toast{
 			// Identical text shown again replaces its card and restarts the
 			// five seconds instead of stacking duplicate cards. Seq still
@@ -69,6 +82,8 @@ func installNotices(a *app.App, windowID string, replayCurrent bool) {
 			Description: n.Description,
 			Type:        string(n.Kind),
 			Timeout:     noticeToastTimeout,
+			Action:      n.ActionLabel,
+			OnAction:    onAction,
 		})
 	})
 }
@@ -102,6 +117,13 @@ func noticeToast(t mgo.ToastParts) {
 						s.Width(s.Fill), s.FontSize(12.5), s.LineHeight(1.5),
 						s.TextColor(s.Palette.TextMuted),
 					).Tooltip(t.Description)
+				}
+				if t.Action != "" {
+					mgo.Box().Style(s.MarginTop(4)).Children(func() {
+						t.ActionButton().Style(styleCompactSecondary, s.Height(24), s.Padding(0, 9), s.FontSize(11.5)).Children(func() {
+							mgo.Text(t.Action).Style(s.NoWrap(true), s.FontWeight(s.Medium))
+						})
+					})
 				}
 			})
 			t.CloseButton().Label("关闭通知").Tooltip("关闭通知").
