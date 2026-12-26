@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-26
+
+### Fixed
+
+- **连接凭据与切换保护**：编辑已保存连接并修改主机、端口或用户名且留空密码时，自动清理旧密码避免发送给新目标；离线保存凭据失败时不再被成功提示覆盖；切换主机确认弹窗同步提示正在进行的上传/下载与暂存复制任务，关闭弹窗时清理回调。
+- **上传跳过冲突与符号链接安全**：上传选择「跳过冲突项」时同时跳过冲突目录及其全部子项，避免跟随远端符号链接越界写入；拆分冲突跳过与本地不支持项的计数与提示文案，冲突弹窗将远端符号链接标注为「符号链接」；取消上传时清零排队批次数。
+- **关闭守卫与传输细节**：关闭最后浏览窗的最后标签触发确认弹窗并点「取消」时保留原标签与状态栏，不再变为空白窗口；`ActiveBusySummary` 纳入进行中的 `Ctrl+C` 复制暂存任务；修复 `FormatSpeed`/`FormatETA` 的 `NaN`/`±Inf`/溢出边界与 `speedTracker` 初始测速偏高问题；下载完成通知的「在文件夹中显示」改为后台执行，下载保存框的目录探测移出主线程且仅在代次有效且为绝对路径时记忆目录。
+- **预览稳定性与交互修复**：`CopyImageAsync`/`reloadInternal` 在主线程快照会话与 helper，复用 helper 返回的 JPEG 本地转 PNG 并支持卸载取消；刷新预览时同步更新 `ModTime`/`Mode`；修复 `App.Shutdown()` 中 `stopUpdater()` 早于 `invalidatePreviewWork()` 取消 `rootCtx` 导致的排队预览竞态；图片预览加载中与错误态也支持 `← / →` 与按钮切图，修复拖曳缩回 ≤100% 仍可平移与触控板惯性滚轮过猛问题；视频预览双击全屏保留原播放/暂停状态，`← / →` 改为单次 Seek 与连续累加步进，挂载时不写盘且音量拖动改为 300 ms 防抖；`ReadTextTail` 遇文件轮转变小时回退从头有界读取。
+- **浏览、筛选、鼠标侧键与远程 Shell**：通过 `ShellExitWaiter` 捕获远程 Shell 真实退出码，修复非零退出时窗口仍被直接关闭的问题（已退出但保留输出的窗口不计入活跃会话）；注册 `KeyBack`/`KeyForward` 快捷键修复 Windows 鼠标侧键前进/后退；复制已筛选标签页时重置未筛选列表，批量关标签写入可恢复历史；地址栏输入当前目录内文件时去重后退栈并消除 `selectAfterLoad` 残留；瞬时筛选不再触发 `Table`/`GridView` 重建，修复 `Ctrl+F` 重新聚焦、`Esc` 从文件列表关闭筛选及 `Ctrl+H` 切换隐藏文件时的计数刷新；更新列表视图与设置按钮过期提示文案。
+- **Thumbhelper Transport 死锁修复**：`sshStdinWriteCloser.Close()` 的 `abort` 回调改为异步执行 `process.Close()`，避免 Companion SSH 发送阻塞时与 `writerLoop` 在 `ch.writeMu` 上互相等待而无法关闭底层连接。
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
@@ -59,7 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **签名与静默自动更新**：基于 Ed25519 签名的 GitHub Releases 更新机制，支持增量 delta 更新、启动后与定期后台自动检查、后台静默下载安装（下次启动生效或一键重启）、异常启动自动回滚及设置界面管理。
 - **发布与 CI 基础设施**：提供 Windows 安装包（NSIS）、便携版 ZIP、PowerShell 一键安装脚本（`install.ps1`）、`SHA256SUMS` 校验清单以及 GitHub Actions 自动化构建与发版流程。
 
-[Unreleased]: https://github.com/a145789/linux-file-look/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/a145789/linux-file-look/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/a145789/linux-file-look/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/a145789/linux-file-look/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/a145789/linux-file-look/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/a145789/linux-file-look/releases/tag/v0.1.0
