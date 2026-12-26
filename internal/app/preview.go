@@ -710,6 +710,10 @@ func (v *Viewer) reloadInternal(announce, refreshSize bool) {
 	}()
 }
 
+func (a *App) streamCacheKey(entry remote.Entry) string {
+	return fmt.Sprintf("%d\x00%s\x00%d\x00%d", a.gen, entry.Path, entry.Size, entry.ModTime.UnixNano())
+}
+
 // startVideo registers a stream token for this viewer and publishes the ready
 // video state. It serves both viewers resolved to video by extension and .ts
 // candidates whose content preflight found binary data.
@@ -721,7 +725,7 @@ func (v *Viewer) startVideo(fs remote.FS) {
 		v.videoProbeCancel = nil
 	}
 	base := previewBase(entry, v.ordinary)
-	token, err := a.stream.Activate(a.videoStreamFS(fs, entry), entry.Path, entry.Size)
+	token, err := a.stream.ActivateCached(a.videoStreamFS(fs, entry), entry.Path, entry.Size, a.streamCacheKey(entry))
 	if err != nil {
 		m := base
 		m.Phase = PreviewError

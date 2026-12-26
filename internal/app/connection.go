@@ -888,6 +888,8 @@ func (a *App) teardownSession(shutdown bool) {
 				a.logf("stream close: %v", err)
 			}
 		}
+	} else if a.stream != nil {
+		a.stream.ClearCache()
 	}
 	if a.connCancel != nil {
 		a.connCancel()

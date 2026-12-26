@@ -85,18 +85,21 @@ type Service struct {
 
 	// prefetch bounds read-ahead buffers held by concurrent requests.
 	prefetch *prefetchBudget
+	// cache holds short-term, session-scoped media blocks for fast seeking.
+	cache *streamCache
 
 	closeOnce sync.Once
 	closeErr  error
 }
 
 type activeToken struct {
-	id     string
-	fs     remote.FS
-	path   string
-	size   int64
-	ctx    context.Context
-	cancel context.CancelFunc
+	id       string
+	fs       remote.FS
+	path     string
+	size     int64
+	cacheKey string
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 // New starts a loopback-only HTTP server on 127.0.0.1 with an OS-assigned
@@ -115,6 +118,7 @@ func New() (*Service, error) {
 		cancel:   cancel,
 		done:     make(chan struct{}),
 		prefetch: newPrefetchBudget(streamPrefetchBudget),
+		cache:    newStreamCache(),
 	}
 	s.baseURL = "http://" + s.addr
 	s.handler = http.HandlerFunc(s.serveHTTP)
@@ -153,14 +157,22 @@ func (s *Service) SetErrorHandler(fn ErrorHandler) {
 }
 
 // Activate validates fs/path/size and registers fs/path/size as a new,
-// independently revocable stream. It does not affect any token that is already
-// active. The returned Token carries a fresh random URL-safe ID and its
-// loopback URL of the form http://127.0.0.1:<port>/v/<token>.
+// independently revocable stream without caching. It does not affect any
+// token that is already active. The returned Token carries a fresh random
+// URL-safe ID and its loopback URL of the form http://127.0.0.1:<port>/v/<token>.
 //
 // Invalid arguments (a nil FS or a negative size) are rejected without
 // revoking or changing existing tokens. A zero size is valid. After Close,
 // Activate returns ErrClosed and registers nothing.
 func (s *Service) Activate(fs remote.FS, remotePath string, size int64) (Token, error) {
+	return s.ActivateCached(fs, remotePath, size, "")
+}
+
+// ActivateCached behaves like Activate, and when cacheKey is non-empty enables
+// the bounded short-term block cache for GET requests on this token so repeated
+// seeks serve cached ranges without remote reads. An empty cacheKey disables
+// caching (identical to Activate).
+func (s *Service) ActivateCached(fs remote.FS, remotePath string, size int64, cacheKey string) (Token, error) {
 	s.mu.RLock()
 	closed := s.closed
 	s.mu.RUnlock()
@@ -196,12 +208,13 @@ func (s *Service) Activate(fs remote.FS, remotePath string, size int64) (Token, 
 		}
 		tokCtx, cancel := context.WithCancel(s.ctx)
 		tok := &activeToken{
-			id:     id,
-			fs:     fs,
-			path:   remotePath,
-			size:   size,
-			ctx:    tokCtx,
-			cancel: cancel,
+			id:       id,
+			fs:       fs,
+			path:     remotePath,
+			size:     size,
+			cacheKey: cacheKey,
+			ctx:      tokCtx,
+			cancel:   cancel,
 		}
 		s.active[id] = tok
 		base := strings.TrimRight(s.baseURL, "/")
@@ -209,6 +222,15 @@ func (s *Service) Activate(fs remote.FS, remotePath string, size int64) (Token, 
 
 		return Token{ID: id, URL: base + routePrefix + id}, nil
 	}
+}
+
+// ClearCache deletes all short-term cached media blocks and temp files without
+// closing the service or revoking active tokens.
+func (s *Service) ClearCache() {
+	if s == nil || s.cache == nil {
+		return
+	}
+	s.cache.clear()
 }
 
 // Revoke cancels and forgets the active token whose ID matches tokenID. Other
@@ -277,6 +299,9 @@ func (s *Service) Close() error {
 		// Serve registering the listener, Server.Close would not see it yet.
 		lnErr := s.ln.Close()
 		<-s.done
+		if s.cache != nil {
+			s.cache.close()
+		}
 
 		switch {
 		case srvErr != nil && !errors.Is(srvErr, net.ErrClosed):
@@ -363,25 +388,76 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := mergeContext(r.Context(), tok.ctx)
 	defer cancel()
 
-	reader, err := tok.fs.Open(ctx, tok.path)
-	if err != nil {
-		if r.Context().Err() != nil {
+	spans := responseByteSpans(r, tok.size)
+	var src io.ReaderAt
+	var closeReader func()
+	var cleanupReader func()
+	var cacheEntry *cachedMedia
+	if tok.cacheKey != "" && tok.size > 0 && r.Method == http.MethodGet && s.cache != nil {
+		cacheEntry = s.cache.acquire(tok.cacheKey, tok.size)
+	}
+	if cacheEntry != nil {
+		var firstBlock uint32
+		if len(spans) > 0 && spans[0].start > 0 {
+			firstBlock = uint32(spans[0].start / cacheBlockSize)
+		}
+		var initialRemote remote.Reader
+		if !cacheEntry.hasBlock(firstBlock) {
+			var err error
+			initialRemote, err = tok.fs.Open(ctx, tok.path)
+			if err != nil {
+				s.cache.release(cacheEntry)
+				if r.Context().Err() != nil {
+					return
+				}
+				if tok.ctx.Err() != nil {
+					writeTextError(w, r, http.StatusNotFound, "not found")
+					return
+				}
+				s.notifyError(tok.id, fmt.Errorf("stream: open %q: %w", tok.path, err))
+				writeTextError(w, r, http.StatusBadGateway, "bad gateway")
+				return
+			}
+		}
+		cr := &cachedReaderAt{
+			entry:    cacheEntry,
+			fileSize: tok.size,
+			ctx:      ctx,
+			remote:   initialRemote,
+			openRemote: func() (remote.Reader, error) {
+				return tok.fs.Open(ctx, tok.path)
+			},
+		}
+		var closeOnce sync.Once
+		closeReader = func() {
+			closeOnce.Do(func() { cr.closeRemote() })
+		}
+		cleanupReader = func() {
+			_ = cr.Close()
+		}
+		src = cr
+	} else {
+		reader, err := tok.fs.Open(ctx, tok.path)
+		if err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			if tok.ctx.Err() != nil {
+				writeTextError(w, r, http.StatusNotFound, "not found")
+				return
+			}
+			s.notifyError(tok.id, fmt.Errorf("stream: open %q: %w", tok.path, err))
+			writeTextError(w, r, http.StatusBadGateway, "bad gateway")
 			return
 		}
-		if tok.ctx.Err() != nil {
-			writeTextError(w, r, http.StatusNotFound, "not found")
-			return
+		var closeOnce sync.Once
+		closeReader = func() {
+			closeOnce.Do(func() { _ = reader.Close() })
 		}
-		s.notifyError(tok.id, fmt.Errorf("stream: open %q: %w", tok.path, err))
-		writeTextError(w, r, http.StatusBadGateway, "bad gateway")
-		return
+		cleanupReader = closeReader
+		src = reader
 	}
-
-	var closeOnce sync.Once
-	closeReader := func() {
-		closeOnce.Do(func() { _ = reader.Close() })
-	}
-	defer closeReader()
+	defer cleanupReader()
 	// Closing the handle on cancellation unblocks remote ReadAt calls even if
 	// the remote implementation does not observe ctx promptly.
 	stopClose := context.AfterFunc(ctx, closeReader)
@@ -418,7 +494,7 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		budget = s.prefetch
 	}
-	contentReader := newPrefetchReader(reader, tok.size, responseByteSpans(r, tok.size), budget)
+	contentReader := newPrefetchReader(src, tok.size, spans, budget)
 	defer contentReader.release()
 	content := &trackedReadSeeker{ReadSeeker: contentReader}
 	out := &streamResponseWriter{ResponseWriter: w, head: r.Method == http.MethodHead}

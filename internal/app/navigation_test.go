@@ -633,8 +633,8 @@ func TestSetShowHiddenPersistsFiltersAndLeavesViewersIndependent(t *testing.T) {
 	if env.sched.activeTimers() != 0 {
 		t.Fatalf("hiding mixed selection scheduled timers: %d", env.sched.activeTimers())
 	}
-	if fsys.openCount(hiddenText) != 0 || fsys.openCount(hiddenClip) != 2 || fsys.openCount(visible) != 0 {
-		t.Fatalf("unexpected open counts hiddenText=%d hiddenClip=%d visible=%d, want 0/2/0", fsys.openCount(hiddenText), fsys.openCount(hiddenClip), fsys.openCount(visible))
+	if fsys.openCount(hiddenText) != 0 || fsys.openCount(hiddenClip) != 1 || fsys.openCount(visible) != 0 {
+		t.Fatalf("unexpected open counts hiddenText=%d hiddenClip=%d visible=%d, want 0/1/0", fsys.openCount(hiddenText), fsys.openCount(hiddenClip), fsys.openCount(visible))
 	}
 	if saved := env.savedConfig(); saved.ShowHidden {
 		t.Fatal("show_hidden=false was not persisted after mixed selection")
