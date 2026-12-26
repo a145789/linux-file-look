@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-26
+
+### Added
+
+- **音频预览播放**：新增基于 Windows Media Foundation 纯音频引擎的独立音频预览播放，复用短期流块缓存实现顺畅播放与进度跳转。
+- **多选批量下载**：支持选中多个普通文件并一次性下载到指定本地文件夹。
+- **流式媒体短期块缓存**：为视频与音频预览播放新增有界短期块缓存，提升进度条拖动（Seek）的响应速度。
+- **图片预览交互增强**：新增左右悬浮切图按钮、支持 `PageUp / PageDown` 翻页及完整的同目录图片列表发现。
+
+### Changed
+
+- **选区取消交互**：支持点击空白处、视图外区域及按 `Esc` 清空文件选区。
+- **SFTP 上传与诊断日志**：启用 SFTP 并发写入以提升上传吞吐，并补充慢操作耗时日志。
+- **CI 依赖更新**：升级 GitHub Actions 中的 `actions/checkout`、`actions/setup-go` 与 `actions/upload-artifact` 至 v7。
+
 ## [0.3.1] - 2026-12-26
 
 ### Fixed
@@ -70,7 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **签名与静默自动更新**：基于 Ed25519 签名的 GitHub Releases 更新机制，支持增量 delta 更新、启动后与定期后台自动检查、后台静默下载安装（下次启动生效或一键重启）、异常启动自动回滚及设置界面管理。
 - **发布与 CI 基础设施**：提供 Windows 安装包（NSIS）、便携版 ZIP、PowerShell 一键安装脚本（`install.ps1`）、`SHA256SUMS` 校验清单以及 GitHub Actions 自动化构建与发版流程。
 
-[Unreleased]: https://github.com/a145789/linux-file-look/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/a145789/linux-file-look/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/a145789/linux-file-look/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/a145789/linux-file-look/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/a145789/linux-file-look/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/a145789/linux-file-look/compare/v0.1.0...v0.2.0
