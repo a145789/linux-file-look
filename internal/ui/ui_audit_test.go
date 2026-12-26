@@ -277,26 +277,31 @@ func TestSidebarSavedConnectionOpensDraftAndBlocksWhileConnected(t *testing.T) {
 	tt.Key(0, mgo.KeyEscape)
 	tt.Frame()
 
-	// While connected the saved rows stay visibly disabled and do not open the
-	// manager on click; the hint tells the user to disconnect first.
+	// While connected to another profile, saved rows stay clickable to offer
+	// one-click switch-host confirmation instead of forcing manual disconnect.
 	h.connect("h.example", "u", 22)
 	tt.Frame()
 	for _, name := range []string{"alpha", "beta"} {
 		info := shellTestButton(t, tt, name)
-		if !info.Disabled {
-			t.Errorf("saved connection %q should be disabled while connected", name)
+		if info.Disabled {
+			t.Errorf("saved connection %q should be enabled for host switching while connected", name)
 		}
-		if !strings.Contains(info.Description, "请先断开连接") {
-			t.Errorf("saved connection %q tooltip = %q, want disconnect hint", name, info.Description)
+		if !strings.Contains(info.Description, "点击切换到") {
+			t.Errorf("saved connection %q tooltip = %q, want switch hint", name, info.Description)
 		}
 	}
-	betaInfo := shellTestButton(t, tt, "beta")
-	tt.ClickAt(betaInfo.Bounds.Center())
+	if err := tt.Click("beta"); err != nil {
+		t.Fatalf("click beta while connected: %v", err)
+	}
 	tt.Frame()
-	if tt.HasExactText("连接管理") {
-		t.Errorf("disabled saved connection still opened the manager while connected")
+	if !tt.HasText("切换到连接“beta”？") {
+		t.Fatalf("clicking another saved connection while connected did not show switch confirmation; texts=%q", tt.Texts())
 	}
-	// After disconnecting the rows are enabled and open their own draft again.
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("cancel switch dialog: %v", err)
+	}
+	tt.Frame()
+	// After disconnecting the rows open their own draft again when no password is saved.
 	if err := tt.Click("断开"); err != nil {
 		t.Fatalf("click 断开: %v", err)
 	}

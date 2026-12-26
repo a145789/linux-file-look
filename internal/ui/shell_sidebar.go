@@ -54,15 +54,6 @@ func shellSidebar(a *app.App, win *app.BrowserWindow, activeTab *mgo.Memo[*app.B
 					s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(4, 8),
 				)
 			})
-			disconnectedDisabled := func() bool { return a.Phase.Get() != app.PhaseDisconnected }
-			disconnectedTooltip := func(summary string) func() string {
-				return func() string {
-					if a.Phase.Get() != app.PhaseDisconnected {
-						return connNeedDisconnectMsg
-					}
-					return summary
-				}
-			}
 			mgo.For(a.Profiles, func(p config.Connection) string { return p.ID }, func(p config.Connection) {
 				profile := p
 				name := config.DisplayName(profile)
@@ -71,10 +62,41 @@ func shellSidebar(a *app.App, win *app.BrowserWindow, activeTab *mgo.Memo[*app.B
 					ap := a.ActiveProfile.Get()
 					return ap != nil && ap.ID == profile.ID
 				}
+				rowDisabled := func() bool {
+					ph := a.Phase.Get()
+					return ph == app.PhaseConnecting || ph == app.PhaseDisconnecting
+				}
+				rowTip := func() string {
+					ph := a.Phase.Get()
+					if ph == app.PhaseConnected {
+						if active() {
+							return summary + "（当前连接）"
+						}
+						return "点击切换到 " + summary
+					}
+					return summary
+				}
 				mgo.Button("").Label(name).Checked(active).
-					Tooltip(disconnectedTooltip(summary)).
-					Disabled(disconnectedDisabled).
-					OnClick(func() { connUI.openProfile(profile) }).
+					Tooltip(rowTip).
+					Disabled(rowDisabled).
+					OnClick(func() { connUI.connectOrOpenProfile(profile) }).
+					ContextMenu(func(m *mgo.Menu) {
+						ph := a.Phase.Peek()
+						isActive := false
+						if ap := a.ActiveProfile.Peek(); ap != nil && ap.ID == profile.ID {
+							isActive = true
+						}
+						connectLabel := "连接"
+						if ph == app.PhaseConnected && !isActive {
+							connectLabel = "切换到此连接"
+						}
+						m.Item(connectLabel).
+							Disabled(ph == app.PhaseConnecting || ph == app.PhaseDisconnecting || (ph == app.PhaseConnected && isActive)).
+							OnClick(func() { connUI.connectOrOpenProfile(profile) })
+						m.Item("编辑连接…").
+							Disabled(ph != app.PhaseDisconnected).
+							OnClick(func() { connUI.openProfile(profile) })
+					}).
 					Style(styleNavRow, s.Dynamic(func() s.Attr {
 						if active() {
 							return styleAccentActive

@@ -69,9 +69,10 @@ type BrowserTab struct {
 	allEntries     []remote.Entry
 	back           []string
 	forward        []string
-	lastSelection  []string
-	lastPath       string
-	navReq         uint64
+	lastSelection   []string
+	lastPath        string
+	selectAfterLoad string
+	navReq          uint64
 	navCancel      context.CancelFunc
 	activateSeq    uint64
 	activateCancel context.CancelFunc

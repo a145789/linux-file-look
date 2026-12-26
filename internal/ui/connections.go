@@ -80,6 +80,11 @@ type connectionUI struct {
 	// Cancel) is observable and can answer the waiting dial goroutine.
 	hostOpen *mgo.Signal[bool]
 	hostReq  *mgo.Signal[*app.HostKeyRequest]
+
+	// Switch-host confirmation dialog when clicking another saved profile
+	// while connected.
+	switchOpen   *mgo.Signal[bool]
+	switchTarget *mgo.Signal[*config.Connection]
 }
 
 // newConnectionUI creates the connection dialog state. It must be called
@@ -109,6 +114,8 @@ func newConnectionUI(a *app.App, windowID string) *connectionUI {
 		confirmDelete:   mgo.NewSignal(false),
 		hostOpen:        mgo.NewSignal(false),
 		hostReq:         mgo.NewSignal[*app.HostKeyRequest](nil),
+		switchOpen:      mgo.NewSignal(false),
+		switchTarget:    mgo.NewSignal[*config.Connection](nil),
 	}
 	mgo.Watch(c.Open.Get, func(open, prev bool) {
 		switch {
@@ -152,6 +159,54 @@ func (c *connectionUI) openProfile(profile config.Connection) {
 	pending := profile
 	c.pendingProfile = &pending
 	c.Open.Set(true)
+}
+
+// connectOrOpenProfile connects directly to a saved profile using its saved
+// credentials when disconnected; if credentials are missing it opens the
+// dialog on that profile. When connected to a different profile it opens the
+// switch-host confirmation dialog.
+func (c *connectionUI) connectOrOpenProfile(profile config.Connection) {
+	if c == nil {
+		return
+	}
+	phase := c.a.Phase.Peek()
+	if phase == app.PhaseConnecting || phase == app.PhaseDisconnecting {
+		return
+	}
+	if phase == app.PhaseConnected {
+		if ap := c.a.ActiveProfile.Peek(); ap != nil && ap.ID == profile.ID {
+			return
+		}
+		target := profile
+		c.switchTarget.Set(&target)
+		c.switchOpen.Set(true)
+		return
+	}
+	needsDialog, err := c.a.ConnectSavedProfileForWindow(c.windowID, profile.ID)
+	if err != nil {
+		c.a.Notify(app.NoticeWarning, "无法连接", err.Error())
+		return
+	}
+	if needsDialog {
+		c.openProfile(profile)
+	}
+}
+
+func (c *connectionUI) confirmSwitch() {
+	target := c.switchTarget.Peek()
+	c.switchOpen.Set(false)
+	c.switchTarget.Set(nil)
+	if target == nil {
+		return
+	}
+	needsDialog, err := c.a.SwitchConnectionForWindow(c.windowID, target.ID)
+	if err != nil {
+		c.a.Notify(app.NoticeWarning, "无法切换连接", err.Error())
+		return
+	}
+	if needsDialog {
+		c.openProfile(*target)
+	}
 }
 
 // reconnect retries the last connection from this window so any host-key
@@ -213,6 +268,37 @@ func (c *connectionUI) Dialogs() {
 	})
 	mgo.Dialog(c.Open, c.connectionDialog)
 	mgo.Dialog(c.hostOpen, c.hostKeyDialog)
+	mgo.Dialog(c.switchOpen, c.switchHostDialog)
+}
+
+func (c *connectionUI) switchHostDialog(panel mgo.Element) {
+	panel.Label("切换主机")
+	panel.Style(s.Width(440), s.MaxWidth(s.Percent(92)), styleDialogPanel)
+	mgo.DynamicOn(func() *config.Connection { return c.switchTarget.Get() }, func(target *config.Connection) {
+		if target == nil {
+			return
+		}
+		name := config.DisplayName(*target)
+		mgo.Column().Style(s.Width(s.Fill), s.Gap(0), s.Background(s.Palette.Surface)).Children(func() {
+			mgo.Column().Style(s.Width(s.Fill), s.Padding(18, 20, 14, 20), s.Gap(8)).Children(func() {
+				mgo.Textf("切换到连接“%s”？", name).Style(s.FontSize(16), s.FontWeight(s.Semibold))
+				mgo.Text("将断开当前连接，并关闭已打开的预览与远程 Shell 窗口。").Style(
+					s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45),
+				)
+			})
+			mgo.Row().Style(
+				s.Width(s.Fill), s.Padding(12, 20, 16, 20), s.Gap(8), s.Justify(s.End),
+				s.Background(colCardBg), s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider),
+			).Children(func() {
+				compactSecondaryButton("取消", func() {
+					c.switchOpen.Set(false)
+					c.switchTarget.Set(nil)
+				}).Style(s.Padding(0, 16))
+				mgo.PrimaryButton("断开并切换").OnClick(c.confirmSwitch).
+					Style(s.Height(30), s.Padding(0, 16), s.NoWrap(true))
+			})
+		})
+	})
 }
 
 // resetToInitial loads the last used saved connection if it still exists,
@@ -329,6 +415,46 @@ func (c *connectionUI) submit() {
 	}
 	c.formError.Set("")
 	c.Open.Set(false)
+}
+
+// saveOnly persists the connection profile without starting a connection.
+func (c *connectionUI) saveOnly() {
+	if c.a.Phase.Peek() != app.PhaseDisconnected {
+		c.formError.Set(connNeedDisconnectMsg)
+		return
+	}
+	port, err := connParsePort(c.port.Peek())
+	if err != nil {
+		c.formError.Set(err.Error())
+		return
+	}
+	input := app.ConnectionInput{
+		ID:             c.editingID.Peek(),
+		Name:           c.name.Peek(),
+		Host:           c.host.Peek(),
+		Port:           port,
+		Username:       c.username.Peek(),
+		AuthMethod:     c.auth.Peek(),
+		Password:       c.password.Peek(),
+		KeyPath:        c.keyPath.Peek(),
+		KeyPassphrase:  c.keyPassphrase.Peek(),
+		StartPath:      c.startPath.Peek(),
+		RememberSecret: c.remember.Peek(),
+	}
+	saved, _, err := c.a.SaveConnection(input)
+	if err != nil {
+		c.formError.Set(err.Error())
+		return
+	}
+	c.editingID.Set(saved.ID)
+	c.password.Set("")
+	c.keyPassphrase.Set("")
+	creds := c.a.HasSavedSecret(saved)
+	c.savedPassword.Set(creds.Password)
+	c.savedPassphrase.Set(creds.Passphrase)
+	c.savedKeyPath.Set(saved.KeyPath)
+	c.formError.Set("")
+	c.a.Notify(app.NoticeSuccess, "已保存连接资料", "")
 }
 
 // requestDelete shows the inline confirmation; nothing is removed yet.

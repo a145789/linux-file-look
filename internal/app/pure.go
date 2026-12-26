@@ -38,6 +38,25 @@ func NormalizeRemotePath(raw string) (string, error) {
 	return cleaned, nil
 }
 
+// ResolveAddressPath resolves user-entered address-bar text against the
+// current remote home directory. "~" and "~/..." expand to home (falling back
+// to "/"); all other relative paths are rejected by NormalizeRemotePath.
+func ResolveAddressPath(home, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		base := path.Clean(strings.TrimSpace(home))
+		if base == "" || base == "." || !strings.HasPrefix(base, "/") {
+			base = "/"
+		}
+		if trimmed == "~" {
+			return base, nil
+		}
+		rest := strings.TrimPrefix(trimmed, "~/")
+		return NormalizeRemotePath(path.Join(base, rest))
+	}
+	return NormalizeRemotePath(raw)
+}
+
 // RemoteParent returns the parent of an absolute POSIX path. The root is its
 // own parent.
 func RemoteParent(p string) string {

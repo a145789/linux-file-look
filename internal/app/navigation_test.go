@@ -165,7 +165,7 @@ func TestOpenAddressRejectsRelativeAndFailedTargetsEnterHistory(t *testing.T) {
 	initialEntries := append([]remote.Entry(nil), a.Entries.Peek()...)
 	callsBefore := fsys.listCallSnapshot()
 
-	for _, raw := range []string{"relative/path", ".", "~", "~/logs", "   ", "\t"} {
+	for _, raw := range []string{"relative/path", ".", "   ", "\t"} {
 		err := a.OpenAddress(raw)
 		if err == nil {
 			t.Errorf("OpenAddress(%q) unexpectedly succeeded", raw)
@@ -1073,4 +1073,29 @@ func TestNavigationRejectsNULPaths(t *testing.T) {
 	if got := f.fsys.listCallSnapshot(); !reflect.DeepEqual(got, listCallsBefore) {
 		t.Fatalf("NUL navigation triggered List: %v -> %v", listCallsBefore, got)
 	}
+}
+
+func TestOpenAddressTildeAndFileRedirect(t *testing.T) {
+	f := newBrowserFixture(t)
+	mod := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	f.fsys.setDir("/home/alice/logs", fileEntry("/home/alice/logs/app.log", []byte("hi"), mod))
+	f.fsys.setFile("/home/alice/logs/app.log", []byte("hi"))
+	f.env.connectOK()
+	tab := f.a.primaryTab()
+
+	if err := tab.OpenAddress("~/logs"); err != nil {
+		t.Fatalf("OpenAddress(~/logs): %v", err)
+	}
+	f.env.pumpUntil("~/logs loaded", func() bool {
+		return tab.CurrentPath.Peek() == "/home/alice/logs" && tab.NavPhase.Peek() == NavReady
+	})
+
+	// Navigating to an ordinary file path redirects to its parent and selects it.
+	if err := tab.OpenAddress("/home/alice/logs/app.log"); err != nil {
+		t.Fatalf("OpenAddress(file): %v", err)
+	}
+	f.env.pumpUntil("redirected to parent and selected file", func() bool {
+		return tab.CurrentPath.Peek() == "/home/alice/logs" && tab.NavPhase.Peek() == NavReady &&
+			tab.Selected.PeekLen() == 1 && tab.Selected.PeekKeys()[0] == "/home/alice/logs/app.log"
+	})
 }

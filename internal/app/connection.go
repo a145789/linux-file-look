@@ -122,6 +122,123 @@ func (a *App) SubmitConnectionForWindow(windowID string, in ConnectionInput) (wa
 	return warning, nil
 }
 
+// SaveConnection validates and persists a connection profile and its optional
+// credentials without starting a connection. A password profile saved without
+// a typed password keeps an already-saved secret when editing the same target;
+// a brand-new password profile with no password still saves its non-secret
+// metadata so users can organize connections offline.
+func (a *App) SaveConnection(in ConnectionInput) (profile config.Connection, warning string, err error) {
+	if a.closed {
+		return config.Connection{}, "", errors.New("应用正在退出")
+	}
+	if a.Phase.Peek() != PhaseDisconnected {
+		return config.Connection{}, "", errors.New("请先断开当前连接")
+	}
+	profile, err = normalizeConnectionInput(in)
+	if err != nil {
+		return config.Connection{}, "", err
+	}
+	existing, exists := a.ConnectionByID(profile.ID)
+	sameTarget := exists &&
+		existing.Host == profile.Host &&
+		existing.Port == profile.Port &&
+		existing.Username == profile.Username
+	if exists {
+		if sameTarget && !strings.EqualFold(profile.Username, "root") {
+			profile.ThumbnailsEnabled = existing.ThumbnailsEnabled
+			profile.ThumbnailsBuildID = existing.ThumbnailsBuildID
+		} else {
+			profile.ThumbnailsEnabled = false
+			profile.ThumbnailsBuildID = ""
+		}
+	}
+	canReuse := exists && existing.RememberSecret
+	canReusePassword := canReuse && sameTarget && existing.AuthMethod == config.AuthPassword
+	canReusePassphrase := canReuse && existing.AuthMethod == config.AuthKey && existing.KeyPath == profile.KeyPath
+	pwKey, ppKey := config.SecretKeys(profile.ID)
+
+	next := a.cfg
+	next.Connections = append([]config.Connection(nil), a.cfg.Connections...)
+	if idx := profileIndex(next.Connections, profile.ID); idx >= 0 {
+		next.Connections[idx] = profile
+	} else {
+		next.Connections = append(next.Connections, profile)
+	}
+	if saveErr := config.Save(a.cfgPath, next); saveErr != nil {
+		return config.Connection{}, "", fmt.Errorf("无法保存连接资料：%w", saveErr)
+	}
+	a.cfg = next
+	a.publishProfiles()
+
+	password := in.Password
+	passphrase := in.KeyPassphrase
+	if profile.AuthMethod == config.AuthPassword && password == "" && canReusePassword {
+		if value, found, getErr := a.secrets.Get(pwKey); getErr == nil && found {
+			password = value
+		}
+	}
+	if profile.AuthMethod == config.AuthKey && passphrase == "" && canReusePassphrase {
+		if value, found, getErr := a.secrets.Get(ppKey); getErr == nil && found {
+			passphrase = value
+		}
+	}
+	warning = a.syncSubmittedSecrets(profile, in, pwKey, ppKey, password, passphrase, canReusePassphrase)
+	if warning != "" {
+		a.Notify(NoticeWarning, warning, "")
+	}
+	a.logf("connection saved conn=%s host=%s port=%d user=%s", profile.ID, profile.Host, profile.Port, profile.Username)
+	return profile, warning, nil
+}
+
+// ConnectSavedProfileForWindow connects directly to a saved profile using its
+// saved credentials (or key file without passphrase). When a required password
+// is missing or unreadable it returns needsDialog=true without showing an
+// error banner, so the UI can open the edit dialog on that profile.
+func (a *App) ConnectSavedProfileForWindow(windowID, profileID string) (needsDialog bool, err error) {
+	if a.closed {
+		return false, errors.New("应用正在退出")
+	}
+	if a.Phase.Peek() != PhaseDisconnected {
+		return false, errors.New("请先断开当前连接")
+	}
+	profile, ok := a.ConnectionByID(profileID)
+	if !ok {
+		return false, errors.New("连接不存在")
+	}
+	if err := config.ValidateConnection(profile); err != nil {
+		return true, nil
+	}
+	creds, credErr := a.loadAutoConnectCreds(profile)
+	if credErr != nil {
+		return true, nil
+	}
+	next := a.cfg
+	next.LastConnectionID = profile.ID
+	if saveErr := config.Save(a.cfgPath, next); saveErr == nil {
+		a.cfg = next
+		a.publishProfiles()
+	}
+	return false, a.beginConnectForWindow(profile, creds, "", windowID)
+}
+
+// SwitchConnectionForWindow disconnects any active session and connects to
+// profileID. If credentials are missing it leaves the app disconnected and
+// returns needsDialog=true so the UI can prompt for them.
+func (a *App) SwitchConnectionForWindow(windowID, profileID string) (needsDialog bool, err error) {
+	if a.closed {
+		return false, errors.New("应用正在退出")
+	}
+	if _, ok := a.ConnectionByID(profileID); !ok {
+		return false, errors.New("连接不存在")
+	}
+	if a.Phase.Peek() == PhaseConnected {
+		a.Disconnect()
+	} else if a.Phase.Peek() != PhaseDisconnected {
+		return false, errors.New("当前无法切换连接")
+	}
+	return a.ConnectSavedProfileForWindow(windowID, profileID)
+}
+
 func normalizeConnectionInput(in ConnectionInput) (config.Connection, error) {
 	in.Host = strings.TrimSpace(in.Host)
 	in.Username = strings.TrimSpace(in.Username)

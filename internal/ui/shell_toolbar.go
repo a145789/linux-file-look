@@ -162,21 +162,45 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 								return
 							}
 							crumbs := app.Breadcrumbs(k.path)
-							for i, crumb := range crumbs {
-								if i > 0 {
-									mgo.Icon(icoChevronRight).Style(
-										s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-									)
-								}
+							renderCrumb := func(crumb app.Breadcrumb, isCurrent bool) {
 								target := crumb.Path
 								label := crumb.Label
-								isCurrent := i == len(crumbs)-1
 								btn := mgo.Button(label).Label(label).Tooltip(target).
 									OnClick(func() { tab.NavigateTo(target) }).
 									Style(styleCrumbButton)
 								if isCurrent {
 									btn.Style(s.FontWeight(s.Semibold))
 								}
+							}
+							if len(crumbs) > 4 {
+								renderCrumb(crumbs[0], false)
+								mgo.Icon(icoChevronRight).Style(
+									s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+								)
+								hidden := crumbs[1 : len(crumbs)-3]
+								mgo.PopoverMenuButton("…", func(m *mgo.Menu) {
+									for _, h := range hidden {
+										target := h.Path
+										m.Item(h.Label + "  (" + target + ")").OnClick(func() {
+											tab.NavigateTo(target)
+										})
+									}
+								}).Label("展开上层目录").Tooltip("点击查看被折叠的上层路径").Style(styleCrumbButton)
+								for i := len(crumbs) - 3; i < len(crumbs); i++ {
+									mgo.Icon(icoChevronRight).Style(
+										s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+									)
+									renderCrumb(crumbs[i], i == len(crumbs)-1)
+								}
+								return
+							}
+							for i, crumb := range crumbs {
+								if i > 0 {
+									mgo.Icon(icoChevronRight).Style(
+										s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+									)
+								}
+								renderCrumb(crumb, i == len(crumbs)-1)
 							}
 						})
 					})

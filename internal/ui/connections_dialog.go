@@ -151,7 +151,7 @@ func (c *connectionUI) formFields() {
 	})
 	mgo.Field("用户名", func() {
 		mgo.TextInput(c.username).Label("用户名").
-			Placeholder("例如 root").
+			Placeholder("例如 ubuntu").
 			Style(connInputStyle, s.Width(s.Fill))
 	})
 	mgo.Field("认证方式", func() {
@@ -249,6 +249,10 @@ func (c *connectionUI) formFooter() {
 			mgo.Spacer()
 			compactSecondaryButton("取消", func() { c.Open.Set(false) }).
 				Style(s.Padding(0, 16))
+			compactSecondaryButton("保存", c.saveOnly).
+				Tooltip("仅保存连接资料，不立即连接").
+				Disabled(c.phaseBlocksChanges).
+				Style(s.Height(34), s.Padding(0, 14))
 			mgo.Button("").Label("连接").Tooltip("保存资料并连接").Disabled(c.phaseBlocksChanges).
 				OnClick(c.submit).Style(styleCompactPrimary, s.Padding(0, 16), s.Gap(6), s.Align(s.Center), s.Justify(s.Center)).
 				Children(func() {

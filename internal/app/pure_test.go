@@ -602,6 +602,31 @@ func TestPureHelpersRejectOrPreserveOddInputs(t *testing.T) {
 	}
 }
 
+func TestResolveAddressPath(t *testing.T) {
+	cases := []struct {
+		home, raw, want string
+		wantErr         bool
+	}{
+		{"/home/alice", "~", "/home/alice", false},
+		{"/home/alice", "~/logs/app", "/home/alice/logs/app", false},
+		{"/home/alice", "~/", "/home/alice", false},
+		{"", "~/etc", "/etc", false},
+		{"/home/alice", "/var/log/", "/var/log", false},
+		{"/home/alice", "relative/path", "", true},
+		{"/home/alice", ".", "", true},
+	}
+	for _, tc := range cases {
+		got, err := ResolveAddressPath(tc.home, tc.raw)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("ResolveAddressPath(%q, %q) err=%v wantErr=%v", tc.home, tc.raw, err, tc.wantErr)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("ResolveAddressPath(%q, %q) = %q, want %q", tc.home, tc.raw, got, tc.want)
+		}
+	}
+}
+
 func sortedKeys(keys []string) []string {
 	out := make([]string, len(keys))
 	copy(out, keys)

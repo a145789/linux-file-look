@@ -2032,3 +2032,47 @@ func TestShutdownClearsUploadStateWithoutWritingSignals(t *testing.T) {
 		t.Fatalf("Shutdown wrote upload signals: upload=%#v prompt=%#v", a.Upload.Peek(), a.UploadPrompt.Peek())
 	}
 }
+
+func TestSaveConnectionAndOneClickConnectSwitch(t *testing.T) {
+	home := "/home/alice"
+	fsys := newFakeFS(home)
+	env := newTestEnv(t, fsys)
+	a := env.app
+
+	p1, _, err := a.SaveConnection(ConnectionInput{
+		Name: "One", Host: "one.example", Port: 22, Username: "alice",
+		AuthMethod: config.AuthPassword, Password: "pw1", RememberSecret: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection one: %v", err)
+	}
+	if a.Phase.Peek() != PhaseDisconnected || env.connector.callCount() != 0 {
+		t.Fatalf("SaveConnection should not connect")
+	}
+	p2, _, err := a.SaveConnection(ConnectionInput{
+		Name: "Two", Host: "two.example", Port: 22, Username: "bob",
+		AuthMethod: config.AuthPassword, RememberSecret: false,
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection two (no password): %v", err)
+	}
+
+	// Profile without saved password returns needsDialog=true without dialing.
+	need, err := a.ConnectSavedProfileForWindow("win-1", p2.ID)
+	if err != nil || !need || env.connector.callCount() != 0 {
+		t.Fatalf("ConnectSavedProfileForWindow(no pw) = (%v, %v), calls=%d", need, err, env.connector.callCount())
+	}
+
+	// Profile with saved password connects directly.
+	need, err = a.ConnectSavedProfileForWindow("win-1", p1.ID)
+	if err != nil || need {
+		t.Fatalf("ConnectSavedProfileForWindow(saved pw) = (%v, %v)", need, err)
+	}
+	env.pumpUntil("connected p1", func() bool { return a.Phase.Peek() == PhaseConnected })
+
+	// Switching to a profile without saved password disconnects first and asks for dialog.
+	need, err = a.SwitchConnectionForWindow("win-1", p2.ID)
+	if err != nil || !need || a.Phase.Peek() != PhaseDisconnected {
+		t.Fatalf("SwitchConnectionForWindow(no pw) = (%v, %v), phase=%v", need, err, a.Phase.Peek())
+	}
+}

@@ -107,6 +107,10 @@ func (a *App) ActivateEntry(entry remote.Entry) {
 // navigation clears the forward stack; the previous target stays in the back
 // stack even when the new directory fails to load.
 func (t *BrowserTab) NavigateTo(target string) {
+	t.navigateTo(target, false)
+}
+
+func (t *BrowserTab) navigateTo(target string, fromAddress bool) {
 	if t == nil || t.closed {
 		return
 	}
@@ -132,10 +136,11 @@ func (t *BrowserTab) NavigateTo(target string) {
 	t.forward = nil
 	t.CurrentPath.Set(cleaned)
 	t.updateHistorySignals()
-	t.startLoad(a.gen, cleaned, false)
+	t.startLoadWithOptions(a.gen, cleaned, false, fromAddress)
 }
 
 // OpenAddress validates and submits text from the editable address bar.
+// "~" and "~/..." expand using the resolved remote home directory.
 func (t *BrowserTab) OpenAddress(raw string) error {
 	if t == nil || t.closed {
 		return errors.New("标签页已关闭")
@@ -144,11 +149,11 @@ func (t *BrowserTab) OpenAddress(raw string) error {
 	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected {
 		return errors.New("当前未连接")
 	}
-	target, err := NormalizeRemotePath(raw)
+	target, err := ResolveAddressPath(a.HomePath.Peek(), raw)
 	if err != nil {
 		return err
 	}
-	t.NavigateTo(target)
+	t.navigateTo(target, true)
 	return nil
 }
 
@@ -258,6 +263,10 @@ func friendlyPathError(err error) string {
 }
 
 func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
+	t.startLoadWithOptions(gen, target, refresh, false)
+}
+
+func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fromAddress bool) {
 	a := t.app
 	if a.closed || t.closed || gen != a.gen || a.Phase.Peek() != PhaseConnected {
 		return
@@ -296,6 +305,12 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 	go func() {
 		defer a.background.Done()
 		entries, err := a.listEntries(ctx, fs, target, listSess, listEpoch)
+		var redirectParent string
+		if err != nil && fromAddress && !errors.Is(err, context.Canceled) && !remote.IsCanceled(err) && !remote.IsDisconnect(err) && !errors.Is(err, context.DeadlineExceeded) {
+			if st, statErr := fs.Stat(ctx, target); statErr == nil && !st.IsDir {
+				redirectParent = RemoteParent(target)
+			}
+		}
 		cancel()
 		if err == nil {
 			for i := range entries {
@@ -312,6 +327,13 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 				return
 			}
 			t.navCancel = nil
+			if redirectParent != "" {
+				t.selectAfterLoad = target
+				t.CurrentPath.Set(redirectParent)
+				t.updateHistorySignals()
+				t.startLoadWithOptions(gen, redirectParent, false, false)
+				return
+			}
 			if err != nil {
 				if errors.Is(err, context.Canceled) || remote.IsCanceled(err) {
 					return
@@ -320,6 +342,7 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 					a.handleTransportError(gen, err)
 					return
 				}
+				t.selectAfterLoad = ""
 				t.allEntries = nil
 				t.Entries.Set([]remote.Entry{})
 				t.Selected.Clear()
@@ -335,7 +358,17 @@ func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
 			t.NavPhase.Set(NavReady)
 			t.NavError.Set("")
 
-			if refresh {
+			if t.selectAfterLoad != "" {
+				want := t.selectAfterLoad
+				t.selectAfterLoad = ""
+				if _, ok := findEntry(visible, want); ok {
+					t.Selected.Replace(want)
+					t.setLastSelection([]string{want})
+				} else {
+					t.Selected.Clear()
+					t.setLastSelection(nil)
+				}
+			} else if refresh {
 				t.retainVisibleSelection(visible, true)
 			} else {
 				t.Selected.Clear()
