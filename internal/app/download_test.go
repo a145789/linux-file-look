@@ -1270,3 +1270,18 @@ func TestStartDownloadEntryForGenRejectsStaleGeneration(t *testing.T) {
 		t.Fatalf("legacy wrapper download content = %q, want host B", got)
 	}
 }
+
+func TestSpeedTrackerSubtractsStartBytesOnShortInitialSample(t *testing.T) {
+	var st speedTracker
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if got := st.sample(t0, 64<<10); got != 0 {
+		t.Fatalf("first sample rate = %v, want 0", got)
+	}
+	// 100 ms later with 10 KiB additional bytes -> 100 KiB/s, NOT (74 KiB / 0.1s).
+	t1 := t0.Add(100 * time.Millisecond)
+	got := st.sample(t1, (64<<10)+(10<<10))
+	want := float64(10<<10) / 0.1
+	if got < want*0.99 || got > want*1.01 {
+		t.Fatalf("short initial sample rate = %v, want %v", got, want)
+	}
+}

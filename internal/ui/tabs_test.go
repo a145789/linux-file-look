@@ -874,3 +874,28 @@ func TestWindowManagerGuardsWithoutNativeWindow(t *testing.T) {
 	tt.Close()
 	h.closed = true
 }
+
+func TestKeyBackAndKeyForwardShortcuts(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1000, 640)
+	tt := h.tt
+	win := h.a.BrowserWindows()[0]
+	h.connect("h.example", "u", 22)
+	tab := win.ActiveTabPeek()
+
+	tab.NavigateTo("/var")
+	h.waitFor("at /var", func() bool {
+		return tab.CurrentPath.Peek() == "/var" && tab.NavPhase.Peek() == app.NavReady
+	})
+
+	tt.Key(0, mgo.KeyBack)
+	h.waitFor("KeyBack returns to /home/u", func() bool {
+		return tab.CurrentPath.Peek() == "/home/u" && tab.NavPhase.Peek() == app.NavReady
+	})
+
+	tt.Key(0, mgo.KeyForward)
+	h.waitFor("KeyForward returns to /var", func() bool {
+		return tab.CurrentPath.Peek() == "/var" && tab.NavPhase.Peek() == app.NavReady
+	})
+	shellTestCheckDiagnostics(t, tt)
+}

@@ -593,3 +593,28 @@ func TestDirectoryWindowCleanupUsesPeerLifecycle(t *testing.T) {
 		t.Fatalf("last closed tab still worked: path=%q nav=%v", thirdTab.CurrentPath.Peek(), thirdTab.NavPhase.Peek())
 	}
 }
+
+func TestWindowManagerCloseTabHeadlessLifecycle(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1000, 640)
+	a := h.a
+	win := a.BrowserWindows()[0]
+	mgr := managerFor(a)
+
+	// Closing one tab when multiple exist keeps the window open.
+	win.AddTab()
+	if len(win.Tabs.Peek()) != 2 {
+		t.Fatalf("expected 2 tabs, got %d", len(win.Tabs.Peek()))
+	}
+	mgr.closeTab(win, 1)
+	if len(win.Tabs.Peek()) != 1 || len(a.BrowserWindows()) != 1 {
+		t.Fatalf("closing non-last tab altered window count: tabs=%d windows=%d", len(win.Tabs.Peek()), len(a.BrowserWindows()))
+	}
+
+	// Headless (no native window registered): closing the last tab removes
+	// the tab and cleans up the window model.
+	mgr.closeTab(win, 0)
+	if len(win.Tabs.Peek()) != 0 || len(a.BrowserWindows()) != 0 {
+		t.Fatalf("closing last tab headless left state: tabs=%d windows=%d", len(win.Tabs.Peek()), len(a.BrowserWindows()))
+	}
+}

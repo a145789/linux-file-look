@@ -13,6 +13,12 @@ type ShellConn interface {
 	Resize(cols, rows int) error
 }
 
+// ShellExitWaiter is optionally implemented by a ShellConn to report the
+// remote process's exit status once the SSH channel finishes.
+type ShellExitWaiter interface {
+	WaitExit(ctx context.Context) (code int, ok bool)
+}
+
 // ShellFS is the optional interactive-shell surface. It is deliberately
 // separate from FS: browsing, previewing, downloading and dragging out never
 // execute remote commands. OpenShell is called only after an explicit user

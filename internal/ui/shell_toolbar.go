@@ -226,7 +226,7 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 					s.Align(s.Center), s.Background(colInputBg),
 					s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(8),
 				).Children(func() {
-				viewModeButton(icoListView, "列表视图", "列表视图：显示名称、修改时间、类型和大小",
+				viewModeButton(icoListView, "列表视图", "列表视图：显示名称、修改时间、类型、大小和权限",
 					func() bool { return tab.ViewMode.Get() == app.ViewList },
 					func() { tab.ViewMode.Set(app.ViewList) })
 				viewModeButton(icoGridView, "大图标视图", "大图标视图：以大缩略图展示文件",

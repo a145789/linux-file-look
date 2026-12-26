@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"context"
 	"fmt"
+	"time"
 
 	mygo "github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
@@ -9,6 +11,7 @@ import (
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
+	"linux-file-look/internal/remote"
 )
 
 func shellWindowTitle(sess *app.ShellSession) string {
@@ -83,14 +86,25 @@ func (m *windowManager) onShellOpened(sess *app.ShellSession) {
 		Conn: sess.Conn,
 		OnExit: func(code int) {
 			<-ready
-			if code == 0 {
-				if win != nil && !win.IsDestroyed() {
-					win.Close()
+			if waiter, ok := sess.Conn.(remote.ShellExitWaiter); ok {
+				waitCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+				rc, got := waiter.WaitExit(waitCtx)
+				cancel()
+				if got {
+					code = rc
 				}
+			}
+			if code == 0 {
+				m.post(func() {
+					if win != nil && !win.IsDestroyed() {
+						win.Close()
+					}
+				})
 				return
 			}
 			exitCopy := code
 			m.post(func() {
+				sess.MarkExited()
 				exitedCode.Set(&exitCopy)
 			})
 		},

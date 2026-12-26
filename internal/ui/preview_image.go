@@ -52,8 +52,20 @@ func previewImageView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 	var canvasEl mgo.Element
 	var dragging bool
 	var lastX, lastY float32
+	var scrollAccum float32
+	var disposed bool
+	var cancelCopy func()
+
+	mgo.OnCleanup(func() {
+		disposed = true
+		if cancelCopy != nil {
+			cancelCopy()
+			cancelCopy = nil
+		}
+	})
 
 	resetFit := func() {
+		dragging = false
 		zoom.Set(1.0)
 		panX.Set(0)
 		panY.Set(0)
@@ -62,6 +74,7 @@ func previewImageView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 		clamped := clampImageZoom(next)
 		zoom.Set(clamped)
 		if clamped <= 1.0 {
+			dragging = false
 			panX.Set(0)
 			panY.Set(0)
 		}
@@ -87,7 +100,13 @@ func previewImageView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 			return
 		}
 		copying.Set(true)
-		a.CopyImageAsync(v.Entry(), func(pngBytes []byte, err error) {
+		done := false
+		cancel := a.CopyImageAsync(v.Entry(), func(pngBytes []byte, err error) {
+			done = true
+			cancelCopy = nil
+			if disposed {
+				return
+			}
 			copying.Set(false)
 			if err != nil {
 				a.Notify(app.NoticeWarning, "复制图片失败", err.Error())
@@ -103,15 +122,14 @@ func previewImageView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 			}
 			a.Notify(app.NoticeInfo, "已复制图片", "")
 		})
+		if !done && !disposed {
+			cancelCopy = cancel
+		}
 	}
 
 	mgo.Shortcut(mgo.Ctrl, mgo.KeyEqual, func() { setZoom(zoom.Peek() * imageZoomMul) })
 	mgo.Shortcut(mgo.Ctrl, mgo.KeyMinus, func() { setZoom(zoom.Peek() / imageZoomMul) })
 	mgo.Shortcut(mgo.Ctrl, mgo.Key0, resetFit)
-	if v != nil {
-		mgo.Shortcut(0, mgo.KeyLeft, func() { v.StepImage(-1) })
-		mgo.Shortcut(0, mgo.KeyRight, func() { v.StepImage(1) })
-	}
 
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(0), s.Background(colPreviewBg),
@@ -122,25 +140,7 @@ func previewImageView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 		).Children(func() {
 			if v != nil && v.ImageNav != nil {
 				mgo.Show(func() bool { return v.ImageNav.Get().Total > 1 }, func() {
-					mgo.Button("").Label("上一张").Tooltip("上一张图片（←）").
-						Disabled(func() bool { return !v.ImageNav.Get().HasPrev }).
-						OnClick(func() { v.StepImage(-1) }).
-						Style(styleGhostIconButton, s.Width(28), s.Height(28)).Children(func() {
-						mgo.Icon(icoBack).Style(s.FontSize(14), s.NoShrink(true))
-					})
-					mgo.Text(func() string {
-						nav := v.ImageNav.Get()
-						return fmt.Sprintf("%d / %d", nav.Index+1, nav.Total)
-					}).Style(
-						s.FontSize(12), s.TextColor(s.Palette.TextMuted),
-						s.NoWrap(true), s.Padding(0, 2),
-					)
-					mgo.Button("").Label("下一张").Tooltip("下一张图片（→）").
-						Disabled(func() bool { return !v.ImageNav.Get().HasNext }).
-						OnClick(func() { v.StepImage(1) }).
-						Style(styleGhostIconButton, s.Width(28), s.Height(28)).Children(func() {
-						mgo.Icon(icoForward).Style(s.FontSize(14), s.NoShrink(true))
-					})
+					previewImageNavControls(v)
 					mgo.Box().Style(s.Width(1), s.Height(16), s.NoShrink(true), s.Margin(0, 4), s.Background(colDivider)).AccessHidden(true)
 				})
 			}
@@ -193,10 +193,29 @@ func previewImageView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 				}),
 			)
 			canvas.OnScroll(func(ev mgo.ScrollEvent) bool {
+				if ev.Momentum {
+					return false
+				}
 				_, dy := ev.Distance()
 				if dy == 0 {
 					return false
 				}
+				if ev.Precise {
+					const scrollStepThreshold float32 = 40
+					scrollAccum += dy
+					if math.Abs(float64(scrollAccum)) < float64(scrollStepThreshold) {
+						return true
+					}
+					if scrollAccum < 0 {
+						setZoom(zoom.Peek() * imageZoomMul)
+						scrollAccum += scrollStepThreshold
+					} else {
+						setZoom(zoom.Peek() / imageZoomMul)
+						scrollAccum -= scrollStepThreshold
+					}
+					return true
+				}
+				scrollAccum = 0
 				if dy < 0 {
 					setZoom(zoom.Peek() * imageZoomMul)
 				} else {
@@ -221,7 +240,7 @@ func previewImageView(a *app.App, v *app.Viewer, p *app.PreviewModel) {
 						lastX, lastY = ev.X, ev.Y
 					}
 				case mgo.PointerMove:
-					if dragging {
+					if dragging && zoom.Peek() > 1.0 {
 						dx := ev.X - lastX
 						dy := ev.Y - lastY
 						lastX, lastY = ev.X, ev.Y

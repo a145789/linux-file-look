@@ -1367,3 +1367,83 @@ func TestHostKeyDialogAppClearingPendingClosesQuietly(t *testing.T) {
 		t.Errorf("a canceled dialog context should release the prompt with ctx error, got trusted=%v err=%v", res.trusted, res.err)
 	}
 }
+
+func TestConnectionDialogSaveOnlyPreservesSecretWarning(t *testing.T) {
+	secrets := newConnTestSecrets()
+	secrets.setErr = errors.New("vault unavailable")
+	h := connTestMount(t, config.Default(), secrets, nil)
+	h.openManager()
+
+	h.typeInto("主机", "offline.example")
+	h.typeInto("用户名", "alice")
+	h.typeInto("密码", "secret-pw")
+	h.conn.saveOnly()
+	h.tt.Frame()
+
+	const wantWarn = "连接资料已保存，但凭据未能写入系统凭据管理器"
+	n := h.a.Notice.Peek()
+	if n == nil || n.Kind != app.NoticeWarning || n.Title != wantWarn {
+		t.Fatalf("saveOnly Notice = %#v, want warning %q", n, wantWarn)
+	}
+	if h.tt.HasText("已保存连接资料") {
+		t.Errorf("saveOnly overwrote credential warning with success toast; texts: %q", h.tt.Texts())
+	}
+	if len(h.savedConfig().Connections) != 1 {
+		t.Fatalf("profile was not saved on secret Set error: %+v", h.savedConfig().Connections)
+	}
+	for _, issue := range h.tt.Untracked() {
+		t.Errorf("untracked read: %s", issue)
+	}
+	for _, issue := range h.tt.StaticEffects() {
+		t.Errorf("static effect: %s", issue)
+	}
+}
+
+func TestSwitchHostDialogShowsBusySummaryAndBusyEscClearsAction(t *testing.T) {
+	cfg := config.Default()
+	cfg.Connections = []config.Connection{connTestProfile("b", "server-b", "b.example", 22, "bob")}
+	h := connTestMount(t, cfg, newConnTestSecrets(), nil)
+	h.tt.Frame()
+
+	// Active transfer and pending drag copy appear in switchHostDialog.
+	h.a.Download.Set(&app.DownloadState{Name: "big.bin"})
+	h.a.DragCopy.Set(&app.DragCopyState{Count: 1, Ready: false})
+	target := cfg.Connections[0]
+	h.conn.switchTarget.Set(&target)
+	h.conn.switchOpen.Set(true)
+	h.tt.Frame()
+
+	if !h.tt.HasText("正在进行的下载任务") {
+		t.Errorf("switchHostDialog missing download busy summary; texts: %q", h.tt.Texts())
+	}
+	if !h.tt.HasText("正在准备复制的文件") {
+		t.Errorf("switchHostDialog missing drag-copy busy summary; texts: %q", h.tt.Texts())
+	}
+	h.tt.Key(0, mgo.KeyEscape)
+	h.tt.Frame()
+
+	// Escape dismissing busyGuardDialog must clear busyAction.
+	called := false
+	h.conn.requestCloseWindow(func() { called = true })
+	h.tt.Frame()
+	if !h.conn.busyOpen.Peek() || h.conn.busyAction == nil {
+		t.Fatalf("busyGuardDialog did not open with action: open=%v actionNil=%v", h.conn.busyOpen.Peek(), h.conn.busyAction == nil)
+	}
+	h.tt.Key(0, mgo.KeyEscape)
+	h.tt.Frame()
+	if h.conn.busyOpen.Peek() {
+		t.Fatal("Escape did not close busyGuardDialog")
+	}
+	if h.conn.busyAction != nil {
+		t.Fatal("Escape dismiss did not clear busyAction")
+	}
+	if called {
+		t.Fatal("Escape dismiss ran busyAction")
+	}
+	for _, issue := range h.tt.Untracked() {
+		t.Errorf("untracked read: %s", issue)
+	}
+	for _, issue := range h.tt.StaticEffects() {
+		t.Errorf("static effect: %s", issue)
+	}
+}

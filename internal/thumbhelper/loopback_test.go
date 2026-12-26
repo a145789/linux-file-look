@@ -975,3 +975,70 @@ func TestSSHStdinWriteCloserSerializesWriteAndClose(t *testing.T) {
 		t.Fatal("Write after Close reached underlying stdin")
 	}
 }
+
+func TestSSHStdinWriteCloserNonBlockingAbortDoesNotDeadlock(t *testing.T) {
+	raw := &mockSSHStdin{
+		writeStarted: make(chan struct{}, 1),
+		unblock:      make(chan struct{}),
+	}
+	abortEntered := make(chan struct{}, 1)
+	abortRelease := make(chan struct{})
+	w := newSSHStdinWriteCloser(raw, func() {
+		go func() {
+			select {
+			case abortEntered <- struct{}{}:
+			default:
+			}
+			<-abortRelease
+			raw.release()
+		}()
+	})
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := w.Write([]byte("blocked"))
+		writeDone <- err
+	}()
+
+	select {
+	case <-raw.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Write did not enter underlying stdin")
+	}
+
+	// Simulate ch.writeMu contention: abort blocks until abortRelease closes.
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- w.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned err = %v, want nil", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(abortRelease)
+		t.Fatal("Close deadlocked while Write and abort were both blocked")
+	}
+
+	select {
+	case <-abortEntered:
+	case <-time.After(time.Second):
+		close(abortRelease)
+		t.Fatal("non-blocking abort did not start")
+	}
+
+	close(abortRelease)
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("Write returned err = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Write did not unblock after abort completed")
+	}
+	if raw.overlap.Load() {
+		t.Fatal("underlying Write and Close overlapped")
+	}
+	if raw.closeCalls.Load() != 1 {
+		t.Fatalf("closeCalls = %d, want 1", raw.closeCalls.Load())
+	}
+}

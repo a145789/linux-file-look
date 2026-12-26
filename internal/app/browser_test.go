@@ -1523,3 +1523,81 @@ func TestOpenDirectoryInNewWindowRejectsNULPath(t *testing.T) {
 		t.Fatalf("NUL path triggered List(%q): %d calls", f.etc, got)
 	}
 }
+
+func TestDuplicateTabResetsFilterEntriesAndFocusFilter(t *testing.T) {
+	f := newBrowserFixture(t)
+	hidden := f.home + "/.secret"
+	f.fsys.setFile(hidden, []byte("secret"))
+	f.fsys.setDir(f.home,
+		fileEntry(f.home+"/a.txt", []byte("alpha"), f.mod),
+		fileEntry(f.home+"/b.txt", []byte("bravo"), f.mod),
+		fileEntry(f.home+"/c.txt", []byte("charlie"), f.mod),
+		fileEntry(hidden, []byte("secret"), f.mod),
+		dirEntry(f.docs, f.mod),
+	)
+	f.env.connectOK()
+	a := f.a
+	src := a.BrowserWindows()[0].ActiveTabPeek()
+	src.FocusFilter()
+	if !src.FilterOpen.Peek() || src.FilterFocusSeq.Peek() != 1 {
+		t.Fatalf("first FocusFilter: open=%v seq=%d, want true/1", src.FilterOpen.Peek(), src.FilterFocusSeq.Peek())
+	}
+	src.FocusFilter()
+	if src.FilterFocusSeq.Peek() != 2 {
+		t.Fatalf("second FocusFilter seq=%d, want 2", src.FilterFocusSeq.Peek())
+	}
+	src.SetFilterQuery("a.txt")
+	if got := entryNames(src.Entries.Peek()); !reflect.DeepEqual(got, []string{"a.txt"}) {
+		t.Fatalf("filtered src entries = %v, want [a.txt]", got)
+	}
+
+	dup := a.DuplicateTab(src)
+	if dup == nil {
+		t.Fatal("DuplicateTab returned nil")
+	}
+	if dup.FilterOpen.Peek() || dup.FilterQuery.Peek() != "" {
+		t.Fatalf("dup filter state = open:%v query:%q, want closed/empty", dup.FilterOpen.Peek(), dup.FilterQuery.Peek())
+	}
+	if got, want := entryNames(dup.Entries.Peek()), []string{"a.txt", "b.txt", "c.txt", "docs"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("dup entries with ShowHidden=false = %v, want %v", got, want)
+	}
+
+	a.SetShowHidden(true)
+	dup2 := a.DuplicateTab(src)
+	if got, want := entryNames(dup2.Entries.Peek()), []string{"a.txt", "b.txt", "c.txt", ".secret", "docs"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("dup2 entries with ShowHidden=true = %v, want %v", got, want)
+	}
+}
+
+func TestCloseTabsExceptRecordsClosedTabsForRestore(t *testing.T) {
+	f := newBrowserFixture(t)
+	f.env.connectOK()
+	win := f.a.BrowserWindows()[0]
+	t0 := win.ActiveTabPeek()
+	t1 := win.OpenTabAt(f.docs)
+	f.env.waitTabReady("t1 docs", t1, f.docs)
+	t2 := win.OpenTabAt(f.etc)
+	f.env.waitTabReady("t2 etc", t2, f.etc)
+	t3 := win.OpenTabAt(f.sub)
+	f.env.waitTabReady("t3 sub", t3, f.sub)
+
+	win.CloseOtherTabs(t2)
+	if got := win.Tabs.Peek(); len(got) != 1 || got[0] != t2 {
+		t.Fatalf("tabs after CloseOtherTabs = %v, want [t2]", got)
+	}
+	_ = t0
+	// Batch closed tabs were t0 (/home/alice), t1 (/home/alice/docs), t3 (/home/alice/docs/sub).
+	for i, want := range []string{f.sub, f.docs, f.home} {
+		reopened := win.ReopenClosedTab()
+		if reopened == nil {
+			t.Fatalf("ReopenClosedTab %d returned nil, want %s", i, want)
+		}
+		if reopened.CurrentPath.Peek() != want {
+			t.Fatalf("ReopenClosedTab %d path = %q, want %q", i, reopened.CurrentPath.Peek(), want)
+		}
+		f.env.waitTabReady("reopened "+want, reopened, want)
+	}
+	if win.ReopenClosedTab() != nil {
+		t.Fatal("expected closedTabs stack to be empty")
+	}
+}

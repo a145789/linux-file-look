@@ -216,6 +216,16 @@ func browserShortcuts(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 			tab.Forward()
 		}
 	})
+	mgo.Shortcut(0, mgo.KeyBack, func() {
+		if tab := navTab(); tab != nil {
+			tab.Back()
+		}
+	})
+	mgo.Shortcut(0, mgo.KeyForward, func() {
+		if tab := navTab(); tab != nil {
+			tab.Forward()
+		}
+	})
 	mgo.Shortcut(mgo.Alt, mgo.KeyUp, func() {
 		if tab := navTab(); tab != nil {
 			tab.Up()
@@ -227,8 +237,8 @@ func browserShortcuts(a *app.App, win *app.BrowserWindow, mgr *windowManager) {
 		}
 	})
 	mgo.Shortcut(mgo.Ctrl, mgo.KeyF, func() {
-		if tab := navTab(); tab != nil && tab.FilterOpen != nil {
-			tab.FilterOpen.Set(true)
+		if tab := navTab(); tab != nil {
+			tab.FocusFilter()
 		}
 	})
 	mgo.Shortcut(mgo.Ctrl|mgo.Shift, mgo.KeyC, func() {

@@ -998,3 +998,127 @@ func TestStartUploadDropFiltersStagedCopiesAndDeduplicates(t *testing.T) {
 		t.Errorf("deduplicated drop created %d temp files, want 1: %v", len(creates), creates)
 	}
 }
+
+func TestUploadSkipFiltersDescendantsOfSymlinkAndFileConflicts(t *testing.T) {
+	home := "/home/tester"
+	fsys := newFakeFS(home)
+	fsys.setFile(home+"/regfile", []byte("existing regular file"))
+	fsys.setDir(home,
+		symlinkEntry(home+"/dir-link", time.Time{}),
+		fileEntry(home+"/regfile", []byte("existing regular file"), time.Time{}),
+	)
+	env, a, tab, script := newUploadScriptEnv(t, fsys)
+	fsys.setStat(home+"/dir-link", symlinkEntry(home+"/dir-link", time.Time{}))
+
+	var mu sync.Mutex
+	var lstats []string
+	script.scriptMu.Lock()
+	script.lstatHook = func(ctx context.Context, p string) (remote.Entry, error) {
+		mu.Lock()
+		lstats = append(lstats, p)
+		mu.Unlock()
+		return fsys.Lstat(ctx, p)
+	}
+	script.scriptMu.Unlock()
+
+	local := t.TempDir()
+	// Local dir colliding with remote symlink dir.
+	writeLocalFile(t, filepath.Join(local, "dir-link", "sub", "nested.txt"), []byte("inside link"))
+	// Local dir colliding with remote regular file.
+	writeLocalFile(t, filepath.Join(local, "regfile", "child.txt"), []byte("inside file"))
+
+	if err := a.StartUploadDrop(tab, []string{filepath.Join(local, "dir-link"), filepath.Join(local, "regfile")}); err != nil {
+		t.Fatalf("StartUploadDrop: %v", err)
+	}
+	env.pumpUntil("conflict prompt shown", func() bool { return a.UploadPrompt.Peek() != nil })
+	prompt := a.UploadPrompt.Peek()
+	if !slices.Contains(prompt.Conflicts, "dir-link") || !slices.Contains(prompt.Conflicts, "regfile") {
+		t.Fatalf("prompt conflicts = %v, want dir-link and regfile", prompt.Conflicts)
+	}
+	sawSymlink := false
+	for _, c := range prompt.ConflictDetails {
+		if c.RelPath == "dir-link" {
+			sawSymlink = c.RemoteIsSymlink
+		}
+		if strings.HasPrefix(c.RelPath, "dir-link/") || strings.HasPrefix(c.RelPath, "regfile/") {
+			t.Fatalf("descendant unexpectedly reported as conflict: %+v", c)
+		}
+	}
+	if !sawSymlink {
+		t.Fatalf("dir-link ConflictDetail did not set RemoteIsSymlink=true: %+v", prompt.ConflictDetails)
+	}
+
+	mu.Lock()
+	for _, p := range lstats {
+		if strings.HasPrefix(p, home+"/dir-link/") || strings.HasPrefix(p, home+"/regfile/") {
+			t.Errorf("preflight called Lstat inside conflicting target: %q", p)
+		}
+	}
+	mu.Unlock()
+
+	a.AnswerUploadDecision(UploadDecisionSkip)
+	uploadWaitIdle(env, "skip conflicting upload finished")
+
+	mkdirs, creates, _, _ := fsys.uploadSnapshot()
+	if len(mkdirs) != 0 || len(creates) != 0 {
+		t.Fatalf("skipped conflicts still touched remote: mkdirs=%v creates=%v", mkdirs, creates)
+	}
+	n := a.Notice.Peek()
+	if n == nil || n.Kind != NoticeInfo || n.Title != "已跳过全部冲突项" {
+		t.Fatalf("skip-all notice = %#v, want NoticeInfo 已跳过全部冲突项", n)
+	}
+	if strings.Contains(n.Description, "不支持的本地项目") {
+		t.Fatalf("conflict skip notice mislabeled items as unsupported local entries: %q", n.Description)
+	}
+	if !strings.Contains(n.Description, "跳过 5 个") {
+		t.Fatalf("skip-all description = %q, want count 5 (2 dirs + 1 sub dir + 2 files)", n.Description)
+	}
+}
+
+func TestCancelUploadZeroesQueuedBatches(t *testing.T) {
+	home := "/home/tester"
+	fsys := newFakeFS(home)
+	fsys.setDir(home)
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+	tab := a.primaryTab()
+
+	local := t.TempDir()
+	first := filepath.Join(local, "first.txt")
+	second := filepath.Join(local, "second.txt")
+	writeLocalFile(t, first, []byte("first"))
+	writeLocalFile(t, second, []byte("second"))
+
+	entered := make(chan struct{}, 1)
+	fsys.setUploadWriteHook(func(ctx context.Context, p string, b []byte) (int, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return 0, remote.Wrap(remote.KindCanceled, "write", ctx.Err())
+	})
+	if err := a.StartUploadDrop(tab, []string{first}); err != nil {
+		t.Fatalf("first StartUploadDrop: %v", err)
+	}
+	if err := a.StartUploadDrop(tab, []string{second}); err != nil {
+		t.Fatalf("second StartUploadDrop: %v", err)
+	}
+	if st := a.Upload.Peek(); st == nil || st.QueuedBatches != 1 {
+		t.Fatalf("Upload state before cancel = %#v, want QueuedBatches=1", st)
+	}
+	env.pumpUntil("first upload entered write", func() bool {
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	})
+	a.CancelUpload()
+	if st := a.Upload.Peek(); st == nil || !st.Canceling || st.QueuedBatches != 0 {
+		t.Fatalf("Upload state after CancelUpload = %#v, want Canceling=true QueuedBatches=0", st)
+	}
+	uploadWaitIdle(env, "canceled queued uploads")
+}

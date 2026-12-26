@@ -1098,4 +1098,73 @@ func TestOpenAddressTildeAndFileRedirect(t *testing.T) {
 		return tab.CurrentPath.Peek() == "/home/alice/logs" && tab.NavPhase.Peek() == NavReady &&
 			tab.Selected.PeekLen() == 1 && tab.Selected.PeekKeys()[0] == "/home/alice/logs/app.log"
 	})
+	// Redirecting from a directory to a file inside that same directory must
+	// not leave a duplicate parent entry on top of the Back stack.
+	if len(tab.back) != 1 || tab.back[0] != "/home/alice" {
+		t.Fatalf("back stack after same-parent file redirect = %v, want [/home/alice]", tab.back)
+	}
+	if !tab.CanBack.Peek() {
+		t.Fatal("expected CanBack to remain true for /home/alice")
+	}
+}
+
+func TestInterruptedFileRedirectDoesNotLeakSelectionTarget(t *testing.T) {
+	f := newBrowserFixture(t)
+	mod := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	logs := "/home/alice/logs"
+	appLog := logs + "/app.log"
+	f.fsys.setDir(logs, fileEntry(appLog, []byte("hi"), mod))
+	f.fsys.setFile(appLog, []byte("hi"))
+	f.env.connectOK()
+	tab := f.a.primaryTab()
+
+	logsEntered := make(chan struct{})
+	logsRelease := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	defer closeChannelOnce(logsRelease, &releaseOnce)
+	f.fsys.setListHook(func(ctx context.Context, dir string) ([]remote.Entry, error) {
+		if dir == appLog {
+			return nil, remote.Wrap(remote.KindOther, "list", fs.ErrInvalid)
+		}
+		if dir == logs {
+			closeChannelOnce(logsEntered, &enterOnce)
+			select {
+			case <-logsRelease:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return []remote.Entry{fileEntry(appLog, []byte("hi"), mod)}, nil
+		}
+		if dir == f.etc {
+			return []remote.Entry{fileEntry(f.etc+"/hosts", []byte("127.0.0.1 localhost"), mod)}, nil
+		}
+		return nil, remote.Wrap(remote.KindNotExist, "list", fs.ErrNotExist)
+	})
+
+	if err := tab.OpenAddress(appLog); err != nil {
+		t.Fatalf("OpenAddress(appLog): %v", err)
+	}
+	f.env.pumpUntil("redirect parent load entered", func() bool {
+		select {
+		case <-logsEntered:
+			return true
+		default:
+			return false
+		}
+	})
+
+	// Interrupt the redirect load by navigating elsewhere before it finishes.
+	tab.NavigateTo(f.etc)
+	f.env.waitTabReady("etc loaded", tab, f.etc)
+	closeChannelOnce(logsRelease, &releaseOnce)
+	if tab.Selected.PeekLen() != 0 {
+		t.Fatalf("interrupted redirect leaked selection into /etc: %v", tab.Selected.PeekKeys())
+	}
+
+	// Navigating to logs afterward must not inherit the old app.log selection.
+	tab.NavigateTo(logs)
+	f.env.waitTabReady("logs loaded normally", tab, logs)
+	if tab.Selected.PeekLen() != 0 {
+		t.Fatalf("subsequent load of logs inherited stale selectAfterLoad: %v", tab.Selected.PeekKeys())
+	}
 }

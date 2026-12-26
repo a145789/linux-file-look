@@ -68,9 +68,14 @@ func installNotices(a *app.App, windowID string, replayCurrent bool) {
 		if n.ActionLabel != "" && n.RevealPath != "" {
 			revealPath := n.RevealPath
 			onAction = func() {
-				if err := revealFile(revealPath); err != nil {
-					a.Notify(app.NoticeWarning, "无法打开所在文件夹", err.Error())
-				}
+				go func() {
+					if err := revealFile(revealPath); err != nil {
+						errMsg := err.Error()
+						c.Post(func() {
+							a.Notify(app.NoticeWarning, "无法打开所在文件夹", errMsg)
+						})
+					}
+				}()
 			}
 		}
 		c.AddToast(mgo.Toast{

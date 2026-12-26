@@ -690,3 +690,60 @@ func TestReadTextTail(t *testing.T) {
 		t.Fatalf("binary tail = (%+v, %v), want binary with empty text", got, err)
 	}
 }
+
+type shrinkingReaderAt struct {
+	initial []byte
+	shrunk  []byte
+	reads   int
+}
+
+func (r *shrinkingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	r.reads++
+	src := r.initial
+	if r.reads > 1 {
+		src = r.shrunk
+	}
+	if off >= int64(len(src)) {
+		return 0, io.EOF
+	}
+	n := copy(p, src[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestReadTextTailShrunkFile(t *testing.T) {
+	t.Run("shrunk past tail start falls back to ReadText", func(t *testing.T) {
+		initial := bytes.Repeat([]byte{'I'}, TextLimit+1024)
+		shrunk := []byte("short-after-shrink")
+		r := &shrinkingReaderAt{initial: initial, shrunk: shrunk}
+		got, err := ReadTextTail(r, int64(len(initial)))
+		if err != nil {
+			t.Fatalf("ReadTextTail error: %v", err)
+		}
+		if got.Empty || got.Truncated || got.Binary || got.Text != string(shrunk) {
+			t.Fatalf("shrunk tail = %+v, want full shrunk text with Empty=false Truncated=false", got)
+		}
+		if got.BytesRead != int64(len(shrunk)) {
+			t.Fatalf("BytesRead = %d, want %d", got.BytesRead, len(shrunk))
+		}
+	})
+
+	t.Run("shrunk to partial tail falls back to ReadText", func(t *testing.T) {
+		initial := bytes.Repeat([]byte{'J'}, TextLimit+1024)
+		shrunk := bytes.Repeat([]byte{'S'}, TextLimit/2)
+		r := &shrinkingReaderAt{initial: initial, shrunk: shrunk}
+		got, err := ReadTextTail(r, int64(len(initial)))
+		if err != nil {
+			t.Fatalf("ReadTextTail error: %v", err)
+		}
+		if got.Empty || got.Truncated || got.Binary || len(got.Text) != len(shrunk) {
+			t.Fatalf("partial shrunk tail flags/len = (empty=%v trunc=%v bin=%v len=%d), want full %d bytes not truncated",
+				got.Empty, got.Truncated, got.Binary, len(got.Text), len(shrunk))
+		}
+		if got.BytesRead != int64(len(shrunk)) {
+			t.Fatalf("BytesRead = %d, want %d", got.BytesRead, len(shrunk))
+		}
+	})
+}

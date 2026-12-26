@@ -142,7 +142,7 @@ func shellSidebar(a *app.App, win *app.BrowserWindow, activeTab *mgo.Memo[*app.B
 				case app.UpdateReady:
 					return "更新已就绪，点击打开设置重启应用"
 				default:
-					return "默认连接、缩略图 helper 与软件更新设置"
+					return "默认连接、远端加速与缩略图助手、软件更新设置"
 				}
 			}).
 			OnClick(func() { settingsUI.Open.Set(true) }).

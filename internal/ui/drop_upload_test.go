@@ -630,3 +630,32 @@ func TestShellStatusBarUploadAndCancel(t *testing.T) {
 	}
 	shellTestCheckDiagnostics(t, tt)
 }
+
+func TestShellUploadConflictDialogDisplaysSymlinkLabel(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1280, 800)
+	tt := h.tt
+	h.connect("h.example", "u", 22)
+
+	local := t.TempDir()
+	folder := filepath.Join(local, "link")
+	writeDropFile(t, filepath.Join(folder, "child.txt"), []byte("child"))
+	if !tt.DropFiles(mgo.Point{X: 640, Y: 360}, folder) {
+		t.Fatal("window did not accept dropped folder")
+	}
+	h.waitFor("symlink conflict dialog shown", func() bool {
+		tt.Frame()
+		return tt.HasText("覆盖远端文件？")
+	})
+	if !tt.HasText("符号链接") {
+		t.Errorf("symlink conflict dialog missing 符号链接 label; texts: %q", tt.Texts())
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消: %v", err)
+	}
+	h.waitFor("declined symlink upload finished", func() bool {
+		tt.Frame()
+		return h.a.Upload.Peek() == nil && h.a.UploadPrompt.Peek() == nil
+	})
+	shellTestCheckDiagnostics(t, tt)
+}

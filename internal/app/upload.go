@@ -59,13 +59,14 @@ const (
 
 // UploadConflict carries local vs remote metadata for a colliding upload item.
 type UploadConflict struct {
-	RelPath       string
-	LocalSize     int64
-	LocalModTime  time.Time
-	RemoteSize    int64
-	RemoteModTime time.Time
-	LocalIsDir    bool
-	RemoteIsDir   bool
+	RelPath         string
+	LocalSize       int64
+	LocalModTime    time.Time
+	RemoteSize      int64
+	RemoteModTime   time.Time
+	LocalIsDir      bool
+	RemoteIsDir     bool
+	RemoteIsSymlink bool
 }
 
 // UploadPrompt asks the window that started an upload to confirm replacing
@@ -111,14 +112,15 @@ type uploadPlan struct {
 }
 
 type uploadResult struct {
-	uploaded      int
-	dirs          int
-	failed        int
-	skipped       int
-	firstErr      string
-	disconnectErr error
-	canceled      bool
-	nothing       bool
+	uploaded        int
+	dirs            int
+	failed          int
+	skipped         int
+	conflictSkipped int
+	firstErr        string
+	disconnectErr   error
+	canceled        bool
+	nothing         bool
 }
 
 // StartUploadDrop queues an upload of the local paths dropped on tab into the
@@ -256,9 +258,10 @@ func (a *App) CancelUpload() {
 	if b == nil {
 		return
 	}
-	if cur := a.Upload.Peek(); cur != nil && !cur.Canceling {
+	if cur := a.Upload.Peek(); cur != nil && (!cur.Canceling || cur.QueuedBatches != 0) {
 		next := *cur
 		next.Canceling = true
+		next.QueuedBatches = 0
 		a.Upload.Set(&next)
 	}
 	for _, q := range a.uploadQueue {
@@ -325,31 +328,53 @@ func (a *App) finishUploadBatch(b *uploadBatch, res uploadResult) {
 		a.Notify(NoticeInfo, "上传已取消", "")
 		a.logf("upload canceled dir=%q", b.dir)
 	case res.nothing && res.failed == 0:
-		if res.skipped > 0 {
+		switch {
+		case res.conflictSkipped > 0 && res.skipped == 0:
+			a.Notify(NoticeInfo, "已跳过全部冲突项", fmt.Sprintf("保留远端已有项目（跳过 %d 个）", res.conflictSkipped))
+		case res.conflictSkipped > 0 && res.skipped > 0:
+			a.Notify(NoticeWarning, "没有可上传的文件", fmt.Sprintf("已跳过 %d 个冲突项和 %d 个不支持的本地项目", res.conflictSkipped, res.skipped))
+		case res.skipped > 0:
 			a.Notify(NoticeWarning, "没有可上传的文件", fmt.Sprintf("已跳过 %d 个不支持的本地项目", res.skipped))
-		} else {
+		default:
 			a.Notify(NoticeWarning, "没有可上传的文件", "")
 		}
 	case res.uploaded == 0 && res.dirs == 0 && res.failed > 0:
 		desc := res.firstErr
+		var extras []string
+		if res.conflictSkipped > 0 {
+			extras = append(extras, fmt.Sprintf("已跳过 %d 个冲突项", res.conflictSkipped))
+		}
 		if res.skipped > 0 {
-			desc = strings.TrimSpace(desc + fmt.Sprintf("；已跳过 %d 个不支持的本地项目", res.skipped))
+			extras = append(extras, fmt.Sprintf("已跳过 %d 个不支持的本地项目", res.skipped))
+		}
+		if len(extras) > 0 {
+			desc = strings.TrimSpace(desc + "；" + strings.Join(extras, "，"))
 		}
 		a.Notify(NoticeWarning, "上传失败", desc)
 		a.logf("upload failed dir=%q err=%q", b.dir, res.firstErr)
-	case res.failed > 0 || res.skipped > 0:
+	case res.failed > 0 || res.skipped > 0 || res.conflictSkipped > 0:
 		desc := fmt.Sprintf("已上传 %d 个文件到 %s", res.uploaded, b.dir)
+		if res.uploaded == 0 && res.dirs > 0 {
+			desc = fmt.Sprintf("已在 %s 创建 %d 个文件夹", b.dir, res.dirs)
+		}
 		if res.failed > 0 {
 			desc += fmt.Sprintf("，失败 %d 个", res.failed)
 		}
+		if res.conflictSkipped > 0 {
+			desc += fmt.Sprintf("，跳过 %d 个冲突项", res.conflictSkipped)
+		}
 		if res.skipped > 0 {
-			desc += fmt.Sprintf("，跳过 %d 个", res.skipped)
+			desc += fmt.Sprintf("，跳过 %d 个不支持的本地项目", res.skipped)
 		}
 		if res.firstErr != "" {
 			desc += "（" + res.firstErr + "）"
 		}
-		a.Notify(NoticeWarning, "上传完成（部分未上传）", desc)
-		a.logf("upload partial dir=%q uploaded=%d failed=%d skipped=%d firstErr=%q", b.dir, res.uploaded, res.failed, res.skipped, res.firstErr)
+		if res.failed == 0 && res.skipped == 0 && res.conflictSkipped > 0 {
+			a.Notify(NoticeInfo, "上传完成（已跳过冲突项）", desc)
+		} else {
+			a.Notify(NoticeWarning, "上传完成（部分未上传）", desc)
+		}
+		a.logf("upload partial dir=%q uploaded=%d failed=%d skipped=%d conflictSkipped=%d firstErr=%q", b.dir, res.uploaded, res.failed, res.skipped, res.conflictSkipped, res.firstErr)
 	default:
 		desc := fmt.Sprintf("已上传 %d 个文件到 %s", res.uploaded, b.dir)
 		if res.uploaded == 0 && res.dirs > 0 {
@@ -459,22 +484,26 @@ func (a *App) runUploadBatch(b *uploadBatch) uploadResult {
 			case UploadDecisionOverwrite:
 				overwrite = true
 			case UploadDecisionSkip:
-				skipSet := make(map[string]struct{}, len(names))
-				for _, n := range names {
-					skipSet[n] = struct{}{}
+				skipSet := make(map[string]struct{}, len(conflicts))
+				skipDirPrefixes := make(map[string]struct{})
+				for _, c := range conflicts {
+					skipSet[c.RelPath] = struct{}{}
+					if c.LocalIsDir {
+						skipDirPrefixes[c.RelPath] = struct{}{}
+					}
 				}
 				keptDirs := make([]string, 0, len(plan.dirs))
 				for _, d := range plan.dirs {
-					if _, skip := skipSet[d]; skip {
-						res.skipped++
+					if _, skip := skipSet[d]; skip || hasAncestorIn(d, skipDirPrefixes) {
+						res.conflictSkipped++
 						continue
 					}
 					keptDirs = append(keptDirs, d)
 				}
 				keptFiles := make([]uploadFile, 0, len(plan.files))
 				for _, f := range plan.files {
-					if _, skip := skipSet[f.rel]; skip {
-						res.skipped++
+					if _, skip := skipSet[f.rel]; skip || hasAncestorIn(f.rel, skipDirPrefixes) {
+						res.conflictSkipped++
 						continue
 					}
 					keptFiles = append(keptFiles, f)
@@ -937,11 +966,32 @@ func uploadDropKey(p string) string {
 	return cleaned
 }
 
+func hasAncestorIn(rel string, dirs map[string]struct{}) bool {
+	if len(dirs) == 0 {
+		return false
+	}
+	for idx := strings.IndexByte(rel, '/'); idx >= 0; {
+		if _, blocked := dirs[rel[:idx]]; blocked {
+			return true
+		}
+		next := strings.IndexByte(rel[idx+1:], '/')
+		if next < 0 {
+			break
+		}
+		idx += 1 + next
+	}
+	return false
+}
+
 func uploadTargetConflicts(ctx context.Context, uploader remote.UploadFS, dir string, plan *uploadPlan) ([]UploadConflict, error) {
 	var conflicts []UploadConflict
+	blockedDirs := make(map[string]struct{})
 	check := func(rel string, wantDir bool, localSize int64, localMod time.Time) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if hasAncestorIn(rel, blockedDirs) {
+			return nil
 		}
 		target := path.Join(dir, rel)
 		entry, err := uploader.Lstat(ctx, target)
@@ -954,14 +1004,18 @@ func uploadTargetConflicts(ctx context.Context, uploader remote.UploadFS, dir st
 		if wantDir && entry.IsDir && !entry.IsSymlink {
 			return nil // merge into the existing directory
 		}
+		if wantDir {
+			blockedDirs[rel] = struct{}{}
+		}
 		conflicts = append(conflicts, UploadConflict{
-			RelPath:       rel,
-			LocalSize:     localSize,
-			LocalModTime:  localMod,
-			RemoteSize:    entry.Size,
-			RemoteModTime: entry.ModTime,
-			LocalIsDir:    wantDir,
-			RemoteIsDir:   entry.IsDir,
+			RelPath:         rel,
+			LocalSize:       localSize,
+			LocalModTime:    localMod,
+			RemoteSize:      entry.Size,
+			RemoteModTime:   entry.ModTime,
+			LocalIsDir:      wantDir,
+			RemoteIsDir:     entry.IsDir,
+			RemoteIsSymlink: entry.IsSymlink,
 		})
 		return nil
 	}

@@ -131,21 +131,6 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 		root := mgo.Column().Style(
 			s.Width(s.Fill), s.Height(s.Fill), s.Background(colPreviewBg),
 		)
-		root.OnPointer(func(ev mgo.PointerEvent) {
-			if ev.Kind != mgo.PointerPress || a.Phase.Peek() != app.PhaseConnected {
-				return
-			}
-			tab := win.ActiveTabPeek()
-			if tab == nil || tab.Closed() {
-				return
-			}
-			switch ev.Button {
-			case 3:
-				tab.Back()
-			case 4:
-				tab.Forward()
-			}
-		})
 		// Files dragged in from Windows Explorer or the desktop are uploaded
 		// to the active tab's currently displayed directory. The handlers sit
 		// on the window root so a drop anywhere in the content area counts.
@@ -281,17 +266,7 @@ func startDownloadDialogForEntry(a *app.App, entry remote.Entry) {
 	// answer may arrive after a disconnect/reconnect to another host; the
 	// download must never silently read the same path from a different session.
 	gen := a.SessionGen()
-	defaultPath := entry.Name
-	if lastDir := a.LastDownloadDir(); lastDir != "" {
-		if info, err := os.Stat(lastDir); err == nil && info.IsDir() {
-			defaultPath = filepath.Join(lastDir, entry.Name)
-		}
-	}
-	if defaultPath == entry.Name {
-		if downloads, err := mygo.App.Path(mygo.PathDownloads); err == nil && downloads != "" {
-			defaultPath = filepath.Join(downloads, entry.Name)
-		}
-	}
+	lastDir := a.LastDownloadDir()
 	go func() {
 		posted := false
 		defer func() {
@@ -299,6 +274,17 @@ func startDownloadDialogForEntry(a *app.App, entry remote.Entry) {
 				downloadDialogOpen.Store(false)
 			}
 		}()
+		defaultPath := entry.Name
+		if lastDir != "" {
+			if info, err := os.Stat(lastDir); err == nil && info.IsDir() {
+				defaultPath = filepath.Join(lastDir, entry.Name)
+			}
+		}
+		if defaultPath == entry.Name {
+			if downloads, err := mygo.App.Path(mygo.PathDownloads); err == nil && downloads != "" {
+				defaultPath = filepath.Join(downloads, entry.Name)
+			}
+		}
 		path, err := saveDownloadDialog(mygo.SaveDialogOptions{
 			Parent:      win,
 			Title:       "下载到本地",
@@ -313,7 +299,11 @@ func startDownloadDialogForEntry(a *app.App, entry remote.Entry) {
 			if path == "" {
 				return // canceled: nothing changes
 			}
-			a.SetLastDownloadDir(filepath.Dir(path))
+			if gen == a.SessionGen() {
+				if dir := filepath.Dir(path); filepath.IsAbs(dir) {
+					a.SetLastDownloadDir(dir)
+				}
+			}
 			// StartDownloadEntryForGen drops a stale generation silently (no
 			// banner, no download); live failures still reach the app's banner.
 			_ = a.StartDownloadEntryForGen(gen, entry, path)

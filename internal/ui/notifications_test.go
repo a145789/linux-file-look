@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -551,4 +553,66 @@ func TestViewerTriggeredDownloadShowsNoticeInViewer(t *testing.T) {
 	if s := tt.StaticEffects(); len(s) > 0 {
 		t.Errorf("watches that read no signal: %v", s)
 	}
+}
+
+func TestNoticeRevealActionRunsAsyncAndReportsError(t *testing.T) {
+	oldReveal := revealFile
+	t.Cleanup(func() { revealFile = oldReveal })
+
+	called := make(chan string, 1)
+	release := make(chan struct{})
+	revealFile = func(p string) error {
+		called <- p
+		<-release
+		return errors.New("explorer unavailable")
+	}
+
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1000, 640)
+	tt := h.tt
+	tt.MoveTo(mgo.Point{X: 4, Y: 4})
+	h.connect("h.example", "u", 22)
+	if err := tt.Click("app.log"); err != nil {
+		t.Fatalf("select app.log: %v", err)
+	}
+	tt.Frame()
+
+	dest := filepath.Join(t.TempDir(), "reveal.txt")
+	if err := h.a.StartDownload(dest); err != nil {
+		t.Fatalf("StartDownload: %v", err)
+	}
+	h.waitFor("download completion notice", func() bool {
+		n := h.a.Notice.Peek()
+		return h.a.Download.Peek() == nil && n != nil && n.Kind == app.NoticeSuccess && n.Title == "下载完成"
+	})
+	tt.Frame()
+
+	// Clicking the action must return promptly even though revealFile blocks.
+	if err := tt.Click("在文件夹中显示"); err != nil {
+		t.Fatalf("click 在文件夹中显示: %v", err)
+	}
+	select {
+	case gotPath := <-called:
+		if gotPath != dest {
+			close(release)
+			t.Fatalf("revealFile path = %q, want %q", gotPath, dest)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("revealFile goroutine did not start")
+	}
+
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tt.Advance(0)
+		if n := h.a.Notice.Peek(); n != nil && n.Kind == app.NoticeWarning && n.Title == "无法打开所在文件夹" && n.Description == "explorer unavailable" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for revealFile error notice; last=%#v", h.a.Notice.Peek())
+		}
+		runtime.Gosched()
+	}
+	shellTestCheckDiagnostics(t, tt)
 }

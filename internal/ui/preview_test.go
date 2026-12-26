@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -2139,4 +2140,260 @@ func TestPreviewTextToolbarAndTruncatedTailBanner(t *testing.T) {
 		t.Fatalf("copied text = %q", copied)
 	}
 	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestPreviewImageNavAcrossLoadingAndError(t *testing.T) {
+	a, fs, drain := newPreviewTestAppWithFSDrain(t)
+	e1 := remote.Entry{Path: "/home/u/a.png", Name: "a.png", Size: 16, Mode: 0o644, Type: "file"}
+	e2 := remote.Entry{Path: "/home/u/b.png", Name: "b.png", Size: 16, Mode: 0o644, Type: "file"}
+	e3 := remote.Entry{Path: "/home/u/c.png", Name: "c.png", Size: 16, Mode: 0o644, Type: "file"}
+	fs.addFile(e1.Path, []byte("not-a-valid-png"))
+	fs.addFile(e2.Path, []byte("not-a-valid-png"))
+	fs.addFile(e3.Path, []byte("not-a-valid-png"))
+
+	v := a.OpenViewer(e1)
+	if v == nil {
+		t.Fatalf("OpenViewer returned nil")
+	}
+	v.SetImageSiblings([]remote.Entry{e1, e2, e3})
+	tt := mgo.NewTester(func() {
+		ctx := mgo.Current()
+		a.Attach(ctx.Post, ctx.After)
+		viewerRootFor(a, v, nil)()
+	}, 520, 400)
+	t.Cleanup(tt.Close)
+
+	// Force a loading state and verify nav bar + arrow keys work.
+	v.Preview.Set(&app.PreviewModel{
+		Phase: app.PreviewLoading, Kind: app.PreviewImage, HasEntry: true,
+		Path: e1.Path, Name: e1.Name, TypeLabel: "PNG", Size: e1.Size, Message: "正在加载…",
+	})
+	tt.Frame()
+	if !tt.HasExactText("1 / 3") {
+		t.Fatalf("loading image view missing nav counter; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("下一张"); err != nil {
+		t.Fatalf("click 下一张 on loading image: %v", err)
+	}
+	drain()
+	tt.Frame()
+	if v.Entry().Path != e2.Path || !tt.HasExactText("2 / 3") {
+		t.Fatalf("after clicking next on loading: entry=%q texts=%q", v.Entry().Path, tt.Texts())
+	}
+
+	// Error state also shows nav bar and responds to arrow keys.
+	v.Preview.Set(&app.PreviewModel{
+		Phase: app.PreviewError, Kind: app.PreviewImage, HasEntry: true,
+		Path: e2.Path, Name: e2.Name, TypeLabel: "PNG", Size: e2.Size, Message: "图片已损坏", CanRetry: false,
+	})
+	tt.Frame()
+	if !tt.HasExactText("2 / 3") {
+		t.Fatalf("error image view missing nav counter; texts=%q", tt.Texts())
+	}
+	tt.Key(0, mgo.KeyRight)
+	drain()
+	tt.Frame()
+	if v.Entry().Path != e3.Path {
+		t.Fatalf("KeyRight on error image did not advance to e3, got %q", v.Entry().Path)
+	}
+	tt.Key(0, mgo.KeyLeft)
+	drain()
+	tt.Frame()
+	if v.Entry().Path != e2.Path {
+		t.Fatalf("KeyLeft on error image did not step back to e2, got %q", v.Entry().Path)
+	}
+	// Wait for e2's background load to settle before forcing PreviewText so the
+	// late error result does not overwrite the text model.
+	previewPump(t, tt, "e2 settled error", func() bool {
+		p := v.Preview.Peek()
+		return p != nil && p.Phase == app.PreviewError && p.Path == e2.Path
+	})
+	// Non-image preview kind must not trigger StepImage on ←/→.
+	v.Preview.Set(previewTextModel("note.txt", "hello"))
+	tt.Frame()
+	tt.Key(0, mgo.KeyRight)
+	drain()
+	if v.Entry().Path != e2.Path {
+		t.Fatalf("KeyRight on text preview stole image navigation: %q", v.Entry().Path)
+	}
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestPreviewVideoDoubleClickPreservesPlayState(t *testing.T) {
+	dec := newPreviewTestDecoder(40, 100*time.Millisecond)
+	p := newPreviewTestPlayer(t, dec)
+	var fsCalls []bool
+	h := newPreviewHarness(t, 420, 420, func(c *previewController) {
+		c.openURL = func(string) (*mgo.VideoPlayer, error) { return p, nil }
+		c.setFullScreen = func(on bool) { fsCalls = append(fsCalls, on) }
+	})
+	h.v.Preview.Set(videoModel("tok-dbl", "clip.mp4"))
+	h.tt.Frame()
+	vr, ok := h.tt.Find("视频预览")
+	if !ok {
+		t.Fatalf("video stage missing")
+	}
+	center := mgo.Point{X: vr.X + vr.W/2, Y: vr.Y + vr.H/2}
+
+	// Initially playing: double-click toggles fullscreen and stays playing.
+	if !p.Playing() {
+		t.Fatalf("expected player playing initially")
+	}
+	h.tt.ClickCount(center, 1)
+	h.tt.ClickCount(center, 2)
+	h.tt.Frame()
+	if !h.ctrl.Fullscreen.Peek() || len(fsCalls) != 1 || !fsCalls[0] {
+		t.Fatalf("double-click did not enter fullscreen: fs=%v calls=%v", h.ctrl.Fullscreen.Peek(), fsCalls)
+	}
+	if !p.Playing() {
+		t.Fatalf("double-click while playing paused the video")
+	}
+
+	// Pause, then double-click again: exits fullscreen and stays paused.
+	p.Pause()
+	h.tt.Frame()
+	h.tt.ClickCount(center, 1)
+	h.tt.ClickCount(center, 2)
+	h.tt.Frame()
+	if h.ctrl.Fullscreen.Peek() || len(fsCalls) != 2 || fsCalls[1] {
+		t.Fatalf("second double-click did not exit fullscreen: fs=%v calls=%v", h.ctrl.Fullscreen.Peek(), fsCalls)
+	}
+	if p.Playing() {
+		t.Fatalf("double-click while paused started playing the video")
+	}
+	// Triple-click must be ignored and leave fullscreen/play state alone.
+	h.tt.ClickCount(center, 3)
+	h.tt.Frame()
+	if h.ctrl.Fullscreen.Peek() || len(fsCalls) != 2 || p.Playing() {
+		t.Fatalf("triple-click changed state: fs=%v calls=%v playing=%v", h.ctrl.Fullscreen.Peek(), fsCalls, p.Playing())
+	}
+}
+
+func TestPreviewVideoArrowRapidSteppingSingleSeek(t *testing.T) {
+	dec := newPreviewTestDecoder(300, 100*time.Millisecond) // 30 s
+	p := newPreviewTestPlayer(t, dec)
+	h := newPreviewHarness(t, 420, 420, func(c *previewController) {
+		c.openURL = func(string) (*mgo.VideoPlayer, error) { return p, nil }
+	})
+	h.v.Preview.Set(videoModel("tok-step", "long.mp4"))
+	h.tt.Frame()
+	p.Pause()
+	h.tt.Frame()
+
+	before := dec.seekCount()
+	// Two rapid Right presses within previewSeekProtect should issue exactly
+	// one Seek per press and accumulate to ~10 s instead of overwriting at 5 s.
+	h.tt.Key(0, mgo.KeyRight)
+	h.tt.Key(0, mgo.KeyRight)
+	h.tt.Frame()
+	dec.mu.Lock()
+	seeks := append([]time.Duration(nil), dec.seeks...)
+	dec.mu.Unlock()
+	if len(seeks)-before != 2 {
+		t.Fatalf("rapid Right presses triggered %d seeks (%v), want 2 (1 per press)", len(seeks)-before, seeks)
+	}
+	if first := seeks[before]; first < 4*time.Second || first > 6*time.Second {
+		t.Fatalf("first seek = %v, want ~5s", first)
+	}
+	if second := seeks[before+1]; second < 9*time.Second || second > 11*time.Second {
+		t.Fatalf("second rapid seek = %v, want ~10s (cumulative)", second)
+	}
+	shellTestCheckDiagnostics(t, h.tt)
+}
+
+func TestPreviewVideoMountNoSaveAndDebouncedVolume(t *testing.T) {
+	fs := shellTestNewFS()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	a, err := app.New(app.Options{
+		ConfigPath:     cfgPath,
+		KnownHostsPath: filepath.Join(dir, "known_hosts"),
+		Secrets:        newShellTestSecrets(),
+		Connector:      &shellTestConnector{fs: fs},
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(a.Shutdown)
+	var mu sync.Mutex
+	var queued []func()
+	a.Attach(func(fn func()) {
+		mu.Lock()
+		queued = append(queued, fn)
+		mu.Unlock()
+	}, func(d time.Duration, fn func()) func() {
+		timer := time.AfterFunc(d, fn)
+		return func() { timer.Stop() }
+	})
+	if _, err := a.SubmitConnection(app.ConnectionInput{
+		Host: "h.example", Port: 22, Username: "u",
+		AuthMethod: config.AuthPassword, Password: "pw",
+	}); err != nil {
+		t.Fatalf("SubmitConnection: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for a.Phase.Peek() != app.PhaseConnected || a.NavPhase.Peek() != app.NavReady {
+		mu.Lock()
+		fns := queued
+		queued = nil
+		mu.Unlock()
+		for _, fn := range fns {
+			fn()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("app did not connect")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Record config mtime after connecting (SubmitConnection saves profiles).
+	infoBefore, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("stat config before mount: %v", err)
+	}
+	dataBefore, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config before mount: %v", err)
+	}
+
+	v := previewTestViewer(t, a)
+	dec := newPreviewTestDecoder(40, 100*time.Millisecond)
+	p := newPreviewTestPlayer(t, dec)
+	h := newPreviewHarnessFor(t, a, v, 420, 420, func(c *previewController) {
+		c.openURL = func(string) (*mgo.VideoPlayer, error) { return p, nil }
+	})
+	h.v.Preview.Set(videoModel("tok-vol", "vol.mp4"))
+	h.tt.Frame()
+
+	// Mounting must NOT persist video volume/mute to config.json.
+	dataAfterMount, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config after mount: %v", err)
+	}
+	if string(dataAfterMount) != string(dataBefore) || strings.Contains(string(dataAfterMount), "video_volume") {
+		t.Fatalf("mounting video wrote video_volume to config.json: %s", string(dataAfterMount))
+	}
+	_ = infoBefore
+
+	// Adjusting volume applies immediately to player, but persists only after 300ms.
+	vInfo, ok := h.tt.AccessByRole(mgo.RoleSlider, "音量")
+	if !ok {
+		t.Fatalf("volume slider missing")
+	}
+	h.tt.ClickAt(vInfo.Bounds.Center())
+	h.tt.Key(0, mgo.KeyHome) // 0.0
+	if p.Volume() != 0 {
+		t.Fatalf("player volume not updated immediately: %v", p.Volume())
+	}
+	if vol, _ := a.VideoAudioPref(); vol != 0.8 {
+		t.Fatalf("volume persisted before 300ms debounce: %v", vol)
+	}
+	h.tt.Advance(200 * time.Millisecond)
+	if vol, _ := a.VideoAudioPref(); vol != 0.8 {
+		t.Fatalf("volume persisted too early at 200ms: %v", vol)
+	}
+	h.tt.Advance(150 * time.Millisecond)
+	if vol, _ := a.VideoAudioPref(); vol != 0 {
+		t.Fatalf("volume did not persist after 350ms debounce: %v", vol)
+	}
 }

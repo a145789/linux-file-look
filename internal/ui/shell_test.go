@@ -2014,3 +2014,61 @@ func TestShellCleanupOfLastWindowShutsDownApp(t *testing.T) {
 		t.Errorf("window manager still registered after the last directory window closed")
 	}
 }
+
+func TestFilterShowHiddenReactivityFocusSeqAndEscapeFromList(t *testing.T) {
+	fs := shellTestNewFS()
+	h := shellTestMount(t, fs, config.Default(), 1100, 700)
+	tt := h.tt
+	win := h.a.BrowserWindows()[0]
+	h.connect("h.example", "u", 22)
+	tab := win.ActiveTabPeek()
+
+	// Ctrl+F opens the filter bar and bumps FilterFocusSeq.
+	tt.Key(mgo.Ctrl, mgo.KeyF)
+	tt.Frame()
+	if !tab.FilterOpen.Peek() {
+		t.Fatal("Ctrl+F did not open the filter bar")
+	}
+	seq1 := tab.FilterFocusSeq.Peek()
+	if seq1 == 0 {
+		t.Fatal("Ctrl+F did not increment FilterFocusSeq")
+	}
+
+	// Active filter shows 1 / 3 with hidden files off; toggling ShowHidden
+	// updates the denominator immediately to 1 / 4.
+	tab.SetFilterQuery("app")
+	tt.Frame()
+	if !tt.HasExactText("1 / 3") {
+		t.Fatalf("expected filter counter 1 / 3 with hidden off; texts=%q", tt.Texts())
+	}
+	h.a.SetShowHidden(true)
+	tt.Frame()
+	if !tt.HasExactText("1 / 4") {
+		t.Fatalf("expected filter counter 1 / 4 after ShowHidden=true; texts=%q", tt.Texts())
+	}
+	h.a.SetShowHidden(false)
+	tt.Frame()
+	if !tt.HasExactText("1 / 3") {
+		t.Fatalf("expected filter counter 1 / 3 after ShowHidden=false; texts=%q", tt.Texts())
+	}
+
+	// Pressing Ctrl+F while already open bumps FilterFocusSeq again.
+	tt.Key(mgo.Ctrl, mgo.KeyF)
+	tt.Frame()
+	if got := tab.FilterFocusSeq.Peek(); got != seq1+1 {
+		t.Fatalf("second Ctrl+F seq = %d, want %d", got, seq1+1)
+	}
+
+	// Escape handled via handleFileViewKey closes the filter bar.
+	if !handleFileViewKey(h.a, tab, mgo.KeyEvent{Key: mgo.KeyEscape}) {
+		t.Fatal("handleFileViewKey did not consume Escape while filter open")
+	}
+	tt.Frame()
+	if tab.FilterOpen.Peek() || tab.FilterQuery.Peek() != "" {
+		t.Fatalf("Escape did not clear/close filter: open=%v query=%q", tab.FilterOpen.Peek(), tab.FilterQuery.Peek())
+	}
+	if handleFileViewKey(h.a, tab, mgo.KeyEvent{Key: mgo.KeyEscape}) {
+		t.Fatal("handleFileViewKey unexpectedly consumed Escape while filter closed")
+	}
+	shellTestCheckDiagnostics(t, tt)
+}

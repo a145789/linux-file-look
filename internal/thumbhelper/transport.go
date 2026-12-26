@@ -139,7 +139,7 @@ func (p *EmbeddedProvider) Start(ctx context.Context, cfg ConnectConfig) (Sessio
 		_ = process.Close()
 		return nil, fmt.Errorf("helper stdin: %w", err)
 	}
-	stdin := newSSHStdinWriteCloser(rawStdin, func() { _ = process.Close() })
+	stdin := newSSHStdinWriteCloser(rawStdin, func() { go func() { _ = process.Close() }() })
 	stdout, err := process.StdoutPipe()
 	if err != nil {
 		_ = process.Close()
@@ -358,11 +358,13 @@ func (s *embeddedSession) Close() error {
 }
 
 // sshStdinWriteCloser prevents concurrent Write and Close calls on an
-// x/crypto/ssh session stdin pipe. ssh.(*channel) reads sentEOF in
-// WriteExtended and mutates it in CloseWrite without synchronization, so
-// closing the pipe from readLoop while writerLoop is inside Write is a data
-// race. When Close arrives during an active Write, it invokes abort (closing
-// the SSH channel without touching sentEOF) to unblock the Write, and lets the
+// x/crypto/ssh session stdin pipe. It assumes a single writer goroutine
+// (stdioSession.writerLoop). ssh.(*channel) reads sentEOF in WriteExtended
+// and mutates it in CloseWrite without synchronization, so closing the pipe
+// from readLoop while writerLoop is inside Write is a data race. When Close
+// arrives during an active Write, it invokes abort (which callers must keep
+// non-blocking, e.g. closing the SSH channel in a goroutine so it cannot
+// deadlock on ch.writeMu contention) to unblock the Write, and lets the
 // returning Write call Close exactly once.
 type sshStdinWriteCloser struct {
 	mu       sync.Mutex

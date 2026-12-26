@@ -37,6 +37,7 @@ func previewVideoView(c *previewController, m *app.PreviewModel) {
 // previewVideoPlayer places the video on a dark rounded stage above a compact
 // media-control card that fits the viewer window.
 func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer, v *app.Viewer) {
+	var click1WasPlaying bool
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8), s.Padding(12), s.Background(colPreviewBg),
 	).Children(func() {
@@ -48,14 +49,23 @@ func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer, v *app.Viewer)
 			if ev.Kind != mgo.PointerPress || ev.Button != 0 {
 				return
 			}
-			if ev.Clicks == 2 {
-				c.ToggleFullscreen()
+			if ev.Clicks == 1 {
+				click1WasPlaying = p.Playing()
+				if click1WasPlaying {
+					p.Pause()
+				} else {
+					p.Play()
+				}
 				return
 			}
-			if p.Playing() {
-				p.Pause()
-			} else {
-				p.Play()
+			if ev.Clicks == 2 {
+				if click1WasPlaying {
+					p.Play()
+				} else {
+					p.Pause()
+				}
+				c.ToggleFullscreen()
+				return
 			}
 		}).Children(func() {
 			mgo.Video(p).Fit(mgo.Contain).
@@ -101,7 +111,10 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 	muted := mgo.NewSignal(p.Muted())
 	var guard seekGuard
 	started := false
-	var releaseTimer, keyTimer func()
+	volStarted := false
+	muteStarted := false
+	volDirty := false
+	var releaseTimer, keyTimer, volTimer func()
 	cancelReleaseTimer := func() {
 		if releaseTimer != nil {
 			releaseTimer()
@@ -114,11 +127,22 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 			keyTimer = nil
 		}
 	}
+	cancelVolTimer := func() {
+		if volTimer != nil {
+			volTimer()
+			volTimer = nil
+		}
+	}
 	// The timers belong to this player's controls: cancel them when the
 	// player is replaced or the viewer closes, not only when they expire.
 	mgo.OnCleanup(func() {
 		cancelReleaseTimer()
 		cancelKeyTimer()
+		cancelVolTimer()
+		if volDirty && c.v != nil {
+			volDirty = false
+			c.v.SetVideoAudioPref(volume.Peek(), muted.Peek())
+		}
 	})
 
 	// The player's position moves the slider when the user is not scrubbing
@@ -156,12 +180,32 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 	})
 	mgo.Watch(volume.Get, func(v, _ float64) {
 		p.SetVolume(v)
-		if c.v != nil {
-			c.v.SetVideoAudioPref(v, muted.Peek())
+		if !volStarted {
+			volStarted = true
+			return
 		}
+		if c.v == nil {
+			return
+		}
+		volDirty = true
+		cancelVolTimer()
+		volTimer = ctx.After(300*time.Millisecond, func() {
+			volTimer = nil
+			if !volDirty {
+				return
+			}
+			volDirty = false
+			c.v.SetVideoAudioPref(volume.Peek(), muted.Peek())
+		})
 	})
 	mgo.Watch(muted.Get, func(m, _ bool) {
 		p.SetMuted(m)
+		if !muteStarted {
+			muteStarted = true
+			return
+		}
+		cancelVolTimer()
+		volDirty = false
 		if c.v != nil {
 			c.v.SetVideoAudioPref(volume.Peek(), m)
 		}
@@ -175,25 +219,32 @@ func previewVideoControls(c *previewController, p *mgo.VideoPlayer) {
 		}
 	}
 	toggleMute := func() {
-		next := !muted.Peek()
-		p.SetMuted(next)
-		muted.Set(next)
+		muted.Set(!muted.Peek())
 	}
 	seekRelative := func(delta time.Duration) {
 		dur := p.Duration()
 		if dur <= 0 {
 			return
 		}
-		target := p.Position() + delta
+		now := ctx.Now()
+		base := p.Position()
+		if guard.inSeekWindow(now) {
+			base = time.Duration(seek.Peek() * float64(time.Second))
+		}
+		target := base + delta
 		if target < 0 {
 			target = 0
 		}
 		if target > dur {
 			target = dur
 		}
-		guard.markSeek(ctx.Now())
+		guard.markSeek(now)
 		p.Seek(target)
-		seek.Set(target.Seconds())
+		sec := target.Seconds()
+		if sec != seek.Peek() {
+			guard.mirror(sec)
+			seek.Set(sec)
+		}
 	}
 	mgo.Shortcut(0, mgo.KeySpace, togglePlay)
 	mgo.Shortcut(0, mgo.KeyLeft, func() { seekRelative(-5 * time.Second) })

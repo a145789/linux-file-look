@@ -172,10 +172,12 @@ func ReadTextTail(r io.ReaderAt, size int64) (TextResult, error) {
 	if err != nil {
 		return TextResult{}, err
 	}
-	buf = buf[:n]
-	if n == 0 {
-		return TextResult{Empty: true}, nil
+	if n < TextLimit {
+		// The file shrank between Stat and Open; fall back to a bounded read
+		// from the beginning instead of returning empty or falsely truncated.
+		return ReadText(r, -1)
 	}
+	buf = buf[:n]
 	bytesRead := int64(len(buf))
 
 	// Skip up to 3 leading UTF-8 continuation bytes so the first rune is clean.

@@ -138,12 +138,30 @@ type shellConn struct {
 	stopWatch func() bool
 	closeOnce sync.Once
 	closed    atomic.Bool
+	waitDone  chan struct{}
+	exitCode  int
+	hasExit   bool
 }
 
 func newShellConn(ctx context.Context, raw *rawShell) *shellConn {
-	s := &shellConn{session: raw.session, stdin: raw.stdin, stdout: raw.stdout}
+	s := &shellConn{
+		session:  raw.session,
+		stdin:    raw.stdin,
+		stdout:   raw.stdout,
+		waitDone: make(chan struct{}),
+	}
 	// Reap the channel when the remote shell exits or this connection closes.
-	go func() { _ = raw.session.Wait() }()
+	go func() {
+		err := raw.session.Wait()
+		if err == nil {
+			s.exitCode = 0
+			s.hasExit = true
+		} else if exitErr := (*ssh.ExitError)(nil); errors.As(err, &exitErr) {
+			s.exitCode = exitErr.ExitStatus()
+			s.hasExit = true
+		}
+		close(s.waitDone)
+	}()
 
 	s.mu.Lock()
 	s.stopWatch = context.AfterFunc(ctx, func() { _ = s.Close() })
@@ -229,5 +247,25 @@ func (s *shellConn) Close() error {
 	return nil
 }
 
+// WaitExit waits for the remote SSH session to report its exit status or for
+// ctx to finish. It returns ok=false if ctx finishes first or the channel
+// closed without an exit status.
+func (s *shellConn) WaitExit(ctx context.Context) (int, bool) {
+	if s == nil || s.waitDone == nil {
+		return 0, false
+	}
+	if ctx == nil {
+		<-s.waitDone
+		return s.exitCode, s.hasExit
+	}
+	select {
+	case <-s.waitDone:
+		return s.exitCode, s.hasExit
+	case <-ctx.Done():
+		return 0, false
+	}
+}
+
 var _ remote.ShellFS = (*Client)(nil)
 var _ remote.ShellConn = (*shellConn)(nil)
+var _ remote.ShellExitWaiter = (*shellConn)(nil)

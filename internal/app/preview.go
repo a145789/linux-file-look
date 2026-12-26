@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"sort"
@@ -410,11 +411,20 @@ func (a *App) ReadImagePNG(ctx context.Context, entry remote.Entry) ([]byte, err
 	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
 		return nil, errors.New("当前未连接")
 	}
-	if entry.Size < 0 || entry.Size > preview.ImageMaxBytes {
-		return nil, preview.ErrImageTooLarge
-	}
 	fs := a.sessionFS
 	helper, _, haveHelper := a.imagePreviewHelper()
+	data, _, err := a.readImagePNG(ctx, fs, helper, haveHelper, entry)
+	return data, err
+}
+
+func (a *App) readImagePNG(ctx context.Context, fs remote.FS, helper thumbhelper.Session, haveHelper bool, entry remote.Entry) ([]byte, error, error) {
+	if entry.Size < 0 || entry.Size > preview.ImageMaxBytes {
+		return nil, nil, preview.ErrImageTooLarge
+	}
+	if fs == nil {
+		return nil, nil, errors.New("当前未连接")
+	}
+	var fatalHelperErr error
 	if haveHelper {
 		if provider, ok := helper.(thumbhelper.ImagePreviewer); ok {
 			out, err := provider.ImagePreview(ctx, thumbhelper.ImagePreviewRequest{
@@ -423,50 +433,94 @@ func (a *App) ReadImagePNG(ctx context.Context, entry remote.Entry) ([]byte, err
 				ModTimeSecs: entry.ModTime.Unix(),
 				MaxSide:     preview.ImageDisplayMaxSide,
 			})
-			if err == nil && out.Status == thumbhelper.StatusOK && out.Format == thumbhelper.FormatPNG && len(out.Data) > 0 {
-				return out.Data, nil
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, nil, ctx.Err()
+				}
+				if thumbhelper.IsFatal(err) {
+					fatalHelperErr = err
+				}
+			} else if out.Status == thumbhelper.StatusOK && len(out.Data) > 0 {
+				switch out.Format {
+				case thumbhelper.FormatPNG:
+					return out.Data, nil, nil
+				case thumbhelper.FormatJPEG:
+					img, decErr := jpeg.Decode(bytes.NewReader(out.Data))
+					out.Data = nil
+					if decErr == nil && img != nil {
+						var encoded bytes.Buffer
+						encErr := png.Encode(&encoded, img)
+						img = nil
+						if encErr != nil {
+							return nil, nil, encErr
+						}
+						a.scheduleMemoryTrim()
+						return encoded.Bytes(), nil, nil
+					}
+				}
 			}
 		}
 	}
 	reader, err := fs.Open(ctx, entry.Path)
 	if err != nil {
-		return nil, err
+		return nil, fatalHelperErr, err
 	}
-	defer reader.Close()
 	buf := make([]byte, entry.Size)
-	if err := readAtFull(ctx, reader, buf); err != nil {
-		return nil, err
+	err = readAtFull(ctx, reader, buf)
+	_ = reader.Close()
+	if err != nil {
+		return nil, fatalHelperErr, err
 	}
 	decoded, err := preview.DecodeImageForDisplay(buf, preview.ImageDisplayMaxSide)
 	buf = nil
 	if err != nil {
-		return nil, err
+		return nil, fatalHelperErr, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fatalHelperErr, err
 	}
 	var out bytes.Buffer
-	if err := png.Encode(&out, decoded.Image); err != nil {
-		return nil, err
+	err = png.Encode(&out, decoded.Image)
+	decoded = nil
+	if err != nil {
+		return nil, fatalHelperErr, err
 	}
-	return out.Bytes(), nil
+	a.scheduleMemoryTrim()
+	return out.Bytes(), fatalHelperErr, nil
 }
 
 // CopyImageAsync fetches entry as PNG bytes on a background goroutine and
-// delivers the result on the UI thread via done.
-func (a *App) CopyImageAsync(entry remote.Entry, done func([]byte, error)) {
+// delivers the result on the UI thread via done. It returns a cancel function
+// that stops the read and suppresses done.
+func (a *App) CopyImageAsync(entry remote.Entry, done func([]byte, error)) func() {
 	if a == nil || a.closed || a.Phase.Peek() != PhaseConnected || a.sessionFS == nil {
 		if done != nil {
 			done(nil, errors.New("当前未连接"))
 		}
-		return
+		return func() {}
 	}
 	gen := a.gen
+	fs := a.sessionFS
+	helper, helperEpoch, haveHelper := a.imagePreviewHelper()
+	var canceled atomic.Bool
 	ctx, cancel := context.WithCancel(a.connCtx)
+	stop := func() {
+		canceled.Store(true)
+		cancel()
+	}
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
 		defer cancel()
-		data, err := a.ReadImagePNG(ctx, entry)
+		data, fatalHelperErr, err := a.readImagePNG(ctx, fs, helper, haveHelper, entry)
 		a.dispatch(func() {
 			if a.closed || gen != a.gen {
+				return
+			}
+			if fatalHelperErr != nil && a.Phase.Peek() == PhaseConnected {
+				a.handleThumbnailFatal(helperEpoch, fatalHelperErr)
+			}
+			if canceled.Load() {
 				return
 			}
 			if done != nil {
@@ -474,6 +528,7 @@ func (a *App) CopyImageAsync(entry remote.Entry, done func([]byte, error)) {
 			}
 		})
 	}()
+	return stop
 }
 
 // reload cancels any in-flight read, revokes the current video token and
@@ -577,6 +632,8 @@ func (v *Viewer) reloadInternal(announce, refreshSize bool) {
 					return
 				}
 				v.entry.Size = stat.Size
+				v.entry.ModTime = stat.ModTime
+				v.entry.Mode = stat.Mode
 				v.reload(true)
 			})
 		}()
@@ -608,10 +665,16 @@ func (v *Viewer) reloadInternal(announce, refreshSize bool) {
 	v.cancel = cancel
 	a.logf("viewer start id=%s path=%q kind=%s size=%d tail=%t", v.ID, entry.Path, kindName(kind), entry.Size, v.textTail)
 	textTail := v.textTail
+	var helper thumbhelper.Session
+	var helperEpoch uint64
+	if kind == preview.KindText && textTail {
+		helper, helperEpoch, _ = a.streamReadHelper()
+	} else {
+		helper, helperEpoch = a.previewTaskHelper(kind)
+	}
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
-		helper, helperEpoch := a.previewTaskHelper(kind)
 		result, err := a.runPreviewTaskWithOptions(ctx, gate, epoch, fs, entry, kind, helper, helperEpoch, textTail)
 		cancel()
 		a.dispatch(func() {
@@ -1043,7 +1106,12 @@ func previewTextTailViaHelper(ctx context.Context, sess thumbhelper.Session, ent
 		Path: entry.Path, Size: uint64(entry.Size), ModTimeSecs: entry.ModTime.Unix(),
 		Offset: 0, Length: preview.TextSniffBytes, AdaptiveCompression: false,
 	}, func(chunk []byte) error {
-		sniff = append(sniff, chunk...)
+		if rem := preview.TextSniffBytes - len(sniff); rem > 0 {
+			if len(chunk) > rem {
+				chunk = chunk[:rem]
+			}
+			sniff = append(sniff, chunk...)
+		}
 		return nil
 	})
 	if err != nil {
@@ -1055,6 +1123,9 @@ func previewTextTailViaHelper(ctx context.Context, sess thumbhelper.Session, ent
 		}
 		return nil, true, nil, nil
 	}
+	if len(sniff) == 0 {
+		return nil, true, nil, nil
+	}
 	if preview.LooksBinary(sniff) {
 		return &previewTaskResult{text: preview.TextResult{Binary: true, BytesRead: int64(len(sniff))}}, false, nil, nil
 	}
@@ -1064,7 +1135,12 @@ func previewTextTailViaHelper(ctx context.Context, sess thumbhelper.Session, ent
 		Path: entry.Path, Size: uint64(entry.Size), ModTimeSecs: entry.ModTime.Unix(),
 		Offset: start, Length: preview.TextLimit, AdaptiveCompression: true,
 	}, func(chunk []byte) error {
-		raw = append(raw, chunk...)
+		if rem := preview.TextLimit - len(raw); rem > 0 {
+			if len(chunk) > rem {
+				chunk = chunk[:rem]
+			}
+			raw = append(raw, chunk...)
+		}
 		return nil
 	})
 	if err != nil {
@@ -1074,6 +1150,9 @@ func previewTextTailViaHelper(ctx context.Context, sess thumbhelper.Session, ent
 		if thumbhelper.IsFatal(err) {
 			return nil, true, err, nil
 		}
+		return nil, true, nil, nil
+	}
+	if len(raw) < preview.TextLimit {
 		return nil, true, nil, nil
 	}
 	bytesRead := int64(len(raw))
@@ -1091,7 +1170,13 @@ func previewTextTailViaHelper(ctx context.Context, sess thumbhelper.Session, ent
 		Text: string(raw), Truncated: true, BytesRead: bytesRead,
 	}}
 	if preview.IsMarkdown(entry.Name) {
+		if err := ctx.Err(); err != nil {
+			return nil, false, nil, err
+		}
 		parsed := richtext.ParseMarkdown(res.text.Text)
+		if err := ctx.Err(); err != nil {
+			return nil, false, nil, err
+		}
 		res.markdown = &parsed
 	}
 	return res, false, nil, nil

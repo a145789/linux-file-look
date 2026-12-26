@@ -1,8 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"io/fs"
 	"net/url"
 	"reflect"
@@ -14,6 +19,7 @@ import (
 
 	"linux-file-look/internal/preview"
 	"linux-file-look/internal/remote"
+	"linux-file-look/internal/thumbhelper"
 )
 
 type viewerOpenCall struct {
@@ -1126,5 +1132,159 @@ func TestViewerTextTailAndVideoAudioPref(t *testing.T) {
 	vol, muted = a.VideoAudioPref()
 	if vol != 0.35 || !muted {
 		t.Fatalf("updated video audio pref = (%v, %v), want (0.35, true)", vol, muted)
+	}
+}
+
+type blockingPreviewSession struct {
+	stubPreviewSession
+	entered chan struct{}
+	release chan struct{}
+	ctxErr  atomic.Value
+}
+
+func (s *blockingPreviewSession) ImagePreview(ctx context.Context, req thumbhelper.ImagePreviewRequest) (thumbhelper.ImagePreviewResult, error) {
+	s.calls++
+	s.got = req
+	select {
+	case <-s.entered:
+	default:
+		close(s.entered)
+	}
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		s.ctxErr.Store(ctx.Err())
+		return thumbhelper.ImagePreviewResult{}, ctx.Err()
+	}
+	return s.res, ctx.Err()
+}
+
+func TestCopyImageAsyncHelperJPEGReuseAndCancel(t *testing.T) {
+	t.Run("reuses JPEG helper response without SFTP open", func(t *testing.T) {
+		f := newViewerFixture(t)
+		a := f.a
+		img := image.NewRGBA(image.Rect(0, 0, 16, 12))
+		for y := 0; y < 12; y++ {
+			for x := 0; x < 16; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: 120, G: 180, B: 220, A: 255})
+			}
+		}
+		var jpgBuf bytes.Buffer
+		if err := jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 90}); err != nil {
+			t.Fatalf("jpeg.Encode: %v", err)
+		}
+		entry := remote.Entry{
+			Path: f.home + "/photo.jpg", Name: "photo.jpg",
+			Size: int64(jpgBuf.Len()), ModTime: time.Unix(1700000000, 0), Type: "file",
+		}
+		sess := &stubPreviewSession{
+			caps: thumbhelper.CapImagePreview,
+			res: thumbhelper.ImagePreviewResult{
+				Status: thumbhelper.StatusOK, Format: thumbhelper.FormatJPEG,
+				Width: 16, Height: 12, OrigWidth: 16, OrigHeight: 12, Data: jpgBuf.Bytes(),
+			},
+		}
+		a.thumbSession = sess
+		a.thumbActive = true
+		a.thumbEpoch = 3
+
+		var gotData []byte
+		var gotErr error
+		done := false
+		a.CopyImageAsync(entry, func(data []byte, err error) {
+			gotData = data
+			gotErr = err
+			done = true
+		})
+		f.env.pumpUntil("CopyImageAsync finished", func() bool { return done })
+		if gotErr != nil {
+			t.Fatalf("CopyImageAsync err = %v", gotErr)
+		}
+		if sess.calls != 1 {
+			t.Fatalf("helper calls = %d, want 1", sess.calls)
+		}
+		if opens := f.fsys.openCallSnapshot(); len(opens) != 0 {
+			t.Fatalf("JPEG helper reuse opened SFTP: %v", opens)
+		}
+		decoded, err := png.Decode(bytes.NewReader(gotData))
+		if err != nil {
+			t.Fatalf("returned bytes are not valid PNG: %v", err)
+		}
+		if b := decoded.Bounds(); b.Dx() != 16 || b.Dy() != 12 {
+			t.Fatalf("PNG bounds = %v, want 16x12", b)
+		}
+	})
+
+	t.Run("cancel suppresses callback and cancels context", func(t *testing.T) {
+		f := newViewerFixture(t)
+		a := f.a
+		entry := remote.Entry{
+			Path: f.home + "/slow.png", Name: "slow.png", Size: 100, ModTime: time.Unix(1, 0), Type: "file",
+		}
+		sess := &blockingPreviewSession{
+			stubPreviewSession: stubPreviewSession{caps: thumbhelper.CapImagePreview},
+			entered:            make(chan struct{}),
+			release:            make(chan struct{}),
+		}
+		a.thumbSession = sess
+		a.thumbActive = true
+		a.thumbEpoch = 5
+
+		called := false
+		cancel := a.CopyImageAsync(entry, func([]byte, error) {
+			called = true
+		})
+		f.env.pumpUntil("helper entered", func() bool {
+			select {
+			case <-sess.entered:
+				return true
+			default:
+				return false
+			}
+		})
+		postedBefore := f.env.sched.postedCount()
+		cancel()
+		f.env.pumpUntil("helper saw context cancel", func() bool {
+			return sess.ctxErr.Load() != nil
+		})
+		f.env.waitDrain("canceled copy callback", postedBefore+1)
+		if called {
+			t.Fatalf("CopyImageAsync done callback fired after cancel")
+		}
+	})
+}
+
+func TestRefreshTextUpdatesModTimeAndMode(t *testing.T) {
+	f := newViewerFixture(t)
+	a := f.a
+	oldMod := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	newMod := time.Date(2026, 12, 5, 12, 30, 0, 0, time.UTC)
+	notePath := f.home + "/refresh.txt"
+	oldData := []byte("old text")
+	newData := []byte("new updated text")
+	f.fsys.setFile(notePath, oldData)
+	e := fileEntry(notePath, oldData, oldMod)
+	e.Mode = 0o644
+	f.fsys.setDir(f.home, e)
+	a.Refresh()
+	f.env.pumpUntil("dir ready", func() bool { return a.NavPhase.Peek() == NavReady && len(a.Entries.Peek()) == 1 })
+
+	v := f.env.activateViewer(notePath)
+	f.env.waitViewer("initial text ready", v, PreviewReady)
+
+	updated := fileEntry(notePath, newData, newMod)
+	updated.Mode = 0o600
+	f.fsys.setFile(notePath, newData)
+	f.fsys.setStat(notePath, updated)
+	f.fsys.setDir(f.home, updated)
+
+	v.RefreshText()
+	f.env.pumpUntil("refreshed text ready", func() bool {
+		cur := v.Preview.Peek()
+		return cur != nil && cur.Phase == PreviewReady && cur.Text == string(newData)
+	})
+	got := v.Entry()
+	if got.Size != int64(len(newData)) || !got.ModTime.Equal(newMod) || got.Mode != 0o600 {
+		t.Fatalf("entry after RefreshText = %+v, want size=%d mod=%v mode=0600", got, len(newData), newMod)
 	}
 }

@@ -209,3 +209,50 @@ func TestOpenShellCancellationClosesLateConnectionSilently(t *testing.T) {
 		t.Fatalf("canceled OpenShell should not show an error notice: %+v", n)
 	}
 }
+
+func TestActiveShellCountAndMarkExited(t *testing.T) {
+	fsys := newFakeFS("/home/tester")
+	fsys.setDir("/home/tester")
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+
+	fsys.setShellOpenHook(func(ctx context.Context, dir string) (remote.ShellConn, error) {
+		return newFakeShellConn(), nil
+	})
+	if got := a.ActiveShellCount(); got != 0 {
+		t.Fatalf("initial ActiveShellCount = %d, want 0", got)
+	}
+	if err := a.OpenShell("/srv/one"); err != nil {
+		t.Fatalf("OpenShell one: %v", err)
+	}
+	if err := a.OpenShell("/srv/two"); err != nil {
+		t.Fatalf("OpenShell two: %v", err)
+	}
+	env.pumpUntil("two shells registered", func() bool { return len(a.Shells()) == 2 })
+	if got := a.ActiveShellCount(); got != 2 {
+		t.Fatalf("ActiveShellCount with two live shells = %d, want 2", got)
+	}
+
+	var nilSess *ShellSession
+	nilSess.MarkExited() // safe no-op
+
+	shells := a.Shells()
+	shells[0].MarkExited()
+	if got := a.ActiveShellCount(); got != 1 {
+		t.Fatalf("ActiveShellCount after MarkExited = %d, want 1", got)
+	}
+	// The exited session remains listed until its window closes.
+	if got := len(a.Shells()); got != 2 {
+		t.Fatalf("Shells() after MarkExited = %d, want 2", got)
+	}
+
+	shells[1].Close()
+	if got := a.ActiveShellCount(); got != 0 {
+		t.Fatalf("ActiveShellCount after closing remaining live shell = %d, want 0", got)
+	}
+	shells[0].Close()
+	if got := len(a.Shells()); got != 0 {
+		t.Fatalf("Shells() after closing both = %d, want 0", got)
+	}
+}

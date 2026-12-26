@@ -2076,3 +2076,49 @@ func TestSaveConnectionAndOneClickConnectSwitch(t *testing.T) {
 		t.Fatalf("SwitchConnectionForWindow(no pw) = (%v, %v), phase=%v", need, err, a.Phase.Peek())
 	}
 }
+
+func TestSaveConnectionDeletesPasswordOnTargetChangeAndOfflineWarning(t *testing.T) {
+	env := newTestEnv(t, nil)
+	a := env.app
+
+	p, warn, err := a.SaveConnection(ConnectionInput{
+		ID: "save-target", Name: "Orig", Host: "old.example", Port: 22, Username: "alice",
+		AuthMethod: config.AuthPassword, Password: "old-secret", RememberSecret: true,
+	})
+	if err != nil || warn != "" {
+		t.Fatalf("initial SaveConnection = (warn %q, err %v)", warn, err)
+	}
+	pwKey, _ := config.SecretKeys(p.ID)
+	if got, ok := env.secrets.value(pwKey); !ok || got != "old-secret" {
+		t.Fatalf("initial saved password = (%q, %v), want old-secret", got, ok)
+	}
+
+	// Changing host without supplying a new password must delete the old host's secret.
+	_, warn, err = a.SaveConnection(ConnectionInput{
+		ID: p.ID, Name: "Moved", Host: "new.example", Port: 22, Username: "alice",
+		AuthMethod: config.AuthPassword, Password: "", RememberSecret: true,
+	})
+	if err != nil || warn != "" {
+		t.Fatalf("target-change SaveConnection = (warn %q, err %v)", warn, err)
+	}
+	if _, ok := env.secrets.value(pwKey); ok {
+		t.Fatal("old target password survived offline host change without a new password")
+	}
+
+	// Offline save secret failure must not claim "本次仍可使用".
+	env.secrets.failSet(pwKey, errors.New("vault unavailable"))
+	_, warn, err = a.SaveConnection(ConnectionInput{
+		ID: p.ID, Name: "Moved", Host: "new.example", Port: 22, Username: "alice",
+		AuthMethod: config.AuthPassword, Password: "new-secret", RememberSecret: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection with failing Set returned err: %v", err)
+	}
+	const wantWarn = "连接资料已保存，但凭据未能写入系统凭据管理器"
+	if warn != wantWarn {
+		t.Fatalf("offline SaveConnection warning = %q, want %q", warn, wantWarn)
+	}
+	if n := a.Notice.Peek(); n == nil || n.Kind != NoticeWarning || n.Title != wantWarn {
+		t.Fatalf("offline SaveConnection Notice = %#v, want warning %q", n, wantWarn)
+	}
+}

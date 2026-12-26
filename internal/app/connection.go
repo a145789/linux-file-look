@@ -104,7 +104,7 @@ func (a *App) SubmitConnectionForWindow(windowID string, in ConnectionInput) (wa
 
 	// Credentials are managed after the profile is safely on disk. Failures
 	// here do not block using the credentials for this connection.
-	warning = a.syncSubmittedSecrets(profile, in, pwKey, ppKey, password, passphrase, canReusePassphrase)
+	warning = a.syncSubmittedSecrets(profile, in, pwKey, ppKey, password, passphrase, canReusePassword, canReusePassphrase, false)
 
 	creds := sessionCreds{}
 	if profile.AuthMethod == config.AuthPassword {
@@ -182,7 +182,7 @@ func (a *App) SaveConnection(in ConnectionInput) (profile config.Connection, war
 			passphrase = value
 		}
 	}
-	warning = a.syncSubmittedSecrets(profile, in, pwKey, ppKey, password, passphrase, canReusePassphrase)
+	warning = a.syncSubmittedSecrets(profile, in, pwKey, ppKey, password, passphrase, canReusePassword, canReusePassphrase, true)
 	if warning != "" {
 		a.Notify(NoticeWarning, warning, "")
 	}
@@ -315,7 +315,7 @@ func (a *App) resolveSubmittedSecrets(profile config.Connection, in ConnectionIn
 	return password, passphrase, nil
 }
 
-func (a *App) syncSubmittedSecrets(profile config.Connection, in ConnectionInput, pwKey, ppKey, password, passphrase string, canReusePassphrase bool) string {
+func (a *App) syncSubmittedSecrets(profile config.Connection, in ConnectionInput, pwKey, ppKey, password, passphrase string, canReusePassword, canReusePassphrase, offline bool) string {
 	var warning string
 	if !in.RememberSecret {
 		if delErr := a.secrets.Delete(pwKey); delErr != nil {
@@ -326,11 +326,19 @@ func (a *App) syncSubmittedSecrets(profile config.Connection, in ConnectionInput
 		}
 		return ""
 	}
+	saveWarning := "凭据未保存，本次仍可使用"
+	if offline {
+		saveWarning = "连接资料已保存，但凭据未能写入系统凭据管理器"
+	}
 	if profile.AuthMethod == config.AuthPassword {
 		if in.Password != "" {
 			if setErr := a.secrets.Set(pwKey, password); setErr != nil {
-				warning = "凭据未保存，本次仍可使用"
+				warning = saveWarning
 				a.logf("secret save failed: kind=password conn=%s", profile.ID)
+			}
+		} else if !canReusePassword {
+			if delErr := a.secrets.Delete(pwKey); delErr != nil {
+				a.logf("secret cleanup failed: kind=password conn=%s", profile.ID)
 			}
 		}
 		if delErr := a.secrets.Delete(ppKey); delErr != nil {
@@ -341,7 +349,7 @@ func (a *App) syncSubmittedSecrets(profile config.Connection, in ConnectionInput
 	reusedPassphrase := canReusePassphrase && in.KeyPassphrase == ""
 	if in.KeyPassphrase != "" {
 		if setErr := a.secrets.Set(ppKey, passphrase); setErr != nil {
-			warning = "凭据未保存，本次仍可使用"
+			warning = saveWarning
 			a.logf("secret save failed: kind=key_passphrase conn=%s", profile.ID)
 		}
 	} else if !reusedPassphrase {

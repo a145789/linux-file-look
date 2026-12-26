@@ -31,6 +31,16 @@ func viewerRootFor(a *app.App, v *app.Viewer, onClosed func()) func() {
 				ctrl.ExitFullscreen()
 			}
 		})
+		mgo.Shortcut(0, mgo.KeyLeft, func() {
+			if canStepImage(v) {
+				v.StepImage(-1)
+			}
+		})
+		mgo.Shortcut(0, mgo.KeyRight, func() {
+			if canStepImage(v) {
+				v.StepImage(1)
+			}
+		})
 		mgo.Shortcut(mgo.Ctrl, mgo.KeyW, func() {
 			if native != nil && !native.IsDestroyed() {
 				native.Close()
@@ -50,6 +60,14 @@ func viewerRootFor(a *app.App, v *app.Viewer, onClosed func()) func() {
 		}
 		previewPane(a, v, ctrl)
 	}
+}
+
+func canStepImage(v *app.Viewer) bool {
+	if v == nil || v.ImageNav == nil || v.ImageNav.Peek().Total <= 1 {
+		return false
+	}
+	p := v.Preview.Peek()
+	return p != nil && p.Kind == app.PreviewImage
 }
 
 // previewPane is the viewer window: a compact file identity header above a

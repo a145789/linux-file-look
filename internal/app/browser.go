@@ -64,8 +64,9 @@ type BrowserTab struct {
 	CanForward  *ui.Signal[bool]
 	SortOrder   *ui.Signal[ui.SortOrder]
 	ViewMode    *ui.Signal[BrowserViewMode]
-	FilterQuery *ui.Signal[string]
-	FilterOpen  *ui.Signal[bool]
+	FilterQuery    *ui.Signal[string]
+	FilterOpen     *ui.Signal[bool]
+	FilterFocusSeq *ui.Signal[uint64]
 
 	// allEntries is the full read-only listing. Entries may share its backing
 	// array when FilterHidden keeps every entry, so neither slice may be
@@ -73,10 +74,9 @@ type BrowserTab struct {
 	allEntries     []remote.Entry
 	back           []string
 	forward        []string
-	lastSelection   []string
-	lastPath        string
-	selectAfterLoad string
-	navReq          uint64
+	lastSelection  []string
+	lastPath       string
+	navReq         uint64
 	navCancel      context.CancelFunc
 	activateSeq    uint64
 	activateCancel context.CancelFunc
@@ -85,19 +85,20 @@ type BrowserTab struct {
 
 func newBrowserTab(a *App) *BrowserTab {
 	return &BrowserTab{
-		app:         a,
-		ID:          a.makeID("tab"),
-		CurrentPath: ui.NewSignal(""),
-		Entries:     ui.NewSignalFunc([]remote.Entry{}, slices.Equal),
-		NavPhase:    ui.NewSignal(NavIdle),
-		NavError:    ui.NewSignal(""),
-		Selected:    ui.NewSet[string](),
-		CanBack:     ui.NewSignal(false),
-		CanForward:  ui.NewSignal(false),
-		SortOrder:   ui.NewSignal(DefaultSortOrder()),
-		ViewMode:    ui.NewSignal(DefaultViewMode()),
-		FilterQuery: ui.NewSignal(""),
-		FilterOpen:  ui.NewSignal(false),
+		app:            a,
+		ID:             a.makeID("tab"),
+		CurrentPath:    ui.NewSignal(""),
+		Entries:        ui.NewSignalFunc([]remote.Entry{}, slices.Equal),
+		NavPhase:       ui.NewSignal(NavIdle),
+		NavError:       ui.NewSignal(""),
+		Selected:       ui.NewSet[string](),
+		CanBack:        ui.NewSignal(false),
+		CanForward:     ui.NewSignal(false),
+		SortOrder:      ui.NewSignal(DefaultSortOrder()),
+		ViewMode:       ui.NewSignal(DefaultViewMode()),
+		FilterQuery:    ui.NewSignal(""),
+		FilterOpen:     ui.NewSignal(false),
+		FilterFocusSeq: ui.NewSignal(uint64(0)),
 	}
 }
 
@@ -304,7 +305,8 @@ func cloneBrowserTab(a *App, source *BrowserTab, dest *BrowserWindow) (*BrowserT
 	}
 
 	clone.allEntries = source.allEntries
-	clone.Entries.Set(source.Entries.Peek())
+	visible := FilterHidden(source.allEntries, a.ShowHidden.Peek())
+	clone.Entries.Set(visible)
 	clone.NavPhase.Set(source.NavPhase.Peek())
 	clone.NavError.Set(source.NavError.Peek())
 	clone.Selected.Replace(source.Selected.PeekKeys()...)
@@ -435,6 +437,7 @@ func (w *BrowserWindow) closeTabsExcept(keep *BrowserTab, match func(i, keepIdx 
 			if t == w.app.legacyTab {
 				closedLegacy = true
 			}
+			w.recordClosedTab(t)
 			t.close()
 			closedAny = true
 			continue
@@ -553,6 +556,18 @@ func (t *BrowserTab) close() {
 		if large {
 			t.app.scheduleMemoryTrim()
 		}
+	}
+}
+
+// FocusFilter opens the current-directory filter bar and requests keyboard
+// focus on its input, including when the bar is already open.
+func (t *BrowserTab) FocusFilter() {
+	if t == nil || t.closed || t.FilterOpen == nil {
+		return
+	}
+	t.FilterOpen.Set(true)
+	if t.FilterFocusSeq != nil {
+		t.FilterFocusSeq.Set(t.FilterFocusSeq.Peek() + 1)
 	}
 }
 

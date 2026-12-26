@@ -388,10 +388,27 @@ func (m *windowManager) closeTab(win *app.BrowserWindow, i int) {
 	if m == nil || win == nil {
 		return
 	}
-	win.CloseTab(i)
-	if len(win.Tabs.Peek()) == 0 {
-		m.closeBrowserWindow(win)
+	tabs := win.Tabs.Peek()
+	if i < 0 || i >= len(tabs) {
+		return
 	}
+	if len(tabs) <= 1 {
+		m.mu.Lock()
+		native := m.browsers[win.ID]
+		m.mu.Unlock()
+		if native != nil && !native.IsDestroyed() {
+			// Ask the native window to close without removing its last tab
+			// first: if OnClose prevents closing and the user cancels, the tab
+			// and status bar stay intact. On confirmation, root cleanup calls
+			// browserClosed.
+			native.Close()
+			return
+		}
+		win.CloseTab(i)
+		m.browserClosed(win)
+		return
+	}
+	win.CloseTab(i)
 }
 
 // closeBrowserWindow closes one browser window and its tabs.

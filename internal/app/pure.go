@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"io/fs"
+	"math"
 	"path"
 	"slices"
 	"strconv"
@@ -154,21 +155,26 @@ func FormatSize(size int64, isDir bool) string {
 }
 
 // FormatSpeed renders a transfer rate such as "8.4 MB/s". Returns "" for
-// non-positive values.
+// non-positive, invalid, or sub-1 B/s values.
 func FormatSpeed(bytesPerSec float64) string {
-	if bytesPerSec <= 0 {
+	if math.IsNaN(bytesPerSec) || math.IsInf(bytesPerSec, 0) || bytesPerSec < 1 || bytesPerSec >= 0x1p63 {
 		return ""
 	}
 	return FormatSize(int64(bytesPerSec), false) + "/s"
 }
 
 // FormatETA renders an estimated remaining time such as "约 12s" or "约 2m 15s".
-// Returns "" when remaining bytes or speed are unknown/non-positive.
+// Returns "" when remaining bytes or speed are unknown/non-positive/invalid or
+// when the estimate would reach 100 hours or more.
 func FormatETA(remaining int64, bytesPerSec float64) string {
-	if remaining <= 0 || bytesPerSec <= 0 {
+	if remaining <= 0 || math.IsNaN(bytesPerSec) || math.IsInf(bytesPerSec, 0) || bytesPerSec <= 0 {
 		return ""
 	}
-	secs := int64(float64(remaining)/bytesPerSec + 0.5)
+	secFloat := float64(remaining)/bytesPerSec + 0.5
+	if math.IsNaN(secFloat) || math.IsInf(secFloat, 0) || secFloat >= 100*3600 {
+		return ""
+	}
+	secs := int64(secFloat)
 	if secs < 1 {
 		secs = 1
 	}

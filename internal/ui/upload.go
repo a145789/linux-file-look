@@ -112,7 +112,9 @@ func (u *uploadUI) dialog(panel mgo.Element) {
 								}
 							}
 							remoteDesc := "目录"
-							if !c.RemoteIsDir {
+							if c.RemoteIsSymlink {
+								remoteDesc = "符号链接"
+							} else if !c.RemoteIsDir {
 								remoteDesc = app.FormatSize(c.RemoteSize, false)
 								if !c.RemoteModTime.IsZero() {
 									remoteDesc += " " + app.FormatModified(c.RemoteModTime)

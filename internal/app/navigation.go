@@ -136,7 +136,7 @@ func (t *BrowserTab) navigateTo(target string, fromAddress bool) {
 	t.forward = nil
 	t.CurrentPath.Set(cleaned)
 	t.updateHistorySignals()
-	t.startLoadWithOptions(a.gen, cleaned, false, fromAddress)
+	t.startLoadWithOptions(a.gen, cleaned, false, fromAddress, "")
 }
 
 // OpenAddress validates and submits text from the editable address bar.
@@ -263,10 +263,10 @@ func friendlyPathError(err error) string {
 }
 
 func (t *BrowserTab) startLoad(gen uint64, target string, refresh bool) {
-	t.startLoadWithOptions(gen, target, refresh, false)
+	t.startLoadWithOptions(gen, target, refresh, false, "")
 }
 
-func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fromAddress bool) {
+func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fromAddress bool, selectAfterLoad string) {
 	a := t.app
 	if a.closed || t.closed || gen != a.gen || a.Phase.Peek() != PhaseConnected {
 		return
@@ -334,10 +334,12 @@ func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fr
 			}
 			t.navCancel = nil
 			if redirectParent != "" {
-				t.selectAfterLoad = target
+				if len(t.back) > 0 && t.back[len(t.back)-1] == redirectParent {
+					t.back = t.back[:len(t.back)-1]
+				}
 				t.CurrentPath.Set(redirectParent)
 				t.updateHistorySignals()
-				t.startLoadWithOptions(gen, redirectParent, false, false)
+				t.startLoadWithOptions(gen, redirectParent, false, false, target)
 				return
 			}
 			if err != nil {
@@ -348,7 +350,6 @@ func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fr
 					a.handleTransportError(gen, err)
 					return
 				}
-				t.selectAfterLoad = ""
 				t.allEntries = nil
 				t.Entries.Set([]remote.Entry{})
 				t.Selected.Clear()
@@ -368,12 +369,10 @@ func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fr
 			t.NavPhase.Set(NavReady)
 			t.NavError.Set("")
 
-			if t.selectAfterLoad != "" {
-				want := t.selectAfterLoad
-				t.selectAfterLoad = ""
-				if _, ok := findEntry(visible, want); ok {
-					t.Selected.Replace(want)
-					t.setLastSelection([]string{want})
+			if selectAfterLoad != "" {
+				if _, ok := findEntry(visible, selectAfterLoad); ok {
+					t.Selected.Replace(selectAfterLoad)
+					t.setLastSelection([]string{selectAfterLoad})
 				} else {
 					t.Selected.Clear()
 					t.setLastSelection(nil)

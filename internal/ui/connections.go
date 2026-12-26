@@ -279,6 +279,10 @@ func (c *connectionUI) close() {
 	}
 	c.hostReq.Set(nil)
 	c.hostOpen.Set(false)
+	c.busyAction = nil
+	c.busyOpen.Set(false)
+	c.switchOpen.Set(false)
+	c.switchTarget.Set(nil)
 	c.clearTransientDraft()
 	if c.Open.Peek() {
 		c.Open.Set(false)
@@ -311,6 +315,11 @@ func (c *connectionUI) Dialogs() {
 			c.a.AnswerHostKey(false)
 		}
 		c.hostReq.Set(nil)
+	})
+	mgo.Watch(c.busyOpen.Get, func(open, prev bool) {
+		if !open && prev {
+			c.busyAction = nil
+		}
 	})
 	mgo.Dialog(c.Open, c.connectionDialog)
 	mgo.Dialog(c.hostOpen, c.hostKeyDialog)
@@ -362,6 +371,28 @@ func (c *connectionUI) switchHostDialog(panel mgo.Element) {
 				mgo.Text("将断开当前连接，并关闭已打开的预览与远程 Shell 窗口。").Style(
 					s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45),
 				)
+				mgo.DynamicOn(func() string {
+					if c.a == nil {
+						return ""
+					}
+					_ = c.a.Upload.Get()
+					_ = c.a.Download.Get()
+					_ = c.a.DragCopy.Get()
+					return c.a.ActiveBusySummary()
+				}, func(summary string) {
+					if summary == "" {
+						return
+					}
+					mgo.Row().Style(
+						s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Align(s.Start),
+						s.Background(colBannerWarnBg), s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(6),
+					).Children(func() {
+						mgo.Icon(icoAlertTriangle).Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
+						mgo.Text("当前仍有："+summary+"，切换将中断上述任务或关闭终端窗口。").Style(
+							s.FontSize(12.5), s.TextColor(s.Palette.Warning), s.LineHeight(1.4), s.Grow(1), s.MinWidth(0),
+						)
+					})
+				})
 			})
 			mgo.Row().Style(
 				s.Width(s.Fill), s.Padding(12, 20, 16, 20), s.Gap(8), s.Justify(s.End),
@@ -518,7 +549,7 @@ func (c *connectionUI) saveOnly() {
 		StartPath:      c.startPath.Peek(),
 		RememberSecret: c.remember.Peek(),
 	}
-	saved, _, err := c.a.SaveConnection(input)
+	saved, warning, err := c.a.SaveConnection(input)
 	if err != nil {
 		c.formError.Set(err.Error())
 		return
@@ -531,7 +562,9 @@ func (c *connectionUI) saveOnly() {
 	c.savedPassphrase.Set(creds.Passphrase)
 	c.savedKeyPath.Set(saved.KeyPath)
 	c.formError.Set("")
-	c.a.Notify(app.NoticeSuccess, "已保存连接资料", "")
+	if warning == "" {
+		c.a.Notify(app.NoticeSuccess, "已保存连接资料", "")
+	}
 }
 
 // requestDelete shows the inline confirmation; nothing is removed yet.

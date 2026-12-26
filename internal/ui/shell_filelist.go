@@ -83,7 +83,7 @@ func shellListPane(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, conn
 			mgo.Show(func() bool {
 				return tab.FilterOpen.Get() && a.Phase.Get() == app.PhaseConnected
 			}, func() {
-				shellFilterBar(tab)
+				shellFilterBar(a, tab)
 			})
 		}
 		if settingsUI != nil {
@@ -114,7 +114,7 @@ func shellListPane(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, conn
 				st.nav = tab.NavPhase.Get()
 				if st.nav == app.NavReady {
 					st.empty = len(tab.Entries.Get()) == 0
-					if tab.FilterQuery != nil {
+					if st.empty && tab.FilterQuery != nil {
 						st.filtered = strings.TrimSpace(tab.FilterQuery.Get()) != ""
 					}
 				}
@@ -251,18 +251,19 @@ func shellHelperDiscoveryBanner(a *app.App, settingsUI *settingsUI) {
 	})
 }
 
-func shellFilterBar(tab *app.BrowserTab) {
+func shellFilterBar(a *app.App, tab *app.BrowserTab) {
 	draft := mgo.NewSignal(tab.FilterQuery.Peek())
 	mgo.Watch(draft.Get, func(q, prev string) {
 		if q != prev {
 			tab.SetFilterQuery(q)
 		}
 	})
+	var inputEl mgo.Element
 	mgo.Row().Style(
 		s.Width(s.Fill), s.NoShrink(true), s.Padding(6, 10), s.Gap(8), s.Align(s.Center),
 		s.Background(colNavPane), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
 	).Children(func() {
-		input := mgo.TextInput(draft).Label("筛选当前目录").
+		mgo.TextInput(draft).Label("筛选当前目录").
 			Placeholder("筛选当前目录中的文件或文件夹（Esc 关闭）…").
 			AutoFocus().
 			OnKey(func(ev mgo.KeyEvent) bool {
@@ -276,10 +277,20 @@ func shellFilterBar(tab *app.BrowserTab) {
 				s.Grow(1), s.MinWidth(0), s.Height(28), s.MinHeight(28),
 				s.Padding(0, 8), s.Background(colInputBg),
 				s.BorderWidth(1), s.BorderColor(colDivider), s.Radius(6),
-			)
-		_ = input
+			).
+			Ref(&inputEl)
+		if tab.FilterFocusSeq != nil {
+			mgo.Watch(tab.FilterFocusSeq.Get, func(seq, prev uint64) {
+				if seq != prev {
+					inputEl.Focus()
+				}
+			})
+		}
 		mgo.Text(func() string {
 			shown := len(tab.Entries.Get())
+			if a != nil && a.ShowHidden != nil {
+				_ = a.ShowHidden.Get()
+			}
 			total := tab.AllEntriesCount()
 			return fmt.Sprintf("%d / %d", shown, total)
 		}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
@@ -377,6 +388,10 @@ func fileDragHandle(dragCtl *fileDragController, tab *app.BrowserTab, entry remo
 // handle whose start distance (< DragSelect slop) guarantees drag-out never
 // wipes a multi-selection or selects neighboring rows.
 func handleFileViewKey(a *app.App, tab *app.BrowserTab, ev mgo.KeyEvent) bool {
+	if ev.Mods == 0 && ev.Key == mgo.KeyEscape && tab.FilterOpen != nil && tab.FilterOpen.Peek() {
+		tab.ClearFilter()
+		return true
+	}
 	if ev.Mods == mgo.Ctrl && ev.Key == mgo.KeyC {
 		copySelectedFiles(a, tab, nil)
 		return true

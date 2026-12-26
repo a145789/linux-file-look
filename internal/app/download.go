@@ -218,15 +218,17 @@ func (a *App) StartDownloadEntryForGen(gen uint64, entry remote.Entry, dest stri
 // speedTracker computes a smoothed transfer rate (bytes/sec) from cumulative
 // byte counts without allocating.
 type speedTracker struct {
-	startTime time.Time
-	lastTime  time.Time
-	lastBytes int64
-	rate      float64
+	startTime  time.Time
+	startBytes int64
+	lastTime   time.Time
+	lastBytes  int64
+	rate       float64
 }
 
 func (st *speedTracker) sample(now time.Time, totalBytes int64) float64 {
 	if st.startTime.IsZero() {
 		st.startTime = now
+		st.startBytes = totalBytes
 		st.lastTime = now
 		st.lastBytes = totalBytes
 		return 0
@@ -245,8 +247,9 @@ func (st *speedTracker) sample(now time.Time, totalBytes int64) float64 {
 		st.lastBytes = totalBytes
 	} else if st.rate <= 0 {
 		elapsed := now.Sub(st.startTime).Seconds()
-		if elapsed > 0.05 && totalBytes > 0 {
-			st.rate = float64(totalBytes) / elapsed
+		delta := totalBytes - st.startBytes
+		if elapsed > 0.05 && delta > 0 {
+			st.rate = float64(delta) / elapsed
 		}
 	}
 	return st.rate

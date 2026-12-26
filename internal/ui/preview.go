@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -76,6 +77,46 @@ func previewStateView(icon *mgo.SVG, iconFg, iconBg s.Color, title, description 
 	})
 }
 
+// previewImageNavControls renders the previous / index / next controls for
+// sibling images inside an image viewer toolbar.
+func previewImageNavControls(v *app.Viewer) {
+	mgo.Button("").Label("上一张").Tooltip("上一张图片（←）").
+		Disabled(func() bool { return !v.ImageNav.Get().HasPrev }).
+		OnClick(func() { v.StepImage(-1) }).
+		Style(styleGhostIconButton, s.Width(28), s.Height(28)).Children(func() {
+		mgo.Icon(icoBack).Style(s.FontSize(14), s.NoShrink(true))
+	})
+	mgo.Text(func() string {
+		nav := v.ImageNav.Get()
+		return fmt.Sprintf("%d / %d", nav.Index+1, nav.Total)
+	}).Style(
+		s.FontSize(12), s.TextColor(s.Palette.TextMuted),
+		s.NoWrap(true), s.Padding(0, 2),
+	)
+	mgo.Button("").Label("下一张").Tooltip("下一张图片（→）").
+		Disabled(func() bool { return !v.ImageNav.Get().HasNext }).
+		OnClick(func() { v.StepImage(1) }).
+		Style(styleGhostIconButton, s.Width(28), s.Height(28)).Children(func() {
+		mgo.Icon(icoForward).Style(s.FontSize(14), s.NoShrink(true))
+	})
+}
+
+// previewImageNavBar renders the sibling image navigation bar above loading or
+// error views so users can still step past slow or broken images.
+func previewImageNavBar(v *app.Viewer) {
+	if v == nil || v.ImageNav == nil {
+		return
+	}
+	mgo.Show(func() bool { return v.ImageNav.Get().Total > 1 }, func() {
+		mgo.Row().Style(
+			s.Width(s.Fill), s.NoShrink(true), s.Padding(6, 12), s.Gap(6), s.Align(s.Center),
+			s.Background(colPreviewBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+		).Children(func() {
+			previewImageNavControls(v)
+		})
+	})
+}
+
 // previewContent builds the branch for one preview model. It runs inside a
 // DynamicOn, so it may use plain Go control flow, and must read p or Peek
 // signals only: the model pointer is the key that remakes it.
@@ -92,19 +133,36 @@ func previewContent(a *app.App, v *app.Viewer, c *previewController, p *app.Prev
 		}
 		previewMessageView(msg)
 	case app.PreviewLoading:
-		mgo.Column().Style(previewCenterStyle(), s.Gap(12)).Children(func() {
-			mgo.Box().Style(
-				s.Width(56), s.Height(56), s.Radius(16), s.Background(colAccentSoft),
-				s.Align(s.Center), s.Justify(s.Center),
-			).Children(func() {
-				mgo.Spinner().Label("正在加载")
+		renderLoading := func() {
+			mgo.Column().Style(previewCenterStyle(), s.Gap(12)).Children(func() {
+				mgo.Box().Style(
+					s.Width(56), s.Height(56), s.Radius(16), s.Background(colAccentSoft),
+					s.Align(s.Center), s.Justify(s.Center),
+				).Children(func() {
+					mgo.Spinner().Label("正在加载")
+				})
+				mgo.Text("正在加载…").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 			})
-			mgo.Text("正在加载…").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-		})
+		}
+		if p.Kind == app.PreviewImage {
+			mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(colPreviewBg)).Children(func() {
+				previewImageNavBar(v)
+				renderLoading()
+			})
+		} else {
+			renderLoading()
+		}
 	case app.PreviewUnsupported:
 		previewUnsupportedView(a, v, p)
 	case app.PreviewError:
-		previewErrorView(a, v, p)
+		if p.Kind == app.PreviewImage {
+			mgo.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(colPreviewBg)).Children(func() {
+				previewImageNavBar(v)
+				previewErrorView(a, v, p)
+			})
+		} else {
+			previewErrorView(a, v, p)
+		}
 	case app.PreviewReady:
 		switch p.Kind {
 		case app.PreviewText:

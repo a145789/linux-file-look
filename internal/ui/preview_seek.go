@@ -69,13 +69,26 @@ func (g *seekGuard) expire(gen uint64) {
 	}
 }
 
+// inSeekWindow reports whether now is still within previewSeekProtect of the
+// last user seek.
+func (g *seekGuard) inSeekWindow(now time.Time) bool {
+	return !g.lastSeek.IsZero() && now.Sub(g.lastSeek) < previewSeekProtect
+}
+
+// mirror marks the next slider change to v as a programmatic mirror so the
+// slider Watch does not issue a duplicate player seek.
+func (g *seekGuard) mirror(v float64) {
+	g.syncing = true
+	g.mirrored = v
+}
+
 // position decides whether a player position should move the slider. It
 // returns the value to set and true when it should.
 func (g *seekGuard) position(now time.Time, pos, slider float64) (float64, bool) {
 	if g.holding || g.protected {
 		return 0, false
 	}
-	if !g.lastSeek.IsZero() && now.Sub(g.lastSeek) < previewSeekProtect {
+	if g.inSeekWindow(now) {
 		return 0, false
 	}
 	if pos < 0 || math.IsNaN(pos) {
@@ -84,8 +97,7 @@ func (g *seekGuard) position(now time.Time, pos, slider float64) (float64, bool)
 	if math.Abs(pos-slider) <= previewSeekSlack {
 		return 0, false
 	}
-	g.syncing = true
-	g.mirrored = pos
+	g.mirror(pos)
 	return pos, true
 }
 

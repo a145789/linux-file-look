@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -151,15 +152,14 @@ type Banner struct {
 // DragCopyState describes the active or recently completed Ctrl+C /
 // "复制文件" local staging operation shown in the status bar.
 type DragCopyState struct {
-	Count       int
-	DoneCount   int
-	Name        string
-	Written     int64
-	Total       int64
-	BytesPerSec float64
-	Ready       bool
-	Canceling   bool
-	Files       []DragOutFile
+	Count     int
+	DoneCount int
+	Name      string
+	Written   int64
+	Total     int64
+	Ready     bool
+	Canceling bool
+	Files     []DragOutFile
 }
 
 // DownloadState is the active download shown in the status bar.
@@ -708,7 +708,9 @@ func (a *App) VideoAudioPref() (volume float64, muted bool) {
 	}
 	if a.cfg.VideoVolume != nil {
 		v := *a.cfg.VideoVolume
-		if v < 0 {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			v = 0.8
+		} else if v < 0 {
 			v = 0
 		} else if v > 1 {
 			v = 1
@@ -720,7 +722,7 @@ func (a *App) VideoAudioPref() (volume float64, muted bool) {
 
 // SetVideoAudioPref persists the user's video preview volume and muted state.
 func (a *App) SetVideoAudioPref(volume float64, muted bool) {
-	if a == nil || a.closed {
+	if a == nil || a.closed || math.IsNaN(volume) || math.IsInf(volume, 0) {
 		return
 	}
 	if volume < 0 {
@@ -781,7 +783,12 @@ func (a *App) ActiveBusySummary() string {
 	if a.Download != nil && a.Download.Peek() != nil {
 		parts = append(parts, "正在进行的下载任务")
 	}
-	if n := len(a.shells); n > 0 {
+	if a.DragCopy != nil {
+		if dc := a.DragCopy.Peek(); dc != nil && !dc.Ready {
+			parts = append(parts, "正在准备复制的文件")
+		}
+	}
+	if n := a.ActiveShellCount(); n > 0 {
 		parts = append(parts, fmt.Sprintf("%d 个远程 Shell 窗口", n))
 	}
 	if len(parts) == 0 {
@@ -849,6 +856,9 @@ func (a *App) Shutdown() {
 	a.shutdownOnce.Do(func() {
 		a.closed = true
 		a.gen++
+		// Advance previewEpoch before stopUpdater cancels rootCtx so queued
+		// preview tasks cannot slip past acquirePreviewSlot ahead of teardown.
+		a.invalidatePreviewWork()
 		a.stopMemoryTrim()
 		a.stopUpdater()
 		a.teardownSession(true)

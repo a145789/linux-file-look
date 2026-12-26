@@ -20,6 +20,7 @@ type ShellSession struct {
 	Conn      remote.ShellConn
 	order     int
 	closed    bool
+	exited    bool
 }
 
 // SetShellHooks installs the UI layer's callbacks for opening and closing
@@ -129,6 +130,28 @@ func (a *App) closeAllShells() {
 			s.Close()
 		}
 	}
+}
+
+// ActiveShellCount returns the number of shell sessions that are still open
+// and have not reported a remote exit.
+func (a *App) ActiveShellCount() int {
+	n := 0
+	for _, s := range a.shells {
+		if s != nil && !s.closed && !s.exited {
+			n++
+		}
+	}
+	return n
+}
+
+// MarkExited records that the remote shell process has exited while keeping
+// the terminal window open (for example, so non-zero exit output can be copied).
+// It runs on the UI thread.
+func (s *ShellSession) MarkExited() {
+	if s == nil {
+		return
+	}
+	s.exited = true
 }
 
 // Close ends this shell session and removes it from the app. It is idempotent

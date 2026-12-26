@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strings"
@@ -653,11 +654,31 @@ func TestFilterEntriesAndFormatPermissions(t *testing.T) {
 }
 
 func TestFormatSpeedAndETA(t *testing.T) {
-	if got := FormatSpeed(0); got != "" {
-		t.Fatalf("FormatSpeed(0) = %q", got)
+	for _, bps := range []float64{0, -1, 0.5, math.NaN(), math.Inf(1), math.Inf(-1), 0x1p63} {
+		if got := FormatSpeed(bps); got != "" {
+			t.Fatalf("FormatSpeed(%v) = %q, want empty", bps, got)
+		}
 	}
 	if got := FormatSpeed(2 << 20); got != "2.00 MB/s" {
 		t.Fatalf("FormatSpeed(2MiB) = %q, want 2.00 MB/s", got)
+	}
+	for _, tc := range []struct {
+		rem int64
+		bps float64
+	}{
+		{0, 1024},
+		{-5, 1024},
+		{1024, 0},
+		{1024, -10},
+		{1024, math.NaN()},
+		{1024, math.Inf(1)},
+		{1024, math.Inf(-1)},
+		{1 << 40, 1}, // overflows 100h cap
+		{100 * 3600, 1},
+	} {
+		if got := FormatETA(tc.rem, tc.bps); got != "" {
+			t.Fatalf("FormatETA(%d, %v) = %q, want empty", tc.rem, tc.bps, got)
+		}
 	}
 	if got := FormatETA(10<<20, 2<<20); got != "约 5s" {
 		t.Fatalf("FormatETA(10MiB, 2MiB/s) = %q, want 约 5s", got)
