@@ -183,9 +183,10 @@ func TestDownloadHelperFailureCleansPartAndKeepsMainSession(t *testing.T) {
 	if env.app.Phase.Peek() != PhaseConnected {
 		t.Fatalf("helper failure disconnected main session: %v", env.app.Phase.Peek())
 	}
-	if env.app.thumbActive || !sess.isClosed() {
-		t.Fatalf("fatal helper failure did not retire only helper: active=%v closed=%v", env.app.thumbActive, sess.isClosed())
+	if env.app.thumbActive {
+		t.Fatalf("fatal helper failure did not retire helper: active=%v", env.app.thumbActive)
 	}
+	env.pumpUntil("fatal helper session closed", sess.isClosed)
 	if opens := fsys.openCallSnapshot(); len(opens) != 0 {
 		t.Fatalf("aborted helper download unexpectedly opened SFTP: %v", opens)
 	}
