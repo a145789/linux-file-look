@@ -13,9 +13,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	mygo "github.com/egoist/mygo"
 	mgo "github.com/egoist/mygo/ui"
 
 	"linux-file-look/internal/app"
@@ -1721,11 +1723,19 @@ func TestShellStatusBarDownload(t *testing.T) {
 		t.Errorf("progress bar should unmount when idle")
 	}
 
-	// Counts: select two rows and check the middle status text.
+	// Counts: select mixed rows (1 ordinary file + 1 symlink) -> 下载 enabled.
 	h.a.Selected.Replace("/home/u/app.log", "/home/u/link")
 	tt.Frame()
 	if !tt.HasText("3 项 · 已选 2 项") {
 		t.Errorf("selection count missing; texts: %q", tt.Texts())
+	}
+	shellTestWantDisabled(t, tt, "下载", false)
+
+	// Only non-ordinary items (folder + symlink) -> 下载 disabled.
+	h.a.Selected.Replace("/home/u/docs", "/home/u/link")
+	tt.Frame()
+	if !tt.HasText("3 项 · 已选 2 项") {
+		t.Errorf("non-ordinary selection count missing; texts: %q", tt.Texts())
 	}
 	shellTestWantDisabled(t, tt, "下载", true)
 
@@ -2071,4 +2081,131 @@ func TestFilterShowHiddenReactivityFocusSeqAndEscapeFromList(t *testing.T) {
 		t.Fatal("handleFileViewKey unexpectedly consumed Escape while filter closed")
 	}
 	shellTestCheckDiagnostics(t, tt)
+}
+
+func TestShellMultiFileDownloadUI(t *testing.T) {
+	oldSave := saveDownloadDialog
+	oldOpenDir := openDirectoryDialog
+	t.Cleanup(func() {
+		saveDownloadDialog = oldSave
+		openDirectoryDialog = oldOpenDir
+		downloadDialogOpen.Store(false)
+	})
+
+	destDir := t.TempDir()
+	var saveCalls, dirCalls atomic.Int32
+	var gotOpts mygo.OpenDialogOptions
+	var optsMu sync.Mutex
+	saveDownloadDialog = func(opts mygo.SaveDialogOptions) (string, error) {
+		saveCalls.Add(1)
+		return "", nil
+	}
+	openDirectoryDialog = func(opts mygo.OpenDialogOptions) ([]string, error) {
+		optsMu.Lock()
+		gotOpts = opts
+		optsMu.Unlock()
+		dirCalls.Add(1)
+		return []string{destDir}, nil
+	}
+
+	fs := shellTestNewFS()
+	now := time.Date(2026, 12, 20, 10, 30, 0, 0, time.UTC)
+	fs.files["/home/u/notes.txt"] = []byte("note-body")
+	fs.dirs["/home/u"] = append(fs.dirs["/home/u"], remote.Entry{
+		Path: "/home/u/notes.txt", Name: "notes.txt", Size: int64(len("note-body")),
+		ModTime: now, Mode: 0o644, Type: "file",
+	})
+
+	h := shellTestMount(t, fs, config.Default(), 1100, 700)
+	tt := h.tt
+	h.connect("h.example", "u", 22)
+
+	// Multi-select two ordinary files + symlink.
+	h.a.Selected.Replace("/home/u/app.log", "/home/u/notes.txt", "/home/u/link")
+	tt.Frame()
+	shellTestWantDisabled(t, tt, "下载", false)
+
+	// Right-clicking a folder outside the multi-selection disables 下载到本地….
+	if err := tt.RightClick("docs"); err != nil {
+		t.Fatalf("right-click docs: %v", err)
+	}
+	tt.Frame()
+	if items := shellTestMenuItems(tt); items["下载到本地…"] {
+		t.Errorf("right-clicking unselected folder should disable 下载到本地…; items=%v", items)
+	}
+	tt.CloseMenu()
+	tt.Frame()
+
+	// Restore multi-selection and trigger download from the toolbar button.
+	h.a.Selected.Replace("/home/u/app.log", "/home/u/notes.txt", "/home/u/link")
+	tt.Frame()
+	if err := tt.Click("下载"); err != nil {
+		t.Fatalf("click 下载: %v", err)
+	}
+	h.waitFor("toolbar multi-file folder dialog completed", func() bool {
+		return dirCalls.Load() == 1 && h.a.Download.Peek() == nil &&
+			fileExists(filepath.Join(destDir, "app.log")) &&
+			fileExists(filepath.Join(destDir, "notes.txt"))
+	})
+	if saveCalls.Load() != 0 {
+		t.Fatalf("multi-file download unexpectedly called saveDownloadDialog %d times", saveCalls.Load())
+	}
+	optsMu.Lock()
+	optsSnap := gotOpts
+	optsMu.Unlock()
+	if !optsSnap.Directory || !optsSnap.CreateDirectories || !strings.Contains(optsSnap.Title, "2 个文件") {
+		t.Fatalf("unexpected openDirectoryDialog opts = %+v", optsSnap)
+	}
+	if h.a.LastDownloadDir() != destDir {
+		t.Errorf("LastDownloadDir = %q, want %q", h.a.LastDownloadDir(), destDir)
+	}
+
+	// Trigger multi-file download from context menu on an item inside the selection.
+	destDir2 := t.TempDir()
+	openDirectoryDialog = func(opts mygo.OpenDialogOptions) ([]string, error) {
+		dirCalls.Add(1)
+		return []string{destDir2}, nil
+	}
+	if err := tt.RightClick("app.log"); err != nil {
+		t.Fatalf("right-click app.log inside multi-selection: %v", err)
+	}
+	tt.Frame()
+	if items := shellTestMenuItems(tt); !items["下载到本地…"] {
+		t.Fatalf("right-clicking selected file in multi-selection should enable 下载到本地…; items=%v", items)
+	}
+	if err := tt.ChooseMenuItem("下载到本地…"); err != nil {
+		t.Fatalf("choose 下载到本地…: %v", err)
+	}
+	h.waitFor("menu multi-file download completed", func() bool {
+		return dirCalls.Load() == 2 && h.a.Download.Peek() == nil &&
+			fileExists(filepath.Join(destDir2, "app.log")) &&
+			fileExists(filepath.Join(destDir2, "notes.txt"))
+	})
+	if saveCalls.Load() != 0 {
+		t.Fatalf("menu multi-file download unexpectedly called saveDownloadDialog %d times", saveCalls.Load())
+	}
+
+	// Status bar shows 1/3 badge for batch download.
+	h.a.Download.Set(&app.DownloadState{
+		Name:     "a.bin",
+		Dest:     filepath.Join(destDir, "a.bin"),
+		BatchDir: destDir,
+		Index:    1,
+		Count:    3,
+		Written:  1024,
+		Total:    4096,
+	})
+	tt.Frame()
+	if !tt.HasExactText("1/3") {
+		t.Errorf("batch download badge 1/3 missing from status bar; texts=%q", tt.Texts())
+	}
+	h.a.Download.Set(nil)
+	tt.Frame()
+
+	shellTestCheckDiagnostics(t, tt)
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }

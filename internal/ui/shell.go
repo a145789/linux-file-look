@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -246,10 +247,16 @@ func browserRoot(a *app.App, win *app.BrowserWindow, replayStartup bool) func() 
 	}
 }
 
-// saveDownloadDialog is the native Save dialog used by the download flow.
-// Tests replace it to exercise the async path without opening a native modal.
+// saveDownloadDialog is the native Save dialog used by the single-file download
+// flow. Tests replace it to exercise the async path without opening a modal.
 var saveDownloadDialog = func(opts mygo.SaveDialogOptions) (string, error) {
 	return mygo.Dialog.Save(opts)
+}
+
+// openDirectoryDialog is the native folder picker used by the multi-file
+// download flow. Tests replace it to exercise the async path without a modal.
+var openDirectoryDialog = func(opts mygo.OpenDialogOptions) ([]string, error) {
+	return mygo.Dialog.Open(opts)
 }
 
 // downloadDialogOpen guards against stacking several native Save dialogs:
@@ -329,17 +336,122 @@ func startDownloadDialogForEntry(a *app.App, entry remote.Entry) {
 	}()
 }
 
-// startDownloadDialogForTab starts the download dialog for the single selected
-// ordinary file of tab.
-func startDownloadDialogForTab(a *app.App, tab *app.BrowserTab) {
+// startDownloadDialogForEntries opens a Save dialog for a single file or a
+// folder picker for multiple files.
+func startDownloadDialogForEntries(a *app.App, entries []remote.Entry) {
+	if len(entries) == 0 {
+		return
+	}
+	if len(entries) == 1 {
+		startDownloadDialogForEntry(a, entries[0])
+		return
+	}
+	if a == nil || !downloadDialogOpen.CompareAndSwap(false, true) {
+		return
+	}
+	cloned := slices.Clone(entries)
+	ctx := mgo.Current()
+	win := mygo.CurrentWindow()
+	gen := a.SessionGen()
+	lastDir := a.LastDownloadDir()
+	go func() {
+		posted := false
+		defer func() {
+			if !posted {
+				downloadDialogOpen.Store(false)
+			}
+		}()
+		defaultDir := ""
+		if lastDir != "" {
+			if info, err := os.Stat(lastDir); err == nil && info.IsDir() {
+				defaultDir = lastDir
+			}
+		}
+		if defaultDir == "" {
+			if downloads, err := mygo.App.Path(mygo.PathDownloads); err == nil && downloads != "" {
+				defaultDir = downloads
+			}
+		}
+		paths, err := openDirectoryDialog(mygo.OpenDialogOptions{
+			Parent:            win,
+			Title:             fmt.Sprintf("选择保存文件夹（共 %d 个文件）", len(cloned)),
+			DefaultPath:       defaultDir,
+			Directory:         true,
+			CreateDirectories: true,
+		})
+		finish := func() {
+			downloadDialogOpen.Store(false)
+			if err != nil {
+				a.ShowError("无法打开选择文件夹对话框：" + err.Error())
+				return
+			}
+			if len(paths) == 0 || paths[0] == "" {
+				return // canceled: nothing changes
+			}
+			dir := paths[0]
+			if gen == a.SessionGen() && filepath.IsAbs(dir) {
+				a.SetLastDownloadDir(dir)
+			}
+			_ = a.StartDownloadEntriesForGen(gen, cloned, dir)
+		}
+		if postThroughWindowManager(a, finish) {
+			posted = true
+			return
+		}
+		if win != nil && win.IsDestroyed() {
+			return
+		}
+		ctx.Post(finish)
+		posted = true
+	}()
+}
+
+// downloadMenuCandidates resolves ordinary files for the context menu's
+// "下载到本地…" action, mirroring copyCandidates.
+func downloadMenuCandidates(tab *app.BrowserTab, target *remote.Entry) ([]remote.Entry, int) {
 	if tab == nil {
+		return nil, 0
+	}
+	keys := tab.Selected.PeekKeys()
+	if target != nil && (len(keys) <= 1 || !tab.Selected.PeekHas(target.Path)) {
+		if app.IsOrdinaryFile(*target) {
+			return []remote.Entry{*target}, 0
+		}
+		return nil, 1
+	}
+	return tab.DownloadCandidates()
+}
+
+// startDownloadDialogForMenu starts the download dialog for the context menu's
+// target entry or multi-selection.
+func startDownloadDialogForMenu(a *app.App, tab *app.BrowserTab, target *remote.Entry) {
+	if a == nil || tab == nil || a.Phase.Peek() != app.PhaseConnected || tab.NavPhase.Peek() != app.NavReady || a.Download.Peek() != nil {
 		return
 	}
-	entry, ok := tab.DownloadCandidate()
-	if !ok {
+	entries, skipped := downloadMenuCandidates(tab, target)
+	if len(entries) == 0 {
 		return
 	}
-	startDownloadDialogForEntry(a, entry)
+	if skipped > 0 {
+		a.Notify(app.NoticeInfo, fmt.Sprintf("已忽略 %d 个文件夹或非常规项", skipped), "")
+	}
+	startDownloadDialogForEntries(a, entries)
+}
+
+// startDownloadDialogForTab starts the download dialog for the selected
+// ordinary files of tab (Save dialog for one file, folder picker for many).
+func startDownloadDialogForTab(a *app.App, tab *app.BrowserTab) {
+	if a == nil || tab == nil || a.Phase.Peek() != app.PhaseConnected || a.Download.Peek() != nil {
+		return
+	}
+	entries, skipped := tab.DownloadCandidates()
+	if len(entries) == 0 {
+		return
+	}
+	if skipped > 0 {
+		a.Notify(app.NoticeInfo, fmt.Sprintf("已忽略 %d 个文件夹或非常规项", skipped), "")
+	}
+	startDownloadDialogForEntries(a, entries)
 }
 
 // startDownloadDialogForViewer starts the dialog for a viewer's own file.

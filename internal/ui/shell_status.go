@@ -205,7 +205,16 @@ func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 				})
 				downloadTip := mgo.NewMemo(func() string {
 					if d := a.Download.Get(); d != nil {
+						if d.BatchDir != "" {
+							return d.BatchDir
+						}
 						return d.Dest
+					}
+					return ""
+				})
+				downloadCount := mgo.NewMemo(func() string {
+					if d := a.Download.Get(); d != nil && d.Count > 1 {
+						return fmt.Sprintf("%d/%d", d.Index, d.Count)
 					}
 					return ""
 				})
@@ -217,6 +226,9 @@ func shellStatusBar(a *app.App, tab *app.BrowserTab) {
 					mgo.Text(downloadName.Get).Style(
 						s.NoShrink(true), s.NoWrap(true), s.SingleLine(true), s.FontWeight(s.Medium),
 					).Tooltip(downloadTip.Get)
+					mgo.Show(func() bool { return downloadCount.Get() != "" }, func() {
+						mgo.Text(downloadCount.Get).Style(s.NoShrink(true), s.NoWrap(true), s.TextColor(s.Palette.TextMuted))
+					})
 					mgo.Text(func() string {
 						d := a.Download.Get()
 						if d != nil {

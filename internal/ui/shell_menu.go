@@ -158,20 +158,11 @@ func shellMenuBuilder(a *app.App, tab *app.BrowserTab, connUI *connectionUI, tar
 			}
 		}
 
-		canDownload := false
-		if connected && a.Download.Peek() == nil && len(keys) == 1 {
-			switch {
-			case target != nil && target.Path == keys[0]:
-				canDownload = app.IsOrdinaryFile(*target)
-			case target == nil && nav == app.NavReady && hasTarget:
-				canDownload = app.IsOrdinaryFile(entry)
-			default:
-				_, canDownload = tab.DownloadCandidate()
-			}
-		}
+		downloadEntries, _ := downloadMenuCandidates(tab, target)
+		canDownload := connected && nav == app.NavReady && a.Download.Peek() == nil && len(downloadEntries) > 0
 		m.Item("下载到本地…").
 			Disabled(!canDownload).
-			OnClick(func() { startDownloadDialogForTab(a, tab) })
+			OnClick(func() { startDownloadDialogForMenu(a, tab, target) })
 
 		copyEntries, _ := copyCandidates(tab, target)
 		m.Item("复制文件").

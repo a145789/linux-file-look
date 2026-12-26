@@ -114,8 +114,9 @@ func TestStartDownloadGuards(t *testing.T) {
 	for _, tc := range nonOrdinary {
 		t.Run(tc.name, func(t *testing.T) {
 			a.Selected.Replace(tc.keys...)
-			if a.CanDownload() {
-				t.Fatalf("CanDownload true for %s selection", tc.name)
+			wantCanDownload := tc.name == "multiple files"
+			if a.CanDownload() != wantCanDownload {
+				t.Fatalf("CanDownload = %v for %s selection, want %v", a.CanDownload(), tc.name, wantCanDownload)
 			}
 			if _, ok := a.DownloadCandidate(); ok {
 				t.Fatalf("DownloadCandidate returned entry for %s selection", tc.name)
@@ -1284,4 +1285,349 @@ func TestSpeedTrackerSubtractsStartBytesOnShortInitialSample(t *testing.T) {
 	if got < want*0.99 || got > want*1.01 {
 		t.Fatalf("short initial sample rate = %v, want %v", got, want)
 	}
+}
+
+func TestMultiFileDownloadCandidatesAndCanDownload(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	aPath := home + "/a.txt"
+	bPath := home + "/b.txt"
+	dirPath := home + "/docs"
+	linkPath := home + "/link"
+	fifoPath := home + "/fifo"
+	fsys := newFakeFS(home)
+	fsys.setFile(aPath, []byte("aaa"))
+	fsys.setFile(bPath, []byte("bbb"))
+	fsys.setDir(home,
+		dirEntry(dirPath, mod),
+		fileEntry(aPath, []byte("aaa"), mod),
+		symlinkEntry(linkPath, mod),
+		fileEntry(bPath, []byte("bbb"), mod),
+		remote.Entry{Path: fifoPath, Name: "fifo", ModTime: mod, Mode: fs.ModeNamedPipe | 0o600, Type: "other"},
+	)
+	env := newTestEnv(t, fsys)
+	a := env.app
+	tab := a.BrowserWindows()[0].ActiveTabPeek()
+
+	// Disconnected.
+	if tab.CanDownload() {
+		t.Fatal("CanDownload true while disconnected")
+	}
+	if got, skipped := tab.DownloadCandidates(); len(got) != 0 || skipped != 0 {
+		t.Fatalf("DownloadCandidates while disconnected = (%v, %d)", got, skipped)
+	}
+
+	env.connectOK()
+
+	// Only non-ordinary items.
+	tab.Selected.Replace(dirPath, linkPath, fifoPath)
+	if tab.CanDownload() {
+		t.Fatal("CanDownload true when only non-ordinary items are selected")
+	}
+	if got, skipped := tab.DownloadCandidates(); len(got) != 0 || skipped != 3 {
+		t.Fatalf("DownloadCandidates non-ordinary = (%d, %d), want (0, 3)", len(got), skipped)
+	}
+
+	// Mixed selection: preserves listing order and counts skipped items.
+	tab.Selected.Replace(fifoPath, bPath, dirPath, aPath, linkPath)
+	if !tab.CanDownload() {
+		t.Fatal("CanDownload false for mixed selection with ordinary files")
+	}
+	got, skipped := tab.DownloadCandidates()
+	if skipped != 3 || len(got) != 2 || got[0].Path != aPath || got[1].Path != bPath {
+		t.Fatalf("DownloadCandidates mixed = (%+v, %d), want [a.txt, b.txt] skipped=3", got, skipped)
+	}
+
+	// All ordinary files.
+	tab.Selected.Replace(bPath, aPath)
+	if !tab.CanDownload() {
+		t.Fatal("CanDownload false for multiple ordinary files")
+	}
+	got, skipped = tab.DownloadCandidates()
+	if skipped != 0 || len(got) != 2 || got[0].Path != aPath || got[1].Path != bPath {
+		t.Fatalf("DownloadCandidates all ordinary = (%+v, %d), want [a.txt, b.txt] skipped=0", got, skipped)
+	}
+
+	// Busy download disables CanDownload and DownloadCandidates.
+	a.Download.Set(&DownloadState{Name: "active.bin"})
+	if tab.CanDownload() {
+		t.Fatal("CanDownload true while a download is active")
+	}
+	if got, skipped := tab.DownloadCandidates(); len(got) != 0 || skipped != 0 {
+		t.Fatalf("DownloadCandidates while busy = (%v, %d), want (nil, 0)", got, skipped)
+	}
+	a.Download.Set(nil)
+}
+
+func TestStartDownloadEntriesSuccessAndCollisions(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC)
+	readmeUpper := home + "/README.txt"
+	readmeLower := home + "/readme.txt"
+	filePath := home + "/file.txt"
+	otherPath := home + "/other.txt"
+	readmeUpperData := []byte("UPPER")
+	readmeLowerData := []byte("lower")
+	fileData := []byte("new file payload")
+	otherData := []byte("other payload")
+	fsys := newFakeFS(home)
+	fsys.setFile(readmeUpper, readmeUpperData)
+	fsys.setFile(readmeLower, readmeLowerData)
+	fsys.setFile(filePath, fileData)
+	fsys.setFile(otherPath, otherData)
+	entries := []remote.Entry{
+		fileEntry(readmeUpper, readmeUpperData, mod),
+		fileEntry(readmeLower, readmeLowerData, mod),
+		fileEntry(filePath, fileData, mod),
+		fileEntry(otherPath, otherData, mod),
+	}
+	fsys.setDir(home, entries...)
+
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+
+	destDir := t.TempDir()
+	// Pre-populate collisions on disk: an existing file.txt and an in-flight other.txt.part.
+	if err := os.WriteFile(filepath.Join(destDir, "file.txt"), []byte("EXISTING"), 0o600); err != nil {
+		t.Fatalf("write existing file.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(destDir, "other.txt.part"), []byte("PARTIAL"), 0o600); err != nil {
+		t.Fatalf("write existing other.txt.part: %v", err)
+	}
+
+	var wantTotal int64
+	for _, e := range entries {
+		wantTotal += e.Size
+	}
+
+	if err := a.StartDownloadEntriesForGen(a.SessionGen(), entries, destDir); err != nil {
+		t.Fatalf("StartDownloadEntriesForGen: %v", err)
+	}
+	d := a.Download.Peek()
+	if d == nil || d.Name != "README.txt" || d.BatchDir != destDir || d.Index != 1 || d.Count != 4 || d.Total != wantTotal || d.UnknownTotal {
+		t.Fatalf("initial batch DownloadState = %#v", d)
+	}
+
+	notice := downloadWaitNotice(env, NoticeSuccess, "batch download completion")
+	if notice.Title != "已下载 4 个文件" || notice.Description != "已保存到 "+destDir || notice.RevealPath != destDir || notice.ActionLabel != "在文件夹中显示" {
+		t.Fatalf("batch success notice = %#v", notice)
+	}
+	if a.Banner.Peek() != nil {
+		t.Fatalf("batch completion set unexpected banner: %#v", a.Banner.Peek())
+	}
+	if !fsys.allReadersClosed() {
+		t.Fatal("remote readers remain open after batch completion")
+	}
+
+	wantFiles := map[string]string{
+		"README.txt":     "UPPER",
+		"readme (2).txt": "lower",
+		"file.txt":       "EXISTING",
+		"file (2).txt":   "new file payload",
+		"other (2).txt":  "other payload",
+		"other.txt.part": "PARTIAL",
+	}
+	for name, want := range wantFiles {
+		p := filepath.Join(destDir, name)
+		if got := fileText(t, p); got != want {
+			t.Errorf("%s content = %q, want %q", name, got, want)
+		}
+	}
+	if pathExists(filepath.Join(destDir, "README.txt.part")) || pathExists(filepath.Join(destDir, "readme (2).txt.part")) || pathExists(filepath.Join(destDir, "file (2).txt.part")) || pathExists(filepath.Join(destDir, "other (2).txt.part")) {
+		t.Fatal("unexpected .part file left after batch completion")
+	}
+
+	// Edge case: README.txt already exists locally AND batch contains README.txt + readme (2).txt.
+	edgeDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(edgeDir, "README.txt"), []byte("PRE"), 0o600); err != nil {
+		t.Fatalf("write edge README.txt: %v", err)
+	}
+	readme2 := home + "/readme (2).txt"
+	readme2Data := []byte("SECOND")
+	fsys.setFile(readme2, readme2Data)
+	edgeEntries := []remote.Entry{
+		fileEntry(readmeUpper, readmeUpperData, mod),
+		fileEntry(readme2, readme2Data, mod),
+	}
+	if err := a.StartDownloadEntriesForGen(a.SessionGen(), edgeEntries, edgeDir); err != nil {
+		t.Fatalf("StartDownloadEntriesForGen edge: %v", err)
+	}
+	downloadWaitNotice(env, NoticeSuccess, "edge batch download completion")
+	if got := fileText(t, filepath.Join(edgeDir, "README.txt")); got != "PRE" {
+		t.Errorf("existing README.txt overwritten: %q", got)
+	}
+	if got := fileText(t, filepath.Join(edgeDir, "README (2).txt")); got != "UPPER" {
+		t.Errorf("README (2).txt = %q, want UPPER", got)
+	}
+	if got := fileText(t, filepath.Join(edgeDir, "readme (2) (2).txt")); got != "SECOND" {
+		t.Errorf("readme (2) (2).txt = %q, want SECOND", got)
+	}
+}
+
+func TestStartDownloadEntriesCancelMidBatch(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
+	firstPath := home + "/one.txt"
+	secondPath := home + "/two.bin"
+	firstData := []byte("first-file-ok")
+	secondData := bytes.Repeat([]byte("2"), downloadReadChunk+1024)
+	fsys := newFakeFS(home)
+	fsys.setFile(firstPath, firstData)
+	fsys.setFile(secondPath, secondData)
+	entries := []remote.Entry{
+		fileEntry(firstPath, firstData, mod),
+		fileEntry(secondPath, secondData, mod),
+	}
+	fsys.setDir(home, entries...)
+
+	secondBlocked := make(chan struct{})
+	var once sync.Once
+	fsys.setReaderHook(secondPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
+		closeChannelOnce(secondBlocked, &once)
+		<-ctx.Done()
+		return 0, ctx.Err()
+	})
+
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+	destDir := t.TempDir()
+
+	if err := a.StartDownloadEntriesForGen(a.SessionGen(), entries, destDir); err != nil {
+		t.Fatalf("StartDownloadEntriesForGen: %v", err)
+	}
+	waitClosed(t, secondBlocked, "second file blocked")
+	env.pumpUntil("batch state advanced to 2/2", func() bool {
+		d := a.Download.Peek()
+		return d != nil && d.Index == 2 && d.Count == 2 && d.Name == "two.bin" && d.BatchDir == destDir
+	})
+
+	a.CancelDownload()
+	notice := downloadWaitNotice(env, NoticeInfo, "batch cancel notice")
+	if notice.Title != "下载已取消" || notice.Description != "已完成 1/2 个文件" {
+		t.Fatalf("batch cancel notice = %#v", notice)
+	}
+	if a.Banner.Peek() != nil {
+		t.Fatalf("batch cancel raised banner: %#v", a.Banner.Peek())
+	}
+	if got := fileText(t, filepath.Join(destDir, "one.txt")); got != string(firstData) {
+		t.Errorf("completed file one.txt = %q, want %q", got, firstData)
+	}
+	if pathExists(filepath.Join(destDir, "two.bin")) || pathExists(filepath.Join(destDir, "two.bin.part")) {
+		t.Fatal("canceled second file or its .part remains on disk")
+	}
+	if !fsys.allReadersClosed() {
+		t.Fatal("remote readers remain open after batch cancel")
+	}
+}
+
+func TestStartDownloadEntriesStaleGen(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 12, 5, 8, 0, 0, 0, time.UTC)
+	aPath := home + "/a.txt"
+	bPath := home + "/b.txt"
+	fsys := newFakeFS(home)
+	fsys.setFile(aPath, []byte("a"))
+	fsys.setFile(bPath, []byte("b"))
+	entries := []remote.Entry{fileEntry(aPath, []byte("a"), mod), fileEntry(bPath, []byte("b"), mod)}
+	fsys.setDir(home, entries...)
+
+	env := newTestEnv(t, fsys)
+	a := env.app
+	env.connectOK()
+	gen1 := a.SessionGen()
+	a.Disconnect()
+	env.waitCloserCount(1)
+	env.submitOK(defaultTestInput())
+	env.waitConnected("reconnected")
+	if a.SessionGen() == gen1 {
+		t.Fatal("SessionGen did not advance")
+	}
+
+	destDir := t.TempDir()
+	if err := a.StartDownloadEntriesForGen(gen1, entries, destDir); err == nil || !strings.Contains(err.Error(), "连接已变更") {
+		t.Fatalf("stale StartDownloadEntriesForGen err = %v", err)
+	}
+	if a.Banner.Peek() != nil || a.Download.Peek() != nil || fsys.openCount(aPath) != 0 || fsys.openCount(bPath) != 0 {
+		t.Fatalf("stale batch request touched state: banner=%#v download=%#v", a.Banner.Peek(), a.Download.Peek())
+	}
+	if dirEntries, err := os.ReadDir(destDir); err != nil || len(dirEntries) != 0 {
+		t.Fatalf("stale batch request wrote local files: %v err=%v", dirEntries, err)
+	}
+}
+
+func TestStartDownloadEntriesPerFileErrorAndDisconnect(t *testing.T) {
+	home := "/home/alice"
+	mod := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
+	firstPath := home + "/ok.txt"
+	secondPath := home + "/fail.txt"
+	firstData := []byte("saved-first")
+	secondData := []byte("cannot-read")
+
+	t.Run("per-file permission error", func(t *testing.T) {
+		fsys := newFakeFS(home)
+		fsys.setFile(firstPath, firstData)
+		fsys.setFile(secondPath, secondData)
+		fsys.setOpenError(secondPath, remote.Wrap(remote.KindPermission, "open", fs.ErrPermission))
+		entries := []remote.Entry{fileEntry(firstPath, firstData, mod), fileEntry(secondPath, secondData, mod)}
+		fsys.setDir(home, entries...)
+
+		env := newTestEnv(t, fsys)
+		a := env.app
+		env.connectOK()
+		destDir := t.TempDir()
+		if err := a.StartDownloadEntriesForGen(a.SessionGen(), entries, destDir); err != nil {
+			t.Fatalf("StartDownloadEntriesForGen: %v", err)
+		}
+		banner := downloadWaitFinished(env, BannerError, "batch per-file error")
+		if banner.Action != ActionNone || !containsAll(banner.Message, "fail.txt", "已完成 1/2", "没有权限读取远程文件") {
+			t.Fatalf("batch error banner = %#v", banner)
+		}
+		if got := fileText(t, filepath.Join(destDir, "ok.txt")); got != string(firstData) {
+			t.Errorf("completed file ok.txt = %q, want %q", got, firstData)
+		}
+		if pathExists(filepath.Join(destDir, "fail.txt")) || pathExists(filepath.Join(destDir, "fail.txt.part")) {
+			t.Fatal("failed file or its .part remains")
+		}
+		if a.Phase.Peek() != PhaseConnected || !fsys.allReadersClosed() {
+			t.Fatalf("unexpected state after per-file error: phase=%v closed=%v", a.Phase.Peek(), fsys.allReadersClosed())
+		}
+	})
+
+	t.Run("disconnect mid-batch", func(t *testing.T) {
+		fsys := newFakeFS(home)
+		fsys.setFile(firstPath, firstData)
+		fsys.setFile(secondPath, secondData)
+		fsys.setReaderHook(secondPath, func(ctx context.Context, r *fakeReader, p []byte, off int64) (int, error) {
+			return 0, remote.Wrap(remote.KindDisconnected, "read", errors.New("lost link"))
+		})
+		entries := []remote.Entry{fileEntry(firstPath, firstData, mod), fileEntry(secondPath, secondData, mod)}
+		fsys.setDir(home, entries...)
+
+		env := newTestEnv(t, fsys)
+		a := env.app
+		env.connectOK()
+		destDir := t.TempDir()
+		if err := a.StartDownloadEntriesForGen(a.SessionGen(), entries, destDir); err != nil {
+			t.Fatalf("StartDownloadEntriesForGen: %v", err)
+		}
+		env.pumpUntil("batch disconnect", func() bool {
+			b := a.Banner.Peek()
+			return a.Phase.Peek() == PhaseDisconnected && b != nil && b.Kind == BannerDisconnected && a.Download.Peek() == nil
+		})
+		a.background.Wait()
+		if b := a.Banner.Peek(); b.Action != ActionReconnect {
+			t.Fatalf("disconnect banner = %#v, want ActionReconnect", b)
+		}
+		if got := fileText(t, filepath.Join(destDir, "ok.txt")); got != string(firstData) {
+			t.Errorf("completed file ok.txt = %q, want %q", got, firstData)
+		}
+		if pathExists(filepath.Join(destDir, "fail.txt")) || pathExists(filepath.Join(destDir, "fail.txt.part")) {
+			t.Fatal("disconnected file or its .part remains")
+		}
+		if !fsys.allReadersClosed() {
+			t.Fatal("remote readers remain open after batch disconnect")
+		}
+	})
 }

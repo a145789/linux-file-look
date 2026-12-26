@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,7 +70,7 @@ func downloadReadLen(off, total int64, unknown bool, chunk int) int {
 	return n
 }
 
-// CanDownload reports whether this tab has exactly one ordinary file
+// CanDownload reports whether this tab has at least one ordinary file
 // selected, a connection is active and no download is already running. It is
 // intended to be used inside bindings (it reads signals reactively).
 func (t *BrowserTab) CanDownload() bool {
@@ -75,13 +78,55 @@ func (t *BrowserTab) CanDownload() bool {
 	if a.Phase.Get() != PhaseConnected || a.Download.Get() != nil {
 		return false
 	}
-	if t.Selected.Len() != 1 {
+	if t.Selected.Len() == 0 {
 		return false
 	}
-	key := t.Selected.PeekKeys()[0]
 	entries := t.Entries.Get()
-	entry, ok := findEntry(entries, key)
-	return ok && isOrdinaryFile(entry)
+	keys := t.Selected.PeekKeys()
+	if len(keys) == 1 {
+		entry, ok := findEntry(entries, keys[0])
+		return ok && isOrdinaryFile(entry)
+	}
+	selected := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		selected[k] = struct{}{}
+	}
+	for i := range entries {
+		if _, ok := selected[entries[i].Path]; ok && isOrdinaryFile(entries[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// DownloadCandidates returns all selected ordinary files in listing order and
+// counts selected non-ordinary items (directories, symlinks, special files).
+// It is non-reactive and intended for handlers and dialogs.
+func (t *BrowserTab) DownloadCandidates() (entries []remote.Entry, skipped int) {
+	a := t.app
+	if a.Phase.Peek() != PhaseConnected || a.Download.Peek() != nil {
+		return nil, 0
+	}
+	keys := t.Selected.PeekKeys()
+	if len(keys) == 0 {
+		return nil, 0
+	}
+	selected := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		selected[k] = struct{}{}
+	}
+	all := t.Entries.Peek()
+	for i := range all {
+		if _, ok := selected[all[i].Path]; !ok {
+			continue
+		}
+		if isOrdinaryFile(all[i]) {
+			entries = append(entries, all[i])
+		} else {
+			skipped++
+		}
+	}
+	return entries, skipped
 }
 
 // DownloadCandidate returns the single selected ordinary file in this tab,
@@ -255,22 +300,131 @@ func (st *speedTracker) sample(now time.Time, totalBytes int64) float64 {
 	return st.rate
 }
 
+// uniqueLocalDestPath returns a collision-free path under destDir for name.
+// Existing entries and matching ".part" files checked with os.Lstat are never
+// silently overwritten; " (2)", " (3)", ... are appended before the extension.
+func uniqueLocalDestPath(destDir, name string) string {
+	return uniqueLocalDestPathExcluding(destDir, name, nil)
+}
+
+func uniqueLocalDestPathExcluding(destDir, name string, reserved map[string]struct{}) string {
+	base := stagedLocalName(name)
+	candName := base
+	stem, ext := base, ""
+	if dot := strings.LastIndexByte(base, '.'); dot > 0 {
+		stem, ext = base[:dot], base[dot:]
+	}
+	for n := 2; ; n++ {
+		lower := strings.ToLower(candName)
+		cand := filepath.Join(destDir, candName)
+		_, taken := reserved[lower]
+		if !taken && !localPathExists(cand) && !localPathExists(cand+".part") {
+			if reserved != nil {
+				reserved[lower] = struct{}{}
+			}
+			return cand
+		}
+		candName = fmt.Sprintf("%s (%d)%s", stem, n, ext)
+	}
+}
+
+func localPathExists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}
+
+// StartDownloadEntries downloads entries sequentially into destDir for the
+// current connection generation.
+func (a *App) StartDownloadEntries(entries []remote.Entry, destDir string) error {
+	return a.StartDownloadEntriesForGen(a.gen, entries, destDir)
+}
+
+// StartDownloadEntriesForGen downloads entries sequentially into destDir only
+// when gen still names the active connection generation. Existing local files
+// (or ".part" files) and case-insensitive collisions within the batch receive
+// " (2)", " (3)", ... suffixes before the extension.
+func (a *App) StartDownloadEntriesForGen(gen uint64, entries []remote.Entry, destDir string) error {
+	if gen != a.gen {
+		a.logf("stale download request ignored gen=%d current=%d", gen, a.gen)
+		return errors.New("连接已变更，请重新操作")
+	}
+	if a.closed {
+		return errors.New("应用正在退出")
+	}
+	if a.Phase.Peek() != PhaseConnected {
+		return errors.New("当前未连接")
+	}
+	if a.Download.Peek() != nil {
+		a.setBanner(BannerError, "已有下载任务正在进行。", ActionNone)
+		return errors.New("已有下载任务正在进行")
+	}
+	if destDir == "" {
+		a.setBanner(BannerError, "保存路径无效。", ActionNone)
+		return errors.New("保存路径无效")
+	}
+	if len(entries) == 0 {
+		a.setBanner(BannerError, "请选择至少一个普通文件再下载。", ActionNone)
+		return errors.New("请选择至少一个普通文件")
+	}
+	cloned := slices.Clone(entries)
+	for _, entry := range cloned {
+		if !isOrdinaryFile(entry) {
+			a.setBanner(BannerError, "只能下载普通文件。", ActionNone)
+			return errors.New("只能下载普通文件")
+		}
+	}
+	if info, err := os.Stat(destDir); err != nil {
+		a.setBanner(BannerError, "无法创建本地文件："+err.Error(), ActionNone)
+		return err
+	} else if !info.IsDir() {
+		err := errors.New("保存目标不是文件夹")
+		a.setBanner(BannerError, "无法创建本地文件："+err.Error(), ActionNone)
+		return err
+	}
+	names := uniqueStagedLocalNames(cloned)
+	reserved := make(map[string]struct{}, len(names))
+	dests := make([]string, len(names))
+	for i, name := range names {
+		dests[i] = uniqueLocalDestPathExcluding(destDir, name, reserved)
+	}
+	return a.beginDownloadBatch(cloned, dests, destDir, false)
+}
+
 func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
+	return a.beginDownloadBatch([]remote.Entry{entry}, []string{dest}, "", true)
+}
+
+func (a *App) beginDownloadBatch(entries []remote.Entry, dests []string, batchDir string, single bool) error {
 	fs := a.sessionFS
 	if fs == nil {
 		a.handleTransportError(a.gen, remote.Wrap(remote.KindDisconnected, "download", errors.New("no session")))
 		return errors.New("连接已断开")
 	}
 	streamSess, streamEpoch, haveStream := a.streamReadHelper()
-	if entry.Size < 0 {
-		haveStream = false
-	}
 
-	partPath := dest + ".part"
-	localFile, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	firstPartPath := dests[0] + ".part"
+	firstLocalFile, err := os.OpenFile(firstPartPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		a.setBanner(BannerError, "无法创建本地文件："+err.Error(), ActionNone)
 		return err
+	}
+
+	var batchTotal int64
+	batchUnknown := false
+	for _, entry := range entries {
+		if entry.Size < 0 {
+			batchUnknown = true
+			break
+		}
+		batchTotal += entry.Size
+	}
+	initialTotal := batchTotal
+	if batchUnknown {
+		if single {
+			initialTotal = -1
+		} else {
+			initialTotal = 0
+		}
 	}
 
 	gen := a.gen
@@ -278,205 +432,264 @@ func (a *App) beginDownloadEntry(entry remote.Entry, dest string) error {
 	id := a.downloadID
 	ctx, cancel := context.WithCancel(a.connCtx)
 	a.downloadCancel = cancel
-	total := entry.Size
-	unknown := total < 0
-	a.Download.Set(&DownloadState{
-		Name:         entry.Name,
-		Dest:         dest,
+
+	initialState := &DownloadState{
+		Name:         entries[0].Name,
+		Dest:         dests[0],
 		Written:      0,
-		Total:        total,
-		UnknownTotal: unknown,
-	})
-	a.logf("download start path=%q size=%d", entry.Path, entry.Size)
+		Total:        initialTotal,
+		UnknownTotal: batchUnknown,
+	}
+	if !single {
+		initialState.BatchDir = batchDir
+		initialState.Index = 1
+		initialState.Count = len(entries)
+	}
+	a.Download.Set(initialState)
+	if single {
+		a.logf("download start path=%q size=%d", entries[0].Path, entries[0].Size)
+	} else {
+		a.logf("batch download start count=%d dir=%q total=%d unknown=%v", len(entries), batchDir, batchTotal, batchUnknown)
+	}
 
 	a.background.Add(1)
 	go func() {
 		defer a.background.Done()
 		defer cancel()
-		var remoteReader remote.Reader
-		localClosed := false
-		var readWG sync.WaitGroup
 
-		finish := func(finalErr error, written int64) {
-			if remoteReader != nil {
-				_ = remoteReader.Close()
-				// Closing the reader unblocks in-flight ReadAt calls. Wait for
-				// every child before releasing the app's background count so a
-				// later Shutdown cannot return while reads still touch the app or
-				// session.
-				readWG.Wait()
+		var tracker speedTracker
+		var lastPostTime time.Time
+		lastPosted := int64(0)
+		baseWritten := int64(0)
+		completed := 0
+		var finalErr error
+		var failedEntry remote.Entry
+
+		postProgress := func(fileWritten int64) {
+			totalWritten := baseWritten + fileWritten
+			now := time.Now()
+			if !lastPostTime.IsZero() && now.Sub(lastPostTime) < downloadProgressInterval && totalWritten-lastPosted < downloadProgressBytes {
+				return
 			}
-			if !localClosed {
-				_ = localFile.Close()
-			}
-			if finalErr != nil {
-				_ = os.Remove(partPath)
-			}
+			lastPostTime = now
+			lastPosted = totalWritten
+			rate := tracker.sample(now, totalWritten)
 			a.dispatch(func() {
 				if a.closed || gen != a.gen || id != a.downloadID {
 					return
 				}
-				a.downloadCancel = nil
-				a.Download.Set(nil)
-				if finalErr != nil {
-					if errors.Is(finalErr, context.Canceled) || remote.IsCanceled(finalErr) {
-						a.Notify(NoticeInfo, "下载已取消", "")
-						a.logf("download canceled path=%q bytes=%d", entry.Path, written)
-					} else if remote.IsDisconnect(finalErr) || errors.Is(finalErr, context.DeadlineExceeded) {
-						a.logf("download lost path=%q err=%v", entry.Path, finalErr)
-						a.handleTransportError(gen, finalErr)
-					} else {
-						a.setBanner(BannerError, "下载失败："+downloadFailureMessage(finalErr), ActionNone)
-						a.logf("download failed path=%q err=%v", entry.Path, finalErr)
-					}
+				cur := a.Download.Peek()
+				if cur == nil || cur.Canceling {
 					return
 				}
-				a.notifyWindowAction("", NoticeSuccess, "下载完成", "已保存到 "+dest, "在文件夹中显示", dest)
-				a.logf("download complete path=%q bytes=%d", entry.Path, written)
+				next := *cur
+				next.Written = totalWritten
+				next.BytesPerSec = rate
+				if batchUnknown {
+					next.Total = 0
+					next.UnknownTotal = true
+				}
+				a.Download.Set(&next)
 			})
 		}
 
-		if err := ctx.Err(); err != nil {
-			finish(err, 0)
-			return
-		}
-		if haveStream {
+		downloadOne := func(entry remote.Entry, dest string, preopened *os.File) (int64, error) {
+			partPath := dest + ".part"
+			localFile := preopened
+			localClosed := false
+			var remoteReader remote.Reader
+			var readWG sync.WaitGroup
 			var written int64
-			lastPosted := int64(0)
-			var lastPostTime time.Time
-			var tracker speedTracker
-			req := thumbhelper.StreamReadRequest{
-				Path: entry.Path, Size: uint64(max(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix(),
-				Offset: 0, Length: uint64(max(entry.Size, 0)), AdaptiveCompression: true, ReadToEOF: unknown,
+			var transferErr error
+			defer func() {
+				if remoteReader != nil {
+					_ = remoteReader.Close()
+					// Closing the reader unblocks in-flight ReadAt calls. Wait for
+					// every child before releasing the app's background count so a
+					// later Shutdown cannot return while reads still touch the app or
+					// session.
+					readWG.Wait()
+				}
+				if localFile != nil && !localClosed {
+					_ = localFile.Close()
+				}
+				if transferErr != nil {
+					_ = os.Remove(partPath)
+				}
+			}()
+
+			if err := ctx.Err(); err != nil {
+				transferErr = err
+				return 0, transferErr
 			}
-			_, _, streamErr := copyHelperStream(ctx, streamSess, req, func(chunk []byte) error {
-				wn, writeErr := localFile.Write(chunk)
-				if wn > 0 {
-					written += int64(wn)
+			if localFile == nil {
+				lf, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+				if err != nil {
+					transferErr = err
+					return 0, transferErr
 				}
-				if writeErr != nil {
-					return writeErr
+				localFile = lf
+			}
+
+			fileTotal := entry.Size
+			fileUnknown := fileTotal < 0
+			useStream := haveStream && !fileUnknown
+			if useStream {
+				req := thumbhelper.StreamReadRequest{
+					Path: entry.Path, Size: uint64(max(entry.Size, 0)), ModTimeSecs: entry.ModTime.Unix(),
+					Offset: 0, Length: uint64(max(entry.Size, 0)), AdaptiveCompression: true, ReadToEOF: fileUnknown,
 				}
-				if wn != len(chunk) {
-					return io.ErrShortWrite
-				}
-				now := time.Now()
-				if lastPostTime.IsZero() || now.Sub(lastPostTime) >= downloadProgressInterval || written-lastPosted >= downloadProgressBytes {
-					lastPostTime = now
-					lastPosted = written
-					progressBytes := written
-					rate := tracker.sample(now, progressBytes)
+				_, _, streamErr := copyHelperStream(ctx, streamSess, req, func(chunk []byte) error {
+					wn, writeErr := localFile.Write(chunk)
+					if wn > 0 {
+						written += int64(wn)
+					}
+					if writeErr != nil {
+						return writeErr
+					}
+					if wn != len(chunk) {
+						return io.ErrShortWrite
+					}
+					postProgress(written)
+					return nil
+				})
+				if streamErr != nil && thumbhelper.IsFatal(streamErr) {
+					fatalErr := streamErr
+					fatalEpoch := streamEpoch
 					a.dispatch(func() {
-						if a.closed || gen != a.gen || id != a.downloadID {
+						if a.closed || gen != a.gen {
 							return
 						}
-						cur := a.Download.Peek()
-						if cur == nil || cur.Canceling {
-							return
-						}
-						next := *cur
-						next.Written = progressBytes
-						next.BytesPerSec = rate
-						if unknown {
-							next.Total = 0
-							next.UnknownTotal = true
-						}
-						a.Download.Set(&next)
+						a.handleThumbnailFatal(fatalEpoch, fatalErr)
 					})
 				}
-				return nil
-			})
-			if streamErr == nil && !unknown && written != total {
-				streamErr = fmt.Errorf("远程文件大小已变化（期望 %d 字节，实际读取 %d 字节）", total, written)
-			}
-			if streamErr == nil {
-				if err := localFile.Sync(); err != nil {
-					streamErr = err
+				transferErr = streamErr
+			} else {
+				rr, err := fs.Open(ctx, entry.Path)
+				if err != nil {
+					transferErr = err
+					return 0, transferErr
 				}
+				remoteReader = rr
+				written, transferErr = a.downloadPipelined(ctx, rr, localFile, fileTotal, fileUnknown, &readWG, postProgress)
 			}
-			if streamErr == nil {
-				if err := localFile.Close(); err != nil {
-					localClosed = true
-					streamErr = err
-				} else {
-					localClosed = true
-				}
+
+			if transferErr == nil && !fileUnknown && written != fileTotal {
+				transferErr = fmt.Errorf("远程文件大小已变化（期望 %d 字节，实际读取 %d 字节）", fileTotal, written)
 			}
-			if streamErr == nil {
-				if err := ctx.Err(); err != nil {
-					streamErr = err
-				}
+			if transferErr == nil {
+				transferErr = ctx.Err()
 			}
-			if streamErr == nil {
-				if err := os.Rename(partPath, dest); err != nil {
-					streamErr = err
-				}
+			if transferErr == nil {
+				transferErr = localFile.Sync()
 			}
-			if streamErr != nil && thumbhelper.IsFatal(streamErr) {
-				fatalErr := streamErr
-				fatalEpoch := streamEpoch
+			if transferErr == nil {
+				err := localFile.Close()
+				localClosed = true
+				transferErr = err
+			}
+			if transferErr == nil {
+				transferErr = ctx.Err()
+			}
+			if transferErr == nil {
+				transferErr = os.Rename(partPath, dest)
+			}
+			return written, transferErr
+		}
+
+		for i, entry := range entries {
+			dest := dests[i]
+			var preopened *os.File
+			if i == 0 {
+				preopened = firstLocalFile
+			} else {
+				idx := i + 1
+				name := entry.Name
+				curWritten := baseWritten
+				rate := tracker.sample(time.Now(), curWritten)
 				a.dispatch(func() {
-					if a.closed || gen != a.gen {
+					if a.closed || gen != a.gen || id != a.downloadID {
 						return
 					}
-					a.handleThumbnailFatal(fatalEpoch, fatalErr)
+					cur := a.Download.Peek()
+					if cur == nil || cur.Canceling {
+						return
+					}
+					next := *cur
+					next.Name = name
+					next.Dest = dest
+					next.Index = idx
+					next.Written = curWritten
+					next.BytesPerSec = rate
+					if batchUnknown {
+						next.Total = 0
+						next.UnknownTotal = true
+					}
+					a.Download.Set(&next)
 				})
 			}
-			finish(streamErr, written)
-			return
-		}
-		rr, err := fs.Open(ctx, entry.Path)
-		if err != nil {
-			finish(err, 0)
-			return
-		}
-		remoteReader = rr
-
-		written, pErr := a.downloadPipelined(ctx, gen, id, rr, localFile, total, unknown, &readWG)
-		if pErr != nil {
-			finish(pErr, written)
-			return
+			w, err := downloadOne(entry, dest, preopened)
+			baseWritten += w
+			if err != nil {
+				finalErr = err
+				failedEntry = entry
+				break
+			}
+			completed++
 		}
 
-		if !unknown && written != total {
-			finish(fmt.Errorf("远程文件大小已变化（期望 %d 字节，实际读取 %d 字节）", total, written), written)
-			return
-		}
-		if err := ctx.Err(); err != nil {
-			finish(err, written)
-			return
-		}
-		if err := localFile.Sync(); err != nil {
-			finish(err, written)
-			return
-		}
-		if err := localFile.Close(); err != nil {
-			localClosed = true
-			finish(err, written)
-			return
-		}
-		localClosed = true
-		if err := ctx.Err(); err != nil {
-			finish(err, written)
-			return
-		}
-		if err := os.Rename(partPath, dest); err != nil {
-			finish(err, written)
-			return
-		}
-		finish(nil, written)
+		a.dispatch(func() {
+			if a.closed || gen != a.gen || id != a.downloadID {
+				return
+			}
+			a.downloadCancel = nil
+			a.Download.Set(nil)
+			if finalErr != nil {
+				if errors.Is(finalErr, context.Canceled) || remote.IsCanceled(finalErr) {
+					desc := ""
+					if !single && completed > 0 {
+						desc = fmt.Sprintf("已完成 %d/%d 个文件", completed, len(entries))
+					}
+					a.Notify(NoticeInfo, "下载已取消", desc)
+					a.logf("download canceled path=%q completed=%d/%d bytes=%d", failedEntry.Path, completed, len(entries), baseWritten)
+				} else if remote.IsDisconnect(finalErr) || errors.Is(finalErr, context.DeadlineExceeded) {
+					a.logf("download lost path=%q err=%v", failedEntry.Path, finalErr)
+					a.handleTransportError(gen, finalErr)
+				} else if single {
+					a.setBanner(BannerError, "下载失败："+downloadFailureMessage(finalErr), ActionNone)
+					a.logf("download failed path=%q err=%v", failedEntry.Path, finalErr)
+				} else {
+					var msg string
+					if completed > 0 {
+						msg = fmt.Sprintf("下载失败（%s，已完成 %d/%d）：%s", failedEntry.Name, completed, len(entries), downloadFailureMessage(finalErr))
+					} else {
+						msg = fmt.Sprintf("下载失败（%s）：%s", failedEntry.Name, downloadFailureMessage(finalErr))
+					}
+					a.setBanner(BannerError, msg, ActionNone)
+					a.logf("batch download failed path=%q completed=%d/%d err=%v", failedEntry.Path, completed, len(entries), finalErr)
+				}
+				return
+			}
+			if single {
+				a.notifyWindowAction("", NoticeSuccess, "下载完成", "已保存到 "+dests[0], "在文件夹中显示", dests[0])
+				a.logf("download complete path=%q bytes=%d", entries[0].Path, baseWritten)
+			} else {
+				a.notifyWindowAction("", NoticeSuccess, fmt.Sprintf("已下载 %d 个文件", len(entries)), "已保存到 "+batchDir, "在文件夹中显示", batchDir)
+				a.logf("batch download complete count=%d dir=%q bytes=%d", len(entries), batchDir, baseWritten)
+			}
+		})
 	}()
 	return nil
 }
 
 func (a *App) downloadPipelined(
 	ctx context.Context,
-	gen, id uint64,
 	rr remote.Reader,
 	localFile *os.File,
 	total int64,
 	unknown bool,
 	readWG *sync.WaitGroup,
+	onProgress func(fileWritten int64),
 ) (int64, error) {
 	slotCap := downloadReadChunk
 	if !unknown {
@@ -552,9 +765,6 @@ func (a *App) downloadPipelined(
 	}
 
 	var written int64
-	lastPosted := int64(0)
-	var lastPostTime time.Time
-	var tracker speedTracker
 	eof := false
 	firstDone := false
 	for !eof {
@@ -624,29 +834,8 @@ func (a *App) downloadPipelined(
 			if wn != res.n {
 				return written, io.ErrShortWrite
 			}
-			now := time.Now()
-			if lastPostTime.IsZero() || now.Sub(lastPostTime) >= downloadProgressInterval || written-lastPosted >= downloadProgressBytes {
-				lastPostTime = now
-				lastPosted = written
-				progressBytes := written
-				rate := tracker.sample(now, progressBytes)
-				a.dispatch(func() {
-					if a.closed || gen != a.gen || id != a.downloadID {
-						return
-					}
-					cur := a.Download.Peek()
-					if cur == nil || cur.Canceling {
-						return
-					}
-					next := *cur
-					next.Written = progressBytes
-					next.BytesPerSec = rate
-					if unknown {
-						next.Total = 0
-						next.UnknownTotal = true
-					}
-					a.Download.Set(&next)
-				})
+			if onProgress != nil {
+				onProgress(written)
 			}
 		}
 		slots <- res.buf

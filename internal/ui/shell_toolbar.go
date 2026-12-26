@@ -212,7 +212,7 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 			toolbarToggleButton(icoEye, "隐藏文件", "显示或隐藏以 . 开头的文件",
 				func() bool { return a.ShowHidden.Get() },
 				func() { a.SetShowHidden(!a.ShowHidden.Peek()) })
-			toolbarCommandButton(icoDownload, "下载", "下载当前选中的单个文件到本地",
+			toolbarCommandButton(icoDownload, "下载", "下载当前选中的文件到本地",
 				func() bool { return !tab.CanDownload() }, func() { startDownloadDialogForTab(a, tab) })
 			mgo.PopoverMenuButton("排序", func(m *mgo.Menu) {
 				buildSortMenu(tab, m)

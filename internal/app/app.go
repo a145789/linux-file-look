@@ -166,6 +166,9 @@ type DragCopyState struct {
 type DownloadState struct {
 	Name         string
 	Dest         string
+	BatchDir     string
+	Index        int
+	Count        int
 	Written      int64
 	Total        int64
 	BytesPerSec  float64
