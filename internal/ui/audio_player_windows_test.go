@@ -6,12 +6,30 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	mgo "github.com/egoist/mygo/ui"
 )
+
+var (
+	winmm             = syscall.NewLazyDLL("winmm.dll")
+	waveOutGetNumDevs = winmm.NewProc("waveOutGetNumDevs")
+)
+
+// skipWithoutAudioOutput skips real playback on headless machines (such as CI
+// runners) that have no audio output device: Media Foundation then cannot
+// create its audio render sink (MF_E_CANNOT_CREATE_SINK).
+func skipWithoutAudioOutput(t *testing.T) {
+	t.Helper()
+	if n, _, _ := waveOutGetNumDevs.Call(); n == 0 {
+		t.Skip("no audio output device; skipping Media Foundation playback test")
+	}
+}
 
 // makeMinimalMP3 builds 100 valid MPEG-1 Layer III frames (~2.6s) at 44100 Hz,
 // 128 kbps, stereo (417 bytes/frame).
@@ -29,6 +47,8 @@ func makeMinimalMP3() []byte {
 }
 
 func TestOpenSystemAudioURLPlaysMP3(t *testing.T) {
+	skipWithoutAudioOutput(t)
+
 	mp3 := makeMinimalMP3()
 	var getCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -70,6 +90,9 @@ func TestOpenSystemAudioURLPlaysMP3(t *testing.T) {
 			return true
 		})
 		if err != nil {
+			if os.Getenv("CI") != "" && strings.Contains(err.Error(), "0xc00d36fa") {
+				t.Skipf("no usable audio output in CI: %v", err)
+			}
 			t.Fatalf("audio player error: %v", err)
 		}
 		if ready {
