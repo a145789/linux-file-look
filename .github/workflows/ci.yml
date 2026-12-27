@@ -27,6 +27,11 @@ jobs:
         with:
           toolchain: 1.98.1
 
+      - name: Cache Rust helper build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: helper -> target
+
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.3'
@@ -36,9 +41,6 @@ jobs:
       - name: Rust helper tests (Linux unix paths)
         working-directory: helper
         run: cargo test --offline --locked
-
-      - name: Download Go modules
-        run: go mod download
 
       - name: Go tests with race detector and embedded helper
         run: >-
@@ -51,21 +53,21 @@ jobs:
           ./internal/buildinfo
           -timeout 300s
 
-  windows:
-    name: Windows race, vet and offline build
+  windows-test:
+    name: Windows Go tests and race checks
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v7
+      - name: Exclude build directories from Windows Defender
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:LOCALAPPDATA, $env:USERPROFILE -ErrorAction SilentlyContinue
+          } catch {}
 
-      - name: Install pinned Rust toolchain with Linux musl targets
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
-          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
         with:
@@ -73,31 +75,147 @@ jobs:
           cache: true
           cache-dependency-path: go.sum
 
+      - name: Resolve MyGo native cache directory
+        id: mygo-cache
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'mygo'
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+
+      - name: Cache MyGo native libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.mygo-cache.outputs.dir }}
+          key: mygo-native-${{ runner.os }}-${{ hashFiles('go.sum') }}
+
+      - name: Detect pre-installed MinGW GCC
+        id: mingw
+        run: |
+          $candidates = @(
+            'C:\msys64\ucrt64\bin',
+            'C:\msys64\mingw64\bin',
+            'C:\ProgramData\mingw64\mingw64\bin'
+          )
+          $found = $false
+          foreach ($dir in $candidates) {
+            $gccExe = Join-Path $dir 'gcc.exe'
+            if (Test-Path -LiteralPath $gccExe -PathType Leaf) {
+              & $gccExe --version
+              if ($LASTEXITCODE -eq 0) {
+                $dir >> $env:GITHUB_PATH
+                $found = $true
+                Write-Host "Using pre-installed MinGW GCC from $dir"
+                break
+              }
+            }
+          }
+          "found=$($found.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
       - name: Install MinGW GCC for cgo race tests
+        if: steps.mingw.outputs.found != 'true'
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           update: false
+          cache: true
           install: mingw-w64-ucrt-x86_64-gcc
 
-      - name: Rust helper tests (Windows)
-        run: pwsh -NoProfile -File .\helper\test.ps1
-
-      - name: Go tests with race detector
+      - name: Go race tests (Windows-specific and UI/app packages)
         run: |
-          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath 'C:\msys64\ucrt64\bin\gcc.exe')) {
+            $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          }
           $env:CGO_ENABLED = "1"
           $env:CC = "gcc"
           gcc --version
-          go test -race -count=1 ./... -timeout 360s
+          go test -race -count=1 . ./internal/app ./internal/ui ./tools/... -timeout 360s
+
+      - name: Go functional tests (remaining packages, race covered on Linux)
+        run: >-
+          go test -count=1
+          ./internal/thumbhelper
+          ./internal/remote/...
+          ./internal/stream
+          ./internal/preview
+          ./internal/config
+          ./internal/buildinfo
+          -timeout 180s
+
+  windows-build:
+    name: Windows vet and offline build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Exclude build directories from Windows Defender
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:LOCALAPPDATA, $env:USERPROFILE -ErrorAction SilentlyContinue
+          } catch {}
+
+      - uses: actions/checkout@v7
+
+      - name: Check whether Rust helper changed
+        id: filter
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            helper:
+              - 'helper/**'
+
+      - name: Install pinned Rust toolchain with Linux musl targets
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.helper == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+
+      - name: Cache Rust helper build
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.helper == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: helper -> target
+          cache-on-failure: true
+
+      - name: Rust helper tests (Windows)
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.helper == 'true'
+        run: pwsh -NoProfile -File .\helper\test.ps1
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.3'
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Resolve MyGo native cache directory
+        id: mygo-cache
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'mygo'
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+
+      - name: Cache MyGo native libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.mygo-cache.outputs.dir }}
+          key: mygo-native-${{ runner.os }}-${{ hashFiles('go.sum') }}
 
       - name: Go vet and MyGo ownership vet
         run: |
           go vet ./...
           go tool mygo vet ./...
 
-      - name: Offline unified build (installer skipped)
-        run: pwsh -NoProfile -File .\build.ps1 -SkipInstaller
+      - name: Offline unified build (with helper rebuild, installer skipped)
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.helper == 'true'
+        run: |
+          $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '4'
+          pwsh -NoProfile -File .\build.ps1 -SkipInstaller -SkipVendorNormalize
+
+      - name: Offline unified build (reusing embedded helper, installer skipped)
+        if: github.event_name != 'workflow_dispatch' && steps.filter.outputs.helper != 'true'
+        run: pwsh -NoProfile -File .\build.ps1 -SkipInstaller -SkipHelper
 
       - name: Upload Windows CI snapshot artifact
         uses: actions/upload-artifact@v7

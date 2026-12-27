@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$SkipInstaller,
+    [switch]$SkipHelper,
+    [switch]$SkipVendorNormalize,
     [string]$Version,
     [switch]$PortableZip,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -24,7 +26,7 @@ if (-not $env:GOTOOLCHAIN) {
 $workspaceCache = Join-Path $root '.gocache'
 $workspaceTmp = Join-Path $root '.gotmp'
 New-Item -ItemType Directory -Force -Path $workspaceCache, $workspaceTmp | Out-Null
-if (-not $env:GOCACHE) {
+if (-not $env:GOCACHE -and -not $env:CI) {
     $env:GOCACHE = $workspaceCache
 }
 if (-not $env:GOTMPDIR) {
@@ -34,11 +36,14 @@ $env:TEMP = $workspaceTmp
 $env:TMP = $workspaceTmp
 # MyGo keeps native libraries for plugins (the terminal plugin's
 # libghostty-vt) in the user's cache directory. Redirect that cache into the
-# workspace as well, so a restricted LocalAppData cannot block native
-# packaging while TEMP/Go caches are already isolated here.
-$workspaceLocalAppData = Join-Path $workspaceCache 'localappdata'
-New-Item -ItemType Directory -Force -Path $workspaceLocalAppData | Out-Null
-$env:LOCALAPPDATA = $workspaceLocalAppData
+# workspace for local builds so a restricted LocalAppData cannot block native
+# packaging. In CI, keep the runner's LOCALAPPDATA so go test / mygo vet /
+# mygo build share the cached native libraries.
+if (-not $env:CI) {
+    $workspaceLocalAppData = Join-Path $workspaceCache 'localappdata'
+    New-Item -ItemType Directory -Force -Path $workspaceLocalAppData | Out-Null
+    $env:LOCALAPPDATA = $workspaceLocalAppData
+}
 
 $vendorBackups = [System.Collections.Generic.List[object]]::new()
 $vendorBackupDir = Join-Path $workspaceTmp ('vendor-crlf-backup-' + [guid]::NewGuid().ToString('N'))
@@ -119,37 +124,53 @@ try {
     # and make an offline build fail before compiling anything. Normalize the
     # text files byte-for-byte (Latin-1 round-trip) without touching binaries;
     # Restore-VendoredLineEndings puts the original bytes back in finally.
-    $vendorDir = Join-Path $root 'helper\vendor'
-    if (Test-Path -LiteralPath $vendorDir) {
-        $latin1 = [System.Text.Encoding]::GetEncoding(28591)
-        $normalized = 0
-        foreach ($file in Get-ChildItem -LiteralPath $vendorDir -Recurse -File -Force) {
-            $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
-            if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { continue }
-            $text = $latin1.GetString($bytes)
-            if (-not $text.Contains("`r`n")) { continue }
-            # Keep compatibility with Windows PowerShell 5.1 (no Path.GetRelativePath).
-            $relative = $file.FullName.Substring($vendorDir.Length).TrimStart('\', '/')
-            $backup = Join-Path $vendorBackupDir $relative
-            $backupParent = Split-Path -Parent $backup
-            if (-not (Test-Path -LiteralPath $backupParent)) {
-                New-Item -ItemType Directory -Force -Path $backupParent | Out-Null
+    if (-not $SkipHelper -and -not $SkipVendorNormalize) {
+        $vendorDir = Join-Path $root 'helper\vendor'
+        if (Test-Path -LiteralPath $vendorDir) {
+            $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+            $normalized = 0
+            foreach ($file in Get-ChildItem -LiteralPath $vendorDir -Recurse -File -Force) {
+                $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+                if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { continue }
+                $text = $latin1.GetString($bytes)
+                if (-not $text.Contains("`r`n")) { continue }
+                # Keep compatibility with Windows PowerShell 5.1 (no Path.GetRelativePath).
+                $relative = $file.FullName.Substring($vendorDir.Length).TrimStart('\', '/')
+                $backup = Join-Path $vendorBackupDir $relative
+                $backupParent = Split-Path -Parent $backup
+                if (-not (Test-Path -LiteralPath $backupParent)) {
+                    New-Item -ItemType Directory -Force -Path $backupParent | Out-Null
+                }
+                Copy-Item -Force -LiteralPath $file.FullName -Destination $backup
+                $vendorBackups.Add([pscustomobject]@{ Path = $file.FullName; Backup = $backup })
+                $text = $text.Replace("`r`n", "`n")
+                [System.IO.File]::WriteAllBytes($file.FullName, $latin1.GetBytes($text))
+                $normalized++
             }
-            Copy-Item -Force -LiteralPath $file.FullName -Destination $backup
-            $vendorBackups.Add([pscustomobject]@{ Path = $file.FullName; Backup = $backup })
-            $text = $text.Replace("`r`n", "`n")
-            [System.IO.File]::WriteAllBytes($file.FullName, $latin1.GetBytes($text))
-            $normalized++
-        }
-        if ($normalized -gt 0) {
-            Write-Host "Normalized line endings in $normalized vendored source file(s) (will restore after build)."
+            if ($normalized -gt 0) {
+                Write-Host "Normalized line endings in $normalized vendored source file(s) (will restore after build)."
+            }
         }
     }
 
-    Write-Host '==> [1/2] Compiling Rust thumbnail helpers (linux amd64 + arm64, offline)'
-    & (Join-Path $root 'helper\build.ps1')
-    if ($LASTEXITCODE -ne 0) {
-        throw "Rust helper build failed (exit $LASTEXITCODE)"
+    if ($SkipHelper) {
+        Write-Host '==> [1/2] Skipping Rust thumbnail helper build (using existing embedded assets)'
+        $assetsDir = Join-Path $root 'internal\thumbhelper\assets'
+        foreach ($assetName in @('manifest.json', 'lfl-thumb-helper-linux-amd64', 'lfl-thumb-helper-linux-arm64')) {
+            $assetPath = Join-Path $assetsDir $assetName
+            if (-not (Test-Path -LiteralPath $assetPath -PathType Leaf)) {
+                throw "Missing embedded helper asset required by -SkipHelper: $assetPath"
+            }
+            if ((Get-Item -LiteralPath $assetPath).Length -le 0) {
+                throw "Embedded helper asset is empty: $assetPath"
+            }
+        }
+    } else {
+        Write-Host '==> [1/2] Compiling Rust thumbnail helpers (linux amd64 + arm64, offline)'
+        & (Join-Path $root 'helper\build.ps1')
+        if ($LASTEXITCODE -ne 0) {
+            throw "Rust helper build failed (exit $LASTEXITCODE)"
+        }
     }
 
     Write-Host ''

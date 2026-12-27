@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify-linux:
@@ -33,6 +33,11 @@ jobs:
         with:
           toolchain: 1.98.1
 
+      - name: Cache Rust helper build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: helper -> target
+
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.3'
@@ -42,9 +47,6 @@ jobs:
       - name: Rust helper tests (Linux unix paths)
         working-directory: helper
         run: cargo test --offline --locked
-
-      - name: Download Go modules
-        run: go mod download
 
       - name: Go tests with race detector and embedded helper
         run: >-
@@ -57,18 +59,26 @@ jobs:
           ./internal/buildinfo
           -timeout 300s
 
-  release-windows:
-    name: Build, sign and publish Windows release
-    needs: verify-linux
+  build-windows:
+    name: Build and sign Windows release
     runs-on: windows-latest
     timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     defaults:
       run:
         shell: pwsh
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
     steps:
+      - name: Exclude build directories from Windows Defender
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:LOCALAPPDATA, $env:USERPROFILE -ErrorAction SilentlyContinue
+          } catch {}
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
@@ -101,17 +111,59 @@ jobs:
           toolchain: 1.98.1
           targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
 
+      - name: Cache Rust helper build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: helper -> target
+
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.3'
           cache: true
           cache-dependency-path: go.sum
 
+      - name: Resolve MyGo native cache directory
+        id: mygo-cache
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'mygo'
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+
+      - name: Cache MyGo native libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.mygo-cache.outputs.dir }}
+          key: mygo-native-${{ runner.os }}-${{ hashFiles('go.sum') }}
+
+      - name: Detect pre-installed MinGW GCC
+        id: mingw
+        run: |
+          $candidates = @(
+            'C:\msys64\ucrt64\bin',
+            'C:\msys64\mingw64\bin',
+            'C:\ProgramData\mingw64\mingw64\bin'
+          )
+          $found = $false
+          foreach ($dir in $candidates) {
+            $gccExe = Join-Path $dir 'gcc.exe'
+            if (Test-Path -LiteralPath $gccExe -PathType Leaf) {
+              & $gccExe --version
+              if ($LASTEXITCODE -eq 0) {
+                $dir >> $env:GITHUB_PATH
+                $found = $true
+                Write-Host "Using pre-installed MinGW GCC from $dir"
+                break
+              }
+            }
+          }
+          "found=$($found.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
       - name: Install MinGW GCC for cgo race tests
+        if: steps.mingw.outputs.found != 'true'
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           update: false
+          cache: true
           install: mingw-w64-ucrt-x86_64-gcc
 
       - name: Rust helper tests (Windows)
@@ -119,7 +171,9 @@ jobs:
 
       - name: Go tests with race detector
         run: |
-          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath 'C:\msys64\ucrt64\bin\gcc.exe')) {
+            $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          }
           $env:CGO_ENABLED = "1"
           $env:CC = "gcc"
           gcc --version
@@ -131,7 +185,7 @@ jobs:
           go tool mygo vet ./...
 
       - name: Build signed installer, portable zip and update metadata
-        run: pwsh -NoProfile -File .\build.ps1 -Version "${{ steps.meta.outputs.version }}" -PortableZip
+        run: pwsh -NoProfile -File .\build.ps1 -Version "${{ steps.meta.outputs.version }}" -PortableZip -SkipVendorNormalize
 
       - name: Verify release artifacts and SHA256SUMS
         run: pwsh -NoProfile -File .\scripts\verify-release-assets.ps1 -Version "${{ steps.meta.outputs.version }}"
@@ -165,49 +219,79 @@ jobs:
           ) -join "`n"
           [System.IO.File]::WriteAllText((Join-Path $PWD 'release-notes.md'), $body + "`n", [System.Text.UTF8Encoding]::new($false))
 
+      - name: Stage release assets for publishing
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            build/windows-amd64/*-setup-*-amd64.exe
+            build/windows-amd64/*-portable.zip
+            build/windows-amd64/*.tar.gz
+            build/windows-amd64/*.delta
+            build/windows-amd64/install.ps1
+            build/windows-amd64/update-windows-amd64.json
+            build/SHA256SUMS
+            release-notes.md
+
+  publish-release:
+    name: Upload assets and publish GitHub Release
+    needs: [verify-linux, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download staged release assets
+        uses: actions/download-artifact@v7
+        with:
+          name: release-assets
+          path: dist
+
       - name: Upload assets and publish GitHub Release
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $ver = "${{ steps.meta.outputs.version }}"
-          $repo = "${{ github.repository }}"
-          $isPre = "${{ steps.meta.outputs.prerelease }}" -eq 'true'
+          set -euo pipefail
+          tag="${{ needs.build-windows.outputs.tag }}"
+          ver="${{ needs.build-windows.outputs.version }}"
+          repo="${{ github.repository }}"
+          is_pre="${{ needs.build-windows.outputs.prerelease }}"
 
-          gh release view $tag --repo $repo *> $null
-          if ($LASTEXITCODE -ne 0) {
-            $createArgs = @('release', 'create', $tag, '--repo', $repo, '--draft', '--title', "Linux File Look $tag", '--notes-file', 'release-notes.md')
-            if ($isPre) { $createArgs += '--prerelease' }
-            gh @createArgs
-            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
-          } else {
-            gh release edit $tag --repo $repo --title "Linux File Look $tag" --notes-file release-notes.md
-            if ($LASTEXITCODE -ne 0) { throw "gh release edit notes failed" }
-          }
+          if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+            create_args=(release create "$tag" --repo "$repo" --draft --title "Linux File Look $tag" --notes-file dist/release-notes.md)
+            if [ "$is_pre" = "true" ]; then
+              create_args+=(--prerelease)
+            fi
+            gh "${create_args[@]}"
+          else
+            gh release edit "$tag" --repo "$repo" --title "Linux File Look $tag" --notes-file dist/release-notes.md
+          fi
 
-          $winDir = Join-Path $PWD 'build\windows-amd64'
-          $payload = @(
-            (Join-Path $winDir "linux-file-look-setup-$ver-amd64.exe"),
-            (Join-Path $winDir "linux-file-look-$ver-windows-amd64-portable.zip"),
-            (Join-Path $winDir "linux-file-look-$ver-windows-amd64.tar.gz"),
-            (Join-Path $winDir 'install.ps1'),
-            (Join-Path $PWD 'build\SHA256SUMS')
+          win_dir="dist/build/windows-amd64"
+          payload=(
+            "$win_dir/linux-file-look-setup-$ver-amd64.exe"
+            "$win_dir/linux-file-look-$ver-windows-amd64-portable.zip"
+            "$win_dir/linux-file-look-$ver-windows-amd64.tar.gz"
+            "$win_dir/install.ps1"
+            "dist/build/SHA256SUMS"
           )
-          $deltas = @(Get-ChildItem -LiteralPath $winDir -File -Filter '*.delta' -ErrorAction SilentlyContinue | ForEach-Object FullName)
-          $payload += $deltas
+          shopt -s nullglob
+          for delta in "$win_dir"/*.delta; do
+            payload+=("$delta")
+          done
+          shopt -u nullglob
 
           # Upload payload files first, then manifest last so clients never see
           # an update manifest referencing an asset that has not been uploaded.
-          gh release upload $tag --repo $repo --clobber @payload
-          if ($LASTEXITCODE -ne 0) { throw "gh release upload payload failed" }
+          gh release upload "$tag" --repo "$repo" --clobber "${payload[@]}"
+          gh release upload "$tag" --repo "$repo" --clobber "$win_dir/update-windows-amd64.json"
 
-          $manifest = Join-Path $winDir 'update-windows-amd64.json'
-          gh release upload $tag --repo $repo --clobber $manifest
-          if ($LASTEXITCODE -ne 0) { throw "gh release upload manifest failed" }
-
-          $publishArgs = @('release', 'edit', $tag, '--repo', $repo, '--draft=false')
-          if ($isPre) {
-            $publishArgs += '--prerelease'
-          } else {
-            $publishArgs += '--latest'
-          }
-          gh @publishArgs
-          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed" }
+          publish_args=(release edit "$tag" --repo "$repo" --draft=false)
+          if [ "$is_pre" = "true" ]; then
+            publish_args+=(--prerelease)
+          else
+            publish_args+=(--latest)
+          fi
+          gh "${publish_args[@]}"
