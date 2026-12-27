@@ -25,6 +25,11 @@ const (
 	previewReleaseGrace = 250 * time.Millisecond
 	// previewKeyGrace is the same protection after a keyboard step.
 	previewKeyGrace = 300 * time.Millisecond
+	// previewVideoBufferingDelay waits past VideoPlayer.Position's 250 ms
+	// tick before showing the buffering indicator, so fast seeks do not
+	// flicker and a stuck Media Foundation VideoBuffering state clears once
+	// playback progresses.
+	previewVideoBufferingDelay = 600 * time.Millisecond
 )
 
 // previewStartDownload opens the save dialog for the viewer's file. It is the

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	mgo "github.com/egoist/mygo/ui"
+	mygovideo "github.com/egoist/mygo/ui/video"
 
 	"linux-file-look/internal/app"
 	"linux-file-look/internal/config"
@@ -2817,4 +2818,159 @@ func TestPreviewAudioPlayerErrorReportedNoRetry(t *testing.T) {
 		t.Fatalf("audio player should be closed after error transition")
 	}
 	shellTestCheckDiagnostics(t, h.tt)
+}
+
+type fakeVideoEngine struct {
+	mu    sync.Mutex
+	wake  func()
+	state mgo.VideoState
+	err   error
+	pos   time.Duration
+	dur   time.Duration
+	w, h  int
+	pix   []byte
+	sent  bool
+}
+
+func newFakeVideoEngine(dur time.Duration) *fakeVideoEngine {
+	const w, h = 4, 4
+	return &fakeVideoEngine{
+		state: mgo.VideoReady,
+		dur:   dur,
+		w:     w,
+		h:     h,
+		pix:   make([]byte, w*h*4),
+	}
+}
+
+func (e *fakeVideoEngine) SetWake(fn func()) {
+	e.mu.Lock()
+	e.wake = fn
+	e.mu.Unlock()
+}
+
+func (e *fakeVideoEngine) triggerWake() {
+	e.mu.Lock()
+	fn := e.wake
+	e.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (e *fakeVideoEngine) Frame(time.Time) (mgo.VideoPicture, bool, bool) {
+	e.mu.Lock()
+	changed := !e.sent
+	e.sent = true
+	pix, w, h := e.pix, e.w, e.h
+	e.mu.Unlock()
+	return mygovideo.PictureBGRA(pix, w*4, w, h), changed, true
+}
+
+func (e *fakeVideoEngine) Interval() time.Duration { return 0 }
+
+func (e *fakeVideoEngine) State() (mgo.VideoState, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.state, e.err
+}
+
+func (e *fakeVideoEngine) setState(st mgo.VideoState) {
+	e.mu.Lock()
+	e.state = st
+	e.mu.Unlock()
+	e.triggerWake()
+}
+
+func (e *fakeVideoEngine) setPos(d time.Duration) {
+	e.mu.Lock()
+	e.pos = d
+	e.mu.Unlock()
+	e.triggerWake()
+}
+
+func (e *fakeVideoEngine) Size() (int, int) { return e.w, e.h }
+
+func (e *fakeVideoEngine) Duration() time.Duration { return e.dur }
+
+func (e *fakeVideoEngine) Position() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pos
+}
+
+func (e *fakeVideoEngine) Play()              {}
+func (e *fakeVideoEngine) Pause()             {}
+func (e *fakeVideoEngine) Seek(time.Duration) {}
+func (e *fakeVideoEngine) SetLoop(bool)       {}
+func (e *fakeVideoEngine) SetRate(float64)    {}
+func (e *fakeVideoEngine) SetVolume(float64)  {}
+func (e *fakeVideoEngine) SetMuted(bool)      {}
+func (e *fakeVideoEngine) Close() error       { return nil }
+
+func TestPreviewVideoBufferingClearsWhenPlaybackResumes(t *testing.T) {
+	eng := newFakeVideoEngine(60 * time.Second)
+	p := mgo.NewEngineVideoPlayer(eng)
+	defer p.Close()
+
+	h := newPreviewHarness(t, 640, 480, func(c *previewController) {
+		c.openURL = func(string) (*mgo.VideoPlayer, error) { return p, nil }
+	})
+	h.v.Preview.Set(&app.PreviewModel{
+		Phase: app.PreviewReady, Kind: app.PreviewVideo, HasEntry: true,
+		Path: "/home/u/clip.mp4", Name: "clip.mp4", TypeLabel: "MP4", Size: 4096,
+		VideoURL: "http://127.0.0.1:1/v/tok-buf", Token: "tok-buf", CanDownload: true,
+	})
+	h.tt.Frame()
+	if h.tt.HasText("缓冲中…") {
+		t.Fatalf("unexpected buffering indicator while ready")
+	}
+
+	// Simulate Media Foundation entering VideoBuffering on seek and getting stuck.
+	eng.setState(mgo.VideoBuffering)
+	h.tt.Frame()
+	if h.tt.HasText("缓冲中…") {
+		t.Fatalf("buffering indicator should not appear immediately")
+	}
+	h.tt.Advance(200 * time.Millisecond)
+	if h.tt.HasText("缓冲中…") {
+		t.Fatalf("buffering indicator should not appear before delay")
+	}
+
+	// After stalling for previewVideoBufferingDelay with no position advance, it appears.
+	h.tt.Advance(previewVideoBufferingDelay)
+	if !h.tt.HasText("缓冲中…") {
+		t.Fatalf("expected buffering indicator after stall delay")
+	}
+
+	// Playback resumes (position advances) even though engine stays VideoBuffering.
+	eng.setPos(500 * time.Millisecond)
+	h.tt.Frame()
+	if h.tt.HasText("缓冲中…") {
+		t.Fatalf("buffering indicator should clear once position advances")
+	}
+	for i := 2; i <= 5; i++ {
+		h.tt.Advance(250 * time.Millisecond)
+		eng.setPos(time.Duration(i*500) * time.Millisecond)
+		h.tt.Frame()
+		if h.tt.HasText("缓冲中…") {
+			t.Fatalf("buffering indicator reappeared while playback progressed at step %d", i)
+		}
+	}
+
+	// Stalling again shows buffering; pausing clears it immediately.
+	h.tt.Advance(previewVideoBufferingDelay)
+	if !h.tt.HasText("缓冲中…") {
+		t.Fatalf("expected buffering indicator after second stall")
+	}
+	p.Pause()
+	h.tt.Frame()
+	if h.tt.HasText("缓冲中…") {
+		t.Fatalf("buffering indicator should hide immediately when paused")
+	}
+
+	shellTestCheckDiagnostics(t, h.tt)
+	if w := h.tt.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("unexpected owned writes: %v", w)
+	}
 }

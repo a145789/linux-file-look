@@ -37,6 +37,48 @@ func previewVideoView(c *previewController, m *app.PreviewModel) {
 // previewVideoPlayer places the video on a dark rounded stage above a compact
 // media-control card that fits the viewer window.
 func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer, v *app.Viewer) {
+	ctx := mgo.Current()
+	showBuffering := mgo.NewSignal(false)
+	var stallTimer func()
+	cancelStallTimer := func() {
+		if stallTimer != nil {
+			stallTimer()
+			stallTimer = nil
+		}
+	}
+	mgo.OnCleanup(cancelStallTimer)
+	type videoBufferingKey struct {
+		ready     bool
+		buffering bool
+		playing   bool
+		ended     bool
+		pos       time.Duration
+	}
+	mgo.Watch(func() videoBufferingKey {
+		return videoBufferingKey{
+			ready:     p.Ready(),
+			buffering: p.Buffering(),
+			playing:   p.IsPlaying(),
+			ended:     p.Ended(),
+			pos:       p.Position(),
+		}
+	}, func(cur, _ videoBufferingKey) {
+		cancelStallTimer()
+		showBuffering.Set(false)
+		if !cur.ready || !cur.buffering || !cur.playing || cur.ended {
+			return
+		}
+		stallTimer = ctx.After(previewVideoBufferingDelay, func() {
+			stallTimer = nil
+			stillStalled := mgo.Untrack(func() bool {
+				return p.Ready() && p.Buffering() && p.IsPlaying() && !p.Ended()
+			})
+			if stillStalled {
+				showBuffering.Set(true)
+			}
+		})
+	})
+
 	var click1WasPlaying bool
 	mgo.Column().Style(
 		s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8), s.Padding(12), s.Background(colPreviewBg),
@@ -80,7 +122,7 @@ func previewVideoPlayer(c *previewController, p *mgo.VideoPlayer, v *app.Viewer)
 				mgo.Text("正在加载视频…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 		})
-		mgo.Show(func() bool { return p.Ready() && p.Buffering() }, func() {
+		mgo.Show(showBuffering.Get, func() {
 			mgo.Row().Style(
 				s.Width(s.Fill), s.NoShrink(true), s.Gap(8), s.Align(s.Center), s.Justify(s.Center),
 			).Children(func() {
