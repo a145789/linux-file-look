@@ -82,7 +82,7 @@ jobs:
           "dir=$dir" >> $env:GITHUB_OUTPUT
 
       - name: Cache MyGo native libraries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ steps.mygo-cache.outputs.dir }}
           key: mygo-native-${{ runner.os }}-${{ hashFiles('go.sum') }}
@@ -196,7 +196,7 @@ jobs:
           "dir=$dir" >> $env:GITHUB_OUTPUT
 
       - name: Cache MyGo native libraries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ steps.mygo-cache.outputs.dir }}
           key: mygo-native-${{ runner.os }}-${{ hashFiles('go.sum') }}
