@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **升级 MyGo 至 `v1.0.0-beta.17`**：同步更新工具链锁定版本与文档说明。
+- **CI 音频测试兼容**：无音频输出设备的 Runner 自动跳过 Media Foundation 真实播放测试，避免无头 CI 误报。
+
+### Fixed
+
+- **音频预览播放修复**：修正 Media Foundation 音频专用模式标志与缓冲/可播放事件处理，修复 MP3 等音频流无法加载或播放的问题。
+- **视频缓冲指示修复**：播放恢复、暂停或缓冲结束后及时隐藏缓冲指示，避免残留遮挡。
+
 ## [0.3.2] - 2026-12-26
 
 ### Added
