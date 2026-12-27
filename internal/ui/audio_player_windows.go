@@ -17,7 +17,7 @@ import (
 )
 
 // On Windows amd64, play audio streams with Media Foundation's IMFMediaEngine
-// in audio-only mode (MF_MEDIA_ENGINE_AUDIOONLY = 0x0002). Unlike the video
+// in audio-only mode (MF_MEDIA_ENGINE_AUDIOONLY = 0x0001). Unlike the video
 // engine, no D3D11/DXGI device is created and readiness does not wait for a
 // native video frame size.
 //
@@ -25,7 +25,7 @@ import (
 // github.com/egoist/mygo/ui/video (mf_windows.go / float_windows_amd64.go).
 
 const (
-	mfAudioEngineAudioOnly = 0x0002
+	mfAudioEngineAudioOnly = 0x0001
 	mfAudioPollInterval    = 200 * time.Millisecond
 )
 
@@ -51,15 +51,18 @@ const (
 
 // Media Foundation MF_MEDIA_ENGINE_EVENT codes.
 const (
-	mfAudioEventError          = 5
-	mfAudioEventLoadedMetadata = 10
-	mfAudioEventLoadedData     = 11
-	mfAudioEventWaiting        = 12
-	mfAudioEventPlaying        = 13
-	mfAudioEventCanPlay        = 14
-	mfAudioEventSeeked         = 17
-	mfAudioEventEnded          = 19
-	mfAudioEventDurationChange = 21
+	mfAudioEventError            = 5
+	mfAudioEventLoadedMetadata   = 10
+	mfAudioEventLoadedData       = 11
+	mfAudioEventWaiting          = 12
+	mfAudioEventPlaying          = 13
+	mfAudioEventCanPlay          = 14
+	mfAudioEventCanPlayThrough   = 15
+	mfAudioEventSeeked           = 17
+	mfAudioEventEnded            = 19
+	mfAudioEventDurationChange   = 21
+	mfAudioEventBufferingStarted = 1003
+	mfAudioEventBufferingEnded   = 1004
 )
 
 var (
@@ -334,9 +337,12 @@ func (p *mfAudioPlayer) onEvent(event uint32, param1 uintptr, param2 uint32) {
 		mfAudioEventWaiting,
 		mfAudioEventPlaying,
 		mfAudioEventCanPlay,
+		mfAudioEventCanPlayThrough,
 		mfAudioEventSeeked,
 		mfAudioEventEnded,
-		mfAudioEventDurationChange:
+		mfAudioEventDurationChange,
+		mfAudioEventBufferingStarted,
+		mfAudioEventBufferingEnded:
 	default:
 		return
 	}
@@ -375,13 +381,23 @@ func (p *mfAudioPlayer) handleEvent(event uint32, param1 uintptr, param2 uint32)
 			st.buffering = true
 			p.status.Set(st)
 		}
-	case mfAudioEventCanPlay:
+	case mfAudioEventCanPlay, mfAudioEventCanPlayThrough:
 		st.ready = true
 		st.buffering = false
 		if d := p.readDuration(); d > 0 {
 			st.duration = d
 		}
 		p.status.Set(st)
+	case mfAudioEventBufferingStarted:
+		if st.ready && st.playing && !st.ended {
+			st.buffering = true
+			p.status.Set(st)
+		}
+	case mfAudioEventBufferingEnded:
+		if st.buffering {
+			st.buffering = false
+			p.status.Set(st)
+		}
 	case mfAudioEventPlaying:
 		st.ready = true
 		st.playing = true
@@ -395,8 +411,16 @@ func (p *mfAudioPlayer) handleEvent(event uint32, param1 uintptr, param2 uint32)
 		p.startPoll()
 	case mfAudioEventSeeked:
 		p.seeking = false
+		changed := false
+		if st.buffering {
+			st.buffering = false
+			changed = true
+		}
 		if d := p.readDuration(); d > 0 {
 			st.duration = d
+			changed = true
+		}
+		if changed {
 			p.status.Set(st)
 		}
 		p.syncPos()
@@ -524,6 +548,7 @@ func (p *mfAudioPlayer) Pause() {
 	mfAudioCall(p.engine, mfAudioEnginePause)
 	st := p.status.Peek()
 	st.playing = false
+	st.buffering = false
 	p.status.Set(st)
 	p.stopPoll()
 	p.syncPos()
