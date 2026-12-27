@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-27
+
+### Added
+
+- **目录缓存与滚动位置记忆**：新增按窗口隔离的 SWR（Stale-While-Revalidate）目录缓存与滚动位置记忆，返回或切回最近访问过的目录时即时呈现并恢复滚动位置，同时在后台静默刷新最新列表。
+
+### Performance
+
+- **远端助手低优先级调度**：降低远端 Rust 缩略图 helper 进程的 CPU/IO 优先级，并在 ≤2 核服务器上限制缩略图 worker 并发数，减少对轻量服务器的影响。
+- **CI 与发版流程提速**：优化 GitHub Actions 缓存复用、并行拆分与 helper 按需构建，并升级 `actions/cache` 至 v6。
+
 ## [0.3.3] - 2026-12-27
 ### Changed
 
@@ -96,7 +107,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **签名与静默自动更新**：基于 Ed25519 签名的 GitHub Releases 更新机制，支持增量 delta 更新、启动后与定期后台自动检查、后台静默下载安装（下次启动生效或一键重启）、异常启动自动回滚及设置界面管理。
 - **发布与 CI 基础设施**：提供 Windows 安装包（NSIS）、便携版 ZIP、PowerShell 一键安装脚本（`install.ps1`）、`SHA256SUMS` 校验清单以及 GitHub Actions 自动化构建与发版流程。
 
-[Unreleased]: https://github.com/a145789/linux-file-look/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/a145789/linux-file-look/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/a145789/linux-file-look/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/a145789/linux-file-look/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/a145789/linux-file-look/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/a145789/linux-file-look/compare/v0.3.0...v0.3.1
