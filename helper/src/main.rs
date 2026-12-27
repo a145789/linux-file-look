@@ -127,6 +127,30 @@ fn cleanup_session_install(running: &RunningExe) {
     }
 }
 
+fn lower_process_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        // Best-effort: lower CPU scheduling priority so normal-priority
+        // services always preempt the helper under contention. Non-root users
+        // are allowed to raise nice values; if the caller already launched us
+        // at a lower priority (e.g. nice -n 19), this fails harmlessly and
+        // preserves the stricter limit.
+        unsafe {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        }
+        // Best-effort: lower disk I/O priority (IOPRIO_WHO_PROCESS=1,
+        // IOPRIO_CLASS_BE=2, level=6). Ignore failures (e.g. container seccomp
+        // policies blocking ioprio_set).
+        const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+        const IOPRIO_CLASS_BE: libc::c_int = 2;
+        const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
+        let ioprio: libc::c_int = (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | 6;
+        unsafe {
+            let _ = libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0 as libc::c_int, ioprio);
+        }
+    }
+}
+
 fn run_installed(running: &RunningExe) -> i32 {
     if is_root_user() {
         let _ = writeln!(
@@ -135,6 +159,7 @@ fn run_installed(running: &RunningExe) -> i32 {
         );
         return 1;
     }
+    lower_process_priority();
     let binary_sha256 = match sha256_running_executable(&running.path) {
         Ok(digest) => digest,
         Err(message) => {

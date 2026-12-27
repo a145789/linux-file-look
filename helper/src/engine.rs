@@ -33,7 +33,7 @@ use crate::video_probe::probe_video;
 use crate::{BUILD_ID, HELPER_VERSION};
 use sha2::{Digest, Sha256};
 
-const WORKER_COUNT: usize = 2;
+const MAX_WORKER_COUNT: usize = 2;
 const MAX_QUEUE: usize = 16;
 const PREVIEW_WORKER_COUNT: usize = 2;
 const PREVIEW_MAX_QUEUE: usize = 4;
@@ -271,8 +271,24 @@ struct PoolShared<T> {
     tx: mpsc::Sender<Event>,
 }
 
+fn thumb_worker_limit_for_cpus(cpus: usize) -> usize {
+    if cpus <= 2 {
+        1
+    } else {
+        MAX_WORKER_COUNT
+    }
+}
+
+fn thumb_worker_limit() -> usize {
+    let cpus = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(MAX_WORKER_COUNT);
+    thumb_worker_limit_for_cpus(cpus)
+}
+
 struct WorkerPool {
     shared: Arc<PoolShared<Job>>,
+    max_workers: usize,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -290,6 +306,7 @@ impl WorkerPool {
         });
         Ok(Self {
             shared,
+            max_workers: thumb_worker_limit(),
             handles: Vec::new(),
         })
     }
@@ -301,7 +318,7 @@ impl WorkerPool {
                 return false;
             }
             state.queue.push_back(job);
-            let need_thread = state.idle == 0 && state.spawned < WORKER_COUNT;
+            let need_thread = state.idle == 0 && state.spawned < self.max_workers;
             if need_thread {
                 state.spawned += 1;
             }
@@ -2433,4 +2450,19 @@ pub fn run<R: Read + Send + 'static, W: Write>(
     }
     conn.cancel_all_and_shutdown();
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thumb_worker_limit_for_cpus;
+
+    #[test]
+    fn thumb_worker_limit_scales_with_cpus() {
+        assert_eq!(thumb_worker_limit_for_cpus(0), 1);
+        assert_eq!(thumb_worker_limit_for_cpus(1), 1);
+        assert_eq!(thumb_worker_limit_for_cpus(2), 1);
+        assert_eq!(thumb_worker_limit_for_cpus(3), 2);
+        assert_eq!(thumb_worker_limit_for_cpus(4), 2);
+        assert_eq!(thumb_worker_limit_for_cpus(16), 2);
+    }
 }
