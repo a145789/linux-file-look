@@ -902,6 +902,12 @@ func (a *App) teardownSession(shutdown bool) {
 		a.clearDirectoryState()
 		a.PendingHostKey.Set(nil)
 		a.scheduleMemoryTrim()
+	} else {
+		for _, w := range a.windows {
+			if w.dirCache != nil {
+				w.dirCache.Clear()
+			}
+		}
 	}
 	a.activeProfile = nil
 	a.activeCreds = sessionCreds{}
@@ -985,6 +991,9 @@ func (a *App) stopActiveWorkWithSignals(writeSignals bool) {
 
 func (a *App) clearDirectoryState() {
 	for _, w := range a.windows {
+		if w.dirCache != nil {
+			w.dirCache.Clear()
+		}
 		for _, t := range w.Tabs.Peek() {
 			t.resetForDisconnect()
 		}

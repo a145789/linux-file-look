@@ -119,7 +119,8 @@ func TestNavigationHistoryUpRefreshAndRoot(t *testing.T) {
 	}
 	a.Up()
 	env.pumpUntil("Up from /etc goes to root", func() bool {
-		return a.CurrentPath.Peek() == "/" && a.NavPhase.Peek() == NavReady
+		tab := a.primaryTab()
+		return a.CurrentPath.Peek() == "/" && a.NavPhase.Peek() == NavReady && tab != nil && tab.navCancel == nil
 	})
 	if a.CanForward.Peek() {
 		t.Fatal("Up navigation did not clear the forward stack")

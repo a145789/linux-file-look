@@ -87,6 +87,9 @@ func shellFileGrid(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, sort
 			OnKey(func(ev mgo.KeyEvent) bool {
 				return handleFileViewKey(a, tab, ev)
 			})
+		if tab.GridScroll != nil {
+			grid.TrackScroll(tab.GridScroll)
+		}
 		attachClearSelectionOnBlank(grid, tab)
 	})
 }

@@ -230,10 +230,10 @@ func shellToolbar(a *app.App, tab *app.BrowserTab) {
 				).Children(func() {
 				viewModeButton(icoListView, "列表视图", "列表视图：显示名称、修改时间、类型、大小和权限",
 					func() bool { return tab.ViewMode.Get() == app.ViewList },
-					func() { tab.ViewMode.Set(app.ViewList) })
+					func() { tab.SetViewMode(app.ViewList) })
 				viewModeButton(icoGridView, "大图标视图", "大图标视图：以大缩略图展示文件",
 					func() bool { return tab.ViewMode.Get() == app.ViewLargeIcons },
-					func() { tab.ViewMode.Set(app.ViewLargeIcons) })
+					func() { tab.SetViewMode(app.ViewLargeIcons) })
 			})
 		})
 

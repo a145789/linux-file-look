@@ -147,8 +147,8 @@ func TestAddTabConnectedStartsAtHomeAndActivates(t *testing.T) {
 	if main.Active.Peek() != 1 || main.ActiveTabPeek() != t1 {
 		t.Fatalf("active tab = %d (%v), want the new tab", main.Active.Peek(), main.ActiveTabPeek())
 	}
-	if t1.CurrentPath.Peek() != f.home || t1.NavPhase.Peek() != NavLoading {
-		t.Fatalf("new tab did not start loading home immediately: path=%q nav=%v", t1.CurrentPath.Peek(), t1.NavPhase.Peek())
+	if t1.CurrentPath.Peek() != f.home || t1.NavPhase.Peek() != NavReady || len(t1.Entries.Peek()) != 5 {
+		t.Fatalf("new tab did not render cached home immediately: path=%q nav=%v entries=%d", t1.CurrentPath.Peek(), t1.NavPhase.Peek(), len(t1.Entries.Peek()))
 	}
 	f.env.waitTabReady("new tab home ready", t1, f.home)
 	if got := entryNames(t1.Entries.Peek()); !reflect.DeepEqual(got, []string{"a.txt", "b.txt", "c.txt", "clip.mp4", "docs"}) {
@@ -166,8 +166,8 @@ func TestAddTabConnectedStartsAtHomeAndActivates(t *testing.T) {
 	if main.Active.Peek() != 2 || main.ActiveTabPeek() != t2 || len(main.Tabs.Peek()) != 3 {
 		t.Fatalf("main window after second AddTab: tabs=%d active=%d", len(main.Tabs.Peek()), main.Active.Peek())
 	}
-	if t2.CurrentPath.Peek() != f.home || t2.NavPhase.Peek() != NavLoading {
-		t.Fatalf("third tab did not start at home: path=%q nav=%v", t2.CurrentPath.Peek(), t2.NavPhase.Peek())
+	if t2.CurrentPath.Peek() != f.home || t2.NavPhase.Peek() != NavReady || len(t2.Entries.Peek()) != 5 {
+		t.Fatalf("third tab did not render cached home immediately: path=%q nav=%v entries=%d", t2.CurrentPath.Peek(), t2.NavPhase.Peek(), len(t2.Entries.Peek()))
 	}
 	f.env.waitTabReady("third tab home ready", t2, f.home)
 	if got := entryNames(t2.Entries.Peek()); len(got) != 5 {

@@ -28,6 +28,7 @@ type BrowserWindow struct {
 	Tabs   *ui.Signal[[]*BrowserTab]
 	Active *ui.Signal[int]
 
+	dirCache   *windowDirCache
 	closedTabs []string
 }
 
@@ -68,10 +69,14 @@ type BrowserTab struct {
 	FilterOpen     *ui.Signal[bool]
 	FilterFocusSeq *ui.Signal[uint64]
 
+	ListScroll *ui.ScrollState
+	GridScroll *ui.ScrollState
+
 	// allEntries is the full read-only listing. Entries may share its backing
 	// array when FilterHidden keeps every entry, so neither slice may be
 	// modified in place; SortEntries works on its own copy.
 	allEntries     []remote.Entry
+	scrollMem      *scrollMemory
 	back           []string
 	forward        []string
 	lastSelection  []string
@@ -99,14 +104,18 @@ func newBrowserTab(a *App) *BrowserTab {
 		FilterQuery:    ui.NewSignal(""),
 		FilterOpen:     ui.NewSignal(false),
 		FilterFocusSeq: ui.NewSignal(uint64(0)),
+		ListScroll:     ui.NewScrollState(),
+		GridScroll:     ui.NewScrollState(),
+		scrollMem:      newScrollMemory(),
 	}
 }
 
 func newBrowserWindow(a *App) *BrowserWindow {
 	w := &BrowserWindow{
-		app:    a,
-		ID:     a.makeID("win"),
-		Active: ui.NewSignal(0),
+		app:      a,
+		ID:       a.makeID("win"),
+		Active:   ui.NewSignal(0),
+		dirCache: newWindowDirCache(),
 	}
 	w.Tabs = ui.NewSignalFunc([]*BrowserTab{}, slices.Equal)
 	return w
@@ -293,6 +302,9 @@ func cloneBrowserTab(a *App, source *BrowserTab, dest *BrowserWindow) (*BrowserT
 	clone.lastPath = source.lastPath
 	clone.back = slices.Clone(source.back)
 	clone.forward = slices.Clone(source.forward)
+	clone.scrollMem = source.scrollMem.Clone()
+	clone.ListScroll.ScrollTo(0, readScrollY(source.ListScroll))
+	clone.GridScroll.ScrollTo(0, readScrollY(source.GridScroll))
 	clone.updateHistorySignals()
 
 	if source.NavPhase.Peek() == NavLoading {
@@ -343,6 +355,11 @@ func (a *App) DuplicateTabInNewWindow(source *BrowserTab) *BrowserWindow {
 	}
 	nw := newBrowserWindow(a)
 	clone, loadTarget := cloneBrowserTab(a, source, nw)
+	if clone.NavPhase.Peek() == NavReady {
+		if p := clone.CurrentPath.Peek(); strings.HasPrefix(p, "/") && nw.dirCache != nil {
+			nw.dirCache.Put(p, clone.allEntries)
+		}
+	}
 	nw.Tabs.Set([]*BrowserTab{clone})
 	nw.Active.Set(0)
 	a.windows = append(a.windows, nw)
@@ -485,6 +502,11 @@ func (w *BrowserWindow) DetachTab(t *BrowserTab) *BrowserWindow {
 	nw.Tabs.Set([]*BrowserTab{t})
 	nw.Active.Set(0)
 	t.window = nw
+	if t.NavPhase.Peek() == NavReady {
+		if p := t.CurrentPath.Peek(); strings.HasPrefix(p, "/") && nw.dirCache != nil {
+			nw.dirCache.Put(p, t.allEntries)
+		}
+	}
 	a.windows = append(a.windows, nw)
 	if len(tabs) > 0 {
 		a.rebindLegacyTabIfClosed(t, tabs[0])
@@ -529,6 +551,11 @@ func (a *App) RemoveBrowserWindow(w *BrowserWindow) {
 		}
 		t.close()
 	}
+	if w.dirCache != nil {
+		if evicted := w.dirCache.Clear(); evicted >= 1000 && !a.closed {
+			a.scheduleMemoryTrim()
+		}
+	}
 	if closedLegacy {
 		a.bindLegacyTab(a.firstOpenTab())
 	}
@@ -545,6 +572,9 @@ func (t *BrowserTab) close() {
 	large := len(t.allEntries) >= 1000
 	t.cancelWork()
 	t.allEntries = nil
+	if t.scrollMem != nil {
+		t.scrollMem.Clear()
+	}
 	t.back = nil
 	t.forward = nil
 	t.lastSelection = nil
@@ -556,6 +586,58 @@ func (t *BrowserTab) close() {
 		if large {
 			t.app.scheduleMemoryTrim()
 		}
+	}
+}
+
+// SetViewMode switches this tab between List and Large Icons while recording
+// the scroll position of the view being left.
+func (t *BrowserTab) SetViewMode(mode BrowserViewMode) {
+	if t == nil || t.closed || t.ViewMode == nil || t.ViewMode.Peek() == mode {
+		return
+	}
+	t.saveCurrentScroll()
+	t.ViewMode.Set(mode)
+}
+
+func (t *BrowserTab) scrollStateFor(view BrowserViewMode) *ui.ScrollState {
+	if t == nil {
+		return nil
+	}
+	if view == ViewLargeIcons {
+		return t.GridScroll
+	}
+	return t.ListScroll
+}
+
+func (t *BrowserTab) saveCurrentScroll() {
+	if t == nil || t.closed || t.scrollMem == nil || t.CurrentPath == nil || t.NavPhase == nil || t.ViewMode == nil {
+		return
+	}
+	cur := t.CurrentPath.Peek()
+	if !strings.HasPrefix(cur, "/") || t.NavPhase.Peek() != NavReady {
+		return
+	}
+	if t.FilterQuery != nil && strings.TrimSpace(t.FilterQuery.Peek()) != "" {
+		return
+	}
+	view := t.ViewMode.Peek()
+	t.scrollMem.Set(cur, view, readScrollY(t.scrollStateFor(view)))
+}
+
+func (t *BrowserTab) restoreScrollFor(target string) {
+	if t == nil || t.closed {
+		return
+	}
+	var listY, gridY float32
+	if t.scrollMem != nil {
+		listY, _ = t.scrollMem.Get(target, ViewList)
+		gridY, _ = t.scrollMem.Get(target, ViewLargeIcons)
+	}
+	if t.ListScroll != nil {
+		t.ListScroll.ScrollTo(0, listY)
+	}
+	if t.GridScroll != nil {
+		t.GridScroll.ScrollTo(0, gridY)
 	}
 }
 

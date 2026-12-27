@@ -494,6 +494,9 @@ func shellFileTable(a *app.App, win *app.BrowserWindow, tab *app.BrowserTab, sor
 			}).
 			Style(s.Width(s.Fill), s.Height(s.Fill))
 		tb.Rows.SelectionColor(colRowSelected).SelectionTextColor(colRowSelectedText)
+		if tab.ListScroll != nil {
+			tb.Rows.TrackScroll(tab.ListScroll)
+		}
 		attachClearSelectionOnBlank(tb.Rows.Element, tab)
 		tb.Rows.OnKey(func(ev mgo.KeyEvent) bool {
 			return handleFileViewKey(a, tab, ev)

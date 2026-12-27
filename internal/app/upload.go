@@ -404,6 +404,15 @@ func (a *App) refreshTabsForDir(dir string) {
 	if a.Phase.Peek() != PhaseConnected {
 		return
 	}
+	evicted := 0
+	for _, w := range a.windows {
+		if w.dirCache != nil {
+			evicted += w.dirCache.DeleteSubtree(dir)
+		}
+	}
+	if evicted >= 1000 {
+		a.scheduleMemoryTrim()
+	}
 	for _, w := range a.windows {
 		for _, t := range w.Tabs.Peek() {
 			if t == nil || t.closed {

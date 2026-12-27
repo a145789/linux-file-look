@@ -131,6 +131,7 @@ func (t *BrowserTab) navigateTo(target string, fromAddress bool) {
 		return
 	}
 	if current != "" {
+		t.saveCurrentScroll()
 		t.back = append(t.back, current)
 	}
 	t.forward = nil
@@ -167,6 +168,7 @@ func (t *BrowserTab) Back() {
 		return
 	}
 	prev := t.back[len(t.back)-1]
+	t.saveCurrentScroll()
 	t.back = t.back[:len(t.back)-1]
 	t.forward = append(t.forward, t.CurrentPath.Peek())
 	t.CurrentPath.Set(prev)
@@ -184,6 +186,7 @@ func (t *BrowserTab) Forward() {
 		return
 	}
 	next := t.forward[len(t.forward)-1]
+	t.saveCurrentScroll()
 	t.forward = t.forward[:len(t.forward)-1]
 	t.back = append(t.back, t.CurrentPath.Peek())
 	t.CurrentPath.Set(next)
@@ -220,6 +223,7 @@ func (t *BrowserTab) Refresh() {
 	if current == "" {
 		return
 	}
+	t.saveCurrentScroll()
 	t.startLoad(a.gen, current, true)
 }
 
@@ -287,6 +291,16 @@ func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fr
 	a.clearThumbnailViewsForTab(t)
 	if refresh {
 		a.invalidateThumbnailDirectory(target)
+		if t.window != nil && t.window.dirCache != nil {
+			if evicted := t.window.dirCache.Delete(target); evicted >= 1000 {
+				a.scheduleMemoryTrim()
+			}
+		}
+	}
+	var cached []remote.Entry
+	cacheHit := false
+	if !refresh && t.window != nil && t.window.dirCache != nil {
+		cached, cacheHit = t.window.dirCache.Get(target)
 	}
 	t.lastPath = target
 	if !refresh {
@@ -300,10 +314,26 @@ func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fr
 			t.FilterOpen.Set(false)
 		}
 	}
-	t.Entries.Set([]remote.Entry{})
-	t.NavPhase.Set(NavLoading)
-	t.NavError.Set("")
-	a.logf("tab list start tab=%s path=%q refresh=%t", t.ID, target, refresh)
+	t.restoreScrollFor(target)
+	if cacheHit {
+		t.allEntries = cached
+		visible := FilterEntries(cached, a.ShowHidden.Peek(), "")
+		t.Entries.Set(visible)
+		t.NavPhase.Set(NavReady)
+		t.NavError.Set("")
+		if selectAfterLoad != "" {
+			if _, ok := findEntry(visible, selectAfterLoad); ok {
+				t.Selected.Replace(selectAfterLoad)
+				t.setLastSelection([]string{selectAfterLoad})
+			}
+		}
+		a.logf("tab list cache hit tab=%s path=%q entries=%d visible=%d", t.ID, target, len(cached), len(visible))
+	} else {
+		t.Entries.Set([]remote.Entry{})
+		t.NavPhase.Set(NavLoading)
+		t.NavError.Set("")
+		a.logf("tab list start tab=%s path=%q refresh=%t", t.ID, target, refresh)
+	}
 
 	ctx, cancel := context.WithCancel(a.connCtx)
 	t.navCancel = cancel
@@ -350,6 +380,11 @@ func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fr
 					a.handleTransportError(gen, err)
 					return
 				}
+				if t.window != nil && t.window.dirCache != nil {
+					if evicted := t.window.dirCache.Delete(target); evicted >= 1000 {
+						a.scheduleMemoryTrim()
+					}
+				}
 				t.allEntries = nil
 				t.Entries.Set([]remote.Entry{})
 				t.Selected.Clear()
@@ -357,6 +392,15 @@ func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fr
 				t.NavPhase.Set(NavError)
 				t.NavError.Set(friendlyPathError(err))
 				a.logf("tab list failed tab=%s path=%q err=%v", t.ID, target, err)
+				return
+			}
+			if t.window != nil && t.window.dirCache != nil {
+				if evicted := t.window.dirCache.Put(target, entries); evicted >= 1000 {
+					a.scheduleMemoryTrim()
+				}
+			}
+			if cacheHit && entriesEqual(t.allEntries, entries) {
+				a.logf("tab list revalidate unchanged tab=%s path=%q entries=%d", t.ID, target, len(entries))
 				return
 			}
 			t.allEntries = entries
@@ -369,6 +413,18 @@ func (t *BrowserTab) startLoadWithOptions(gen uint64, target string, refresh, fr
 			t.NavPhase.Set(NavReady)
 			t.NavError.Set("")
 
+			if cacheHit {
+				if selectAfterLoad != "" && t.Selected.PeekLen() == 0 {
+					if _, ok := findEntry(visible, selectAfterLoad); ok {
+						t.Selected.Replace(selectAfterLoad)
+						t.setLastSelection([]string{selectAfterLoad})
+					}
+				} else {
+					t.retainVisibleSelection(visible, false)
+				}
+				a.logf("tab list revalidate updated tab=%s path=%q entries=%d visible=%d", t.ID, target, len(entries), len(visible))
+				return
+			}
 			if selectAfterLoad != "" {
 				if _, ok := findEntry(visible, selectAfterLoad); ok {
 					t.Selected.Replace(selectAfterLoad)
@@ -737,6 +793,15 @@ func (t *BrowserTab) resetForDisconnect() {
 	}
 	if t.window != nil {
 		t.window.closedTabs = nil
+	}
+	if t.scrollMem != nil {
+		t.scrollMem.Clear()
+	}
+	if t.ListScroll != nil {
+		t.ListScroll.ScrollTo(0, 0)
+	}
+	if t.GridScroll != nil {
+		t.GridScroll.ScrollTo(0, 0)
 	}
 	t.back = nil
 	t.forward = nil

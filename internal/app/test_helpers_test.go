@@ -969,14 +969,15 @@ func (e *testEnv) waitViewer(desc string, v *Viewer, phase PreviewPhase) *Previe
 	return v.Preview.Peek()
 }
 
-// waitTabReady drains posted UI closures until t has loaded wantPath.
+// waitTabReady drains posted UI closures until t has loaded wantPath and any
+// background SWR revalidation has settled.
 func (e *testEnv) waitTabReady(desc string, t *BrowserTab, wantPath string) {
 	e.t.Helper()
 	if t == nil {
 		e.t.Fatalf("waitTabReady(%s): nil tab", desc)
 	}
 	e.pumpUntil(desc, func() bool {
-		return t.CurrentPath.Peek() == wantPath && t.NavPhase.Peek() == NavReady
+		return t.CurrentPath.Peek() == wantPath && t.NavPhase.Peek() == NavReady && t.navCancel == nil
 	})
 }
 
