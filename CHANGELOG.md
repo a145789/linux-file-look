@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **升级 MyGo 至 `v1.0.0-beta.18`**：同步更新工具链锁定版本与文档说明。
+
 ## [0.3.4] - 2026-12-27
 
 ### Added

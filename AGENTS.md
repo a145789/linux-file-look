@@ -15,7 +15,7 @@ Windows x64 原生桌面工具（MyGo 原生 UI，无 WebView，MIT 开源协议
 
 ## 工具链与常用命令
 
-- Go `1.27.3+`（module `linux-file-look`）；**MyGo 锁定 `v1.0.0-beta.17`**（严禁擅自升级 / `go get -u`）；其他依赖仅 `x/crypto/ssh`、`pkg/sftp`、`x/image`。
+- Go `1.27.3+`（module `linux-file-look`）；**MyGo 锁定 `v1.0.0-beta.18`**（严禁擅自升级 / `go get -u`）；其他依赖仅 `x/crypto/ssh`、`pkg/sftp`、`x/image`。
 - Rust helper（`helper/`，无 MyGo / FFI）：锁定 `1.98.1` + `Cargo.lock` + 离线 vendor（`x86_64/aarch64-unknown-linux-musl`），构建临时归一 vendor LF 后还原，不联网。
 - 改 MyGo 前读 `go tool mygo skills`、`go tool mygo skills get maintenance`；不改 MyGo 源码。
 
@@ -102,7 +102,7 @@ tools/testsftp/          只读 SFTP 验收夹具
 - **预览**：单击只选，双击 / Enter / 菜单走 `requestPreview`。`.ts` 先走文本预检（非二进制 → TS 文本，二进制 → 视频）。文本预检 ≤256 KiB（`ReadText` 先 ≤8 KiB 嗅探，确认文本才单缓冲分配；`BytesRead` 在 UTF-8 修复前记；声明超限且读满才标 `Truncated`，支持切换「末尾 256 KiB」Tail 查看）。Markdown 仅 `http/https/mailto` 经 `SafeToOpen` 放行，禁外部资源与 HTML/JS，留 `PreviewModel.Text` 且懒建源码 `editor.State`。图片上限 64 MiB / 16384 px / 1 亿像素、JPEG APP1 EXIF 方向；后台 `DownscaleImage(≤4096)` + 后台 `ui.NewBitmap`，Model 留原始尺寸，支持同目录前后切图。音频预览走 Windows Media Foundation 纯音频引擎（`audio_player_windows.go` / `preview_audio.go`，复用 `internal/stream` 短期块缓存）。
 - **视图与所有权**：文件夹总排文件前；`FilterHidden` 无过滤直接借用只读切片；`SortEntries` 复制输出；`SyncSelection` 接管切片所有权（`SelectionChanged` 先复制）；`dircache.go` 维护按窗口隔离的 SWR 目录缓存与滚动位置记忆。`App.Notify`（5 s 被动提示）与 `Banner`（断线 / 可操作错误）分离。
 
-## MyGo `v1.0.0-beta.17` 要点
+## MyGo `v1.0.0-beta.18` 要点
 
 - view 只跑一次；状态用 `Signal / Store / Memo`，动态结构用 `Show / For / ForStore / Dynamic`，勿在 view 主体裸 `.Get()`。
 - 信号与元素仅主线程读写；goroutine 禁调 `ui.Current()`，先捕获再 `Post`。
