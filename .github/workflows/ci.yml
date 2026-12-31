@@ -159,7 +159,7 @@ jobs:
       - name: Check whether Rust helper changed
         id: filter
         if: github.event_name != 'workflow_dispatch'
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           filters: |
             helper:
